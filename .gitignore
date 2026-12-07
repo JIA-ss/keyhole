@@ -1,0 +1,38 @@
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj
+xcuserdata/
+DerivedData/
+
+# Build products
+build/
+*.app
+*.dSYM
+
+# Node (e2e uses built-ins only; nothing should be installed)
+node_modules/
+
+# Local state that must never be committed
+auth.json
+device.key
+limiter.json
+host-profile.json
+*.keychain
+*.keychain-db
+*.p12
+*.pem
+*.log
+
+# Test and capture output
+e2e/out/
+out/
+*.h264
+*.jpg.tmp
+
+# Editor and OS noise
+.DS_Store
+*.swp
+.vscode/
+.idea/
