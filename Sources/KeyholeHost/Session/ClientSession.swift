@@ -39,6 +39,8 @@ public final class ClientSession {
     // Rates and notes.
     var validator = InputValidator()
     var notes = NoteThrottle()
+    /// Input-queue overflows: the third within 10 s closes the connection.
+    var overflows = SlidingWindowRate(limit: 2, window: 10)
     var lastUserActivityMark: TimeInterval?
 
     // Video delivery.

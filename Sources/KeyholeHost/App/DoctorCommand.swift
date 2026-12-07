@@ -236,7 +236,16 @@ public enum DoctorCommand {
         } else {
             report.add("capture", .info, "not checked")
         }
-        report.add("input", .info, "not part of this build")
+        // The capability table of design 9.7: which private symbols resolved in this process.
+        let caps = SkyLight.shared.capabilities
+        for capability in InputCapability.allCases {
+            let has = caps.has(capability)
+            report.add("input-" + capability.rawValue, has ? .ok : .info,
+                       has ? "available" : "unavailable: \(capability.whenUnavailable)")
+        }
+        report.add("secure-input", .info, SecureInput.isEnabled
+            ? "on (a password field has the keyboard somewhere); typed keys may not reach the target"
+            : "off")
 
         if configFailed {
             report.exitCode = CLI.exitConfig
@@ -324,7 +333,7 @@ public enum DoctorCommand {
 /// stage; this milestone prepares the support directory, sets the password when none exists and
 /// shows the permission state. It never requests a permission.
 public enum SetupCommand {
-    public static func run(environment: [String: String]) -> Int32 {
+    public static func run(environment: [String: String], requestPermissions: Bool = false) -> Int32 {
         let directory = StateDirectory.resolve(environment: environment)
         do throws(StateDirectory.IOError) {
             try directory.ensure()
@@ -337,12 +346,25 @@ public enum SetupCommand {
             let code = SetPasswordCommand.run(lan: false, generate: false, environment: environment)
             if code != CLI.exitOK { return code }
         }
-        let permissions = SystemState.preflightPermissions()
+        var permissions = SystemState.preflightPermissions()
+        // The system prompts are shown only from the app bundle (the grant then belongs to
+        // Keyhole.app) or when the owner asks for them explicitly.
+        let mayRequest = SelfTestCommand.mayRequest(option: requestPermissions, insideAppBundle: SystemState.runsInsideAppBundle())
+        if mayRequest {
+            if !permissions.capture { _ = CGRequestScreenCaptureAccess() }
+            if !permissions.input { SelfTestCommand.requestInputPermissions() }
+            permissions = SystemState.preflightPermissions()
+        }
         CLI.note("Screen Recording: \(permissions.capture ? "granted" : "missing")")
         CLI.note("Accessibility:    \(permissions.accessibility ? "granted" : "missing")")
         CLI.note("Post events:      \(permissions.postEvents ? "granted" : "missing")")
-        CLI.note("The guided permission setup needs the signed Keyhole.app, which this build does not contain.")
-        return CLI.exitOK
+        if !mayRequest, !(permissions.capture && permissions.input) {
+            CLI.note("Permissions are requested from Keyhole.app (scripts/make-app.sh, scripts/install.sh), or here with "
+                + "--request-permissions; a grant made that way belongs to the program that started keyhole.")
+        } else if !(permissions.capture && permissions.input) {
+            CLI.note("Grant the missing permissions in System Settings > Privacy & Security, then start Keyhole again.")
+        }
+        return permissions.capture && permissions.input ? CLI.exitOK : CLI.exitPermissionMissing
     }
 }
 

@@ -48,13 +48,19 @@ public func keyholeMain(_ arguments: [String]) -> Never {
     case .unlockLogins:
         exit(SetPasswordCommand.unlockLogins(environment: environment))
     case .setup:
-        exit(SetupCommand.run(environment: environment))
+        exit(SetupCommand.run(environment: environment, requestPermissions: parsed.flags["request-permissions"] == .bool(true)))
     case .doctor(let json):
         exit(DoctorCommand.run(json: json, flags: parsed.flags, environment: environment))
     case .listApps:
         exit(ListAppsCommand.run())
-    case .selftest:
-        CLI.error("'selftest' needs the capture and input stages, which this build does not contain")
-        exit(CLI.exitFailure)
+    case .selftest(let capture, let input, let takeover, let report):
+        var options = SelfTestCommand.Options()
+        options.capture = capture
+        options.input = input
+        options.takeover = takeover
+        options.report = report
+        options.requestPermissions = parsed.flags["request-permissions"] == .bool(true)
+        if case .scalar(let path)? = parsed.flags["fixture"] { options.fixture = path }
+        exit(SelfTestCommand.run(options: options, environment: environment))
     }
 }

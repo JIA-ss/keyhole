@@ -1,0 +1,314 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import KeyholeCore
+
+/// The synchronous check before every HID pointer post under takeover (design 9.4, step 4).
+public enum TakeoverCheck {
+    public enum Failure: Sendable, Equatable {
+        /// Another application was activated since the burst began.
+        case aborted
+        /// The local keyboard or mouse was used.
+        case localActivity
+        /// The target is not the front process.
+        case notFront
+        /// The topmost window at the point does not belong to the target group.
+        case covered
+        /// The topmost window is a target window that must not receive pointer input.
+        case blocked
+        /// The real cursor is not where Keyhole put it.
+        case cursorMoved
+
+        public var note: NoteReason {
+            switch self {
+            case .aborted, .localActivity, .cursorMoved: return .localUserActive
+            case .notFront: return .sideEffect
+            case .covered: return .outsideTarget
+            case .blocked: return .blockedWindow
+            }
+        }
+    }
+
+    public static let cursorTolerance: CGFloat = 2
+
+    /// The topmost window of **any** application that contains `point`. `all` is front to back.
+    public static func topmost(at point: CGPoint, in all: [WindowRect]) -> WindowRect? {
+        all.first { $0.contains(point) }
+    }
+
+    /// Whether the local user did something since Keyhole's own last HID post. Written so that it
+    /// holds whether or not HID posts reset the idle counter (unverified): when they do, the idle
+    /// time is about the time since that post and never clearly below it.
+    public static func localActivity(hidIdleSeconds: TimeInterval, sinceOwnPost: TimeInterval) -> Bool {
+        hidIdleSeconds + 0.05 < sinceOwnPost
+    }
+
+    public static func evaluate(abort: Bool, localActivity: Bool, frontIsTarget: Bool, topmost: WindowRect?,
+                                group: Set<pid_t>, cursor: CGPoint?, lastWarp: CGPoint?) -> Failure? {
+        if abort { return .aborted }
+        if localActivity { return .localActivity }
+        if !frontIsTarget { return .notFront }
+        guard let topmost, group.contains(topmost.pid) else { return .covered }
+        guard topmost.cls.allowsPointer else { return .blocked }
+        if let cursor, let lastWarp,
+           abs(cursor.x - lastWarp.x) > cursorTolerance || abs(cursor.y - lastWarp.y) > cursorTolerance {
+            return .cursorMoved
+        }
+        return nil
+    }
+}
+
+/// Sets the abort flag when any application other than the target becomes active
+/// (`NSWorkspace.didActivateApplicationNotification`). Started and stopped on the main thread.
+public final class TakeoverAbortWatch {
+    public let flag = Locked(false)
+    private let group: () -> Set<pid_t>
+    private var observer: NSObjectProtocol?
+
+    public init(group: @escaping () -> Set<pid_t>) {
+        self.group = group
+    }
+
+    public func start() {
+        guard observer == nil else { return }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { [weak self] notification in
+            guard let self else { return }
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if let pid = app?.processIdentifier, !self.group().contains(pid) { self.flag.set(true) }
+        }
+    }
+
+    public func stop() {
+        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        observer = nil
+    }
+}
+
+/// Layer 3 (design 9.4): the visible fallback. The target is activated, the real cursor is warped
+/// and pointer events go through the HID tap, each after a synchronous check. Keys and text stay on
+/// the pid-routed path, so a focus change cannot redirect typing into another application.
+///
+/// Only constructed with `--allow-takeover`, only used while the controller chose mode `takeover`.
+/// Confinement here is best effort: between the check and the post a window can appear under the
+/// point. Queue-confined (`input`).
+public final class TakeoverBackend: InputBackend {
+    public struct Options: Sendable, Equatable {
+        /// Local idle time required before a burst may start.
+        public var idleSeconds: TimeInterval
+        /// `--unsafe-takeover-hid-keys`.
+        public var hidKeys: Bool
+        /// A burst ends after this long without remote input.
+        public var burstIdle: TimeInterval = 2
+
+        public init(idleSeconds: TimeInterval = 3, hidKeys: Bool = false) {
+            self.idleSeconds = idleSeconds
+            self.hidKeys = hidKeys
+        }
+    }
+
+    private struct Held {
+        var button: Button
+        var point: CGPoint
+        var flags: CGEventFlags
+        var count: Int
+    }
+
+    private struct Burst {
+        var savedCursor: CGPoint?
+        var previousPid: pid_t?
+        var lastWarp: CGPoint?
+        var lastRemote: TimeInterval
+        var lastOwnPost: TimeInterval
+        var held: Held?
+    }
+
+    private let background: InputBackend
+    private let poster: EventPoster
+    private let factory: EventFactory
+    private let activation: Activation
+    private let probe: SystemProbe
+    private let abortFlag: Locked<Bool>
+    /// A fresh snapshot of every on-screen window, front to back.
+    private let snapshot: () -> WindowSnapshot
+    private let group: () -> Set<pid_t>
+    private let options: Options
+    private let clock: any KeyholeClock
+    private let log: Log
+    private var burst: Burst?
+    /// Set when restoring the previous application failed: takeover stays off for this run.
+    public private(set) var disabled = false
+    /// `true` while a burst is active (the status item would turn red).
+    public var onActiveChange: ((Bool) -> Void)?
+
+    public init(background: InputBackend, poster: EventPoster, factory: EventFactory, activation: Activation, probe: SystemProbe,
+                abortFlag: Locked<Bool>, snapshot: @escaping () -> WindowSnapshot, group: @escaping () -> Set<pid_t>,
+                options: Options, clock: any KeyholeClock, log: Log = .disabled) {
+        self.background = background
+        self.poster = poster
+        self.factory = factory
+        self.activation = activation
+        self.probe = probe
+        self.abortFlag = abortFlag
+        self.snapshot = snapshot
+        self.group = group
+        self.options = options
+        self.clock = clock
+        self.log = log
+    }
+
+    public var id: BackendID { .takeover }
+    public var supportsDrag: Bool { true }
+    public var isActive: Bool { burst != nil }
+
+    // MARK: Burst
+
+    private func begin(_ p: ResolvedPointer) throws {
+        guard burst == nil else { return }
+        guard !disabled else { throw BackendRefusal(.sideEffect, "takeover is off after a failed restore") }
+        // Step 1: never while someone is using the Mac.
+        guard probe.hidIdleSeconds() >= options.idleSeconds else { throw BackendRefusal(.localUserActive) }
+        // Step 2: what to put back afterwards.
+        let now = clock.monotonic()
+        let saved = Burst(savedCursor: probe.cursorPosition(), previousPid: probe.frontPid(), lastWarp: nil,
+                          lastRemote: now, lastOwnPost: now, held: nil)
+        abortFlag.set(false)
+        // Step 3: the activation ladder.
+        if activation.activate(pid: p.pid, windowId: p.windowId) == .failed {
+            throw BackendRefusal(.sideEffect, "the target could not be activated")
+        }
+        burst = saved
+        burst?.lastOwnPost = clock.monotonic()
+        onActiveChange?(true)
+        log.info("takeover burst started")
+    }
+
+    /// Step 4: the check before every HID post.
+    private func check(_ p: ResolvedPointer) -> TakeoverCheck.Failure? {
+        guard let burst else { return .aborted }
+        let now = clock.monotonic()
+        let all = snapshot().all
+        let members = group()
+        return TakeoverCheck.evaluate(
+            abort: abortFlag.value,
+            localActivity: TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: now - burst.lastOwnPost),
+            frontIsTarget: probe.frontPid().map(members.contains) ?? false,
+            topmost: TakeoverCheck.topmost(at: p.global, in: all),
+            group: members, cursor: probe.cursorPosition(), lastWarp: burst.lastWarp)
+    }
+
+    /// Step 5: warp, then post at the HID tap.
+    private func post(_ built: BuiltEvent?, at point: CGPoint) throws {
+        guard let built else { throw BackendRefusal(.noPermission, "event could not be built") }
+        poster.warpCursor(to: point)
+        poster.postHID(built)
+        let now = clock.monotonic()
+        burst?.lastWarp = point
+        burst?.lastOwnPost = now
+        burst?.lastRemote = now
+    }
+
+    /// Step 6: release what is held, put the cursor back, restore the previous application.
+    private func end(localUserActive: Bool) {
+        guard let ended = burst else { return }
+        burst = nil
+        if let held = ended.held, let up = factory.hidMouse(.mouseUp, at: held.point, button: held.button, clickState: held.count, flags: held.flags) {
+            // At the last in-target position, without warping. Whether WindowServer routes this up
+            // to the window that got the down is unverified.
+            poster.postHID(up)
+        }
+        // The cursor is not pulled away from a user who has just taken the mouse.
+        if !localUserActive, let cursor = ended.savedCursor { poster.warpCursor(to: cursor) }
+        if !localUserActive, let previous = ended.previousPid, !group().contains(previous) {
+            if activation.activate(pid: previous, windowId: nil) == .failed {
+                disabled = true
+                log.warn("takeover: the previous application could not be restored; takeover is off for this run")
+            }
+        }
+        onActiveChange?(false)
+        log.info("takeover burst ended", ["local_user": localUserActive])
+    }
+
+    private func guarded(_ p: ResolvedPointer) throws {
+        if let failure = check(p) {
+            end(localUserActive: failure == .localActivity || failure == .cursorMoved || failure == .aborted)
+            throw BackendRefusal(failure.note, "takeover check failed")
+        }
+    }
+
+    // MARK: InputBackend
+
+    public func press(_ p: ResolvedPointer, button: Button, down: Bool, count: Int, flags: CGEventFlags) throws {
+        if down {
+            try begin(p)
+            try guarded(p)
+            try post(factory.hidMouse(.mouseDown, at: p.global, button: button, clickState: count, flags: flags), at: p.global)
+            burst?.held = Held(button: button, point: p.global, flags: flags, count: count)
+        } else {
+            // An up without a burst has nothing to release.
+            guard burst != nil else { return }
+            try guarded(p)
+            try post(factory.hidMouse(.mouseUp, at: p.global, button: button, clickState: count, flags: flags), at: p.global)
+            burst?.held = nil
+        }
+    }
+
+    public func drag(_ p: ResolvedPointer, button: Button, flags: CGEventFlags) throws {
+        guard burst != nil else { return }
+        try guarded(p)
+        try post(factory.hidMouse(.mouseDragged, at: p.global, button: button, clickState: 1, flags: flags), at: p.global)
+        burst?.held?.point = p.global
+    }
+
+    public func scroll(_ p: ResolvedPointer, dx: Int32, dy: Int32, flags: CGEventFlags) throws {
+        try begin(p)
+        try guarded(p)
+        try post(factory.hidScroll(at: p.global, dx: dx, dy: dy, flags: flags), at: p.global)
+    }
+
+    public func key(vk: UInt16, down: Bool, flags: CGEventFlags, route: KeyRoute, repeat isRepeat: Bool) throws {
+        burst?.lastRemote = clock.monotonic()
+        guard options.hidKeys, burst != nil else {
+            // The default: keys stay pid-routed, also under takeover.
+            try background.key(vk: vk, down: down, flags: flags, route: route, repeat: isRepeat)
+            return
+        }
+        // --unsafe-takeover-hid-keys: checks (a) and (b) and Secure Input before each key. A focus
+        // change between this check and the post types into another application.
+        if probe.secureInputEnabled() { throw BackendRefusal(.secureInput) }
+        if abortFlag.value {
+            end(localUserActive: true)
+            throw BackendRefusal(.localUserActive)
+        }
+        guard probe.frontPid().map(group().contains) ?? false else {
+            end(localUserActive: false)
+            throw BackendRefusal(.sideEffect, "the target is not frontmost")
+        }
+        guard let built = factory.key(vk: vk, down: down, flags: flags, isRepeat: isRepeat, pid: route.pid) else {
+            throw BackendRefusal(.noPermission, "event could not be built")
+        }
+        poster.postHID(built)
+        burst?.lastOwnPost = clock.monotonic()
+    }
+
+    public func text(chunk: [UInt16], route: KeyRoute) throws {
+        burst?.lastRemote = clock.monotonic()
+        try background.text(chunk: chunk, route: route)
+    }
+
+    public func idle() {
+        background.idle()
+        guard let burst else { return }
+        let now = clock.monotonic()
+        if abortFlag.value || TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: now - burst.lastOwnPost) {
+            end(localUserActive: true)
+        } else if now - burst.lastRemote >= options.burstIdle {
+            end(localUserActive: false)
+        }
+    }
+
+    /// Ends a burst at once (mode change, flush, shutdown).
+    public func finish() {
+        end(localUserActive: false)
+    }
+}

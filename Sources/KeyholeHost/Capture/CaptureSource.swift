@@ -105,6 +105,10 @@ public final class CaptureSource: FrameSource {
     /// unmasked, when no newer frame arrived.
     static let unmaskDelay: TimeInterval = 0.15
 
+    /// Called on the `tracker` queue with the pids of the new target group, before the windows are
+    /// classified again (the panel guard keeps its own copy of the group).
+    public var onGroupChange: (([pid_t]) -> Void)?
+
     public init(config: Config, clock: any KeyholeClock, log: Log, audit: AuditLog? = nil,
                 classifier: WindowClassifying = UnguardedClassifier()) {
         self.config = config
@@ -264,6 +268,7 @@ public final class CaptureSource: FrameSource {
         group = resolved
         groupBox.set(resolved)
         guard pidsChanged else { return snapshot }
+        onGroupChange?(resolved?.pids ?? [])
         windowTracker.setGroup(resolved?.pids ?? [])
         log.info("target group changed", ["processes": resolved?.pids.count ?? 0, "running": resolved != nil])
         if resolved == nil {

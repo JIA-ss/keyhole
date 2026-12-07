@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for Keyhole.app and KeyholeFixture.app (docs/design.md 12.1). scripts/make-app.sh
+     replaces the @NAME@ placeholders. No entitlements, no sandbox; the hardened runtime is a
+     signing option (scripts/sign.sh). -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>@EXECUTABLE@</string>
+	<key>CFBundleIdentifier</key>
+	<string>@BUNDLE_ID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>@NAME@</string>
+	<key>CFBundleDisplayName</key>
+	<string>@NAME@</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<!-- An accessory application: no Dock icon, no menu bar, never the active application. -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License</string>
+	<!-- macOS shows its own wording for Screen Recording, Accessibility and event posting; these
+	     strings say in the bundle what each permission is used for. -->
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>@NAME@ streams the windows of the one application you chose to your own browser.</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>@NAME@ uses Accessibility to tell that application's file dialogs from its other windows, so that a remote user cannot browse your files, and to send it the remote user's clicks and keys.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>@NAME@ does not send Apple events.</string>
+</dict>
+</plist>

@@ -8,10 +8,10 @@ import KeyholeCore
 /// prompt); target identity and the full-access rule; listener, blocking until it is ready; only
 /// then the process reports that it is listening.
 ///
-/// This milestone has no capture and no input delivery. The picture comes from `TestPatternSource`
-/// when the hidden `--test-pattern` flag is given and from `UnavailableFrameSource` otherwise; input
-/// goes to `RecordingInputSink` with `--test-hooks` and to `UnavailableInputSink` otherwise. Later
-/// stages replace both behind the `FrameSource` and `InputSink` protocols.
+/// The picture comes from `CaptureSource`, or from `TestPatternSource` with the hidden
+/// `--test-pattern` flag. Input goes to `InputRouter`; with `--test-hooks` alone it goes to
+/// `RecordingInputSink` (nothing is resolved or delivered), with `--test-dry-input` to a real router
+/// whose poster only records, and with `--test-pattern` (no target) to `UnavailableInputSink`.
 public enum ServeCommand {
     /// Everything `serve` decides before it opens a socket. Split from `run` so that it can be
     /// checked by `doctor` and by tests without starting a server.
@@ -54,7 +54,8 @@ public enum ServeCommand {
 
         if insideAppBundle || underLaunchd {
             let refused = [("test-hooks", config.testHooks), ("test-password-from-env", config.testPasswordFromEnv),
-                           ("test-pattern", config.testPattern)].filter(\.1).map { "--" + $0.0 }
+                           ("test-pattern", config.testPattern), ("test-dry-input", config.testDryInput),
+                           ("test-deliver-input", config.testDeliverInput)].filter(\.1).map { "--" + $0.0 }
             if !refused.isEmpty {
                 let place = insideAppBundle ? "inside an app bundle" : "under launchd"
                 return .failure(Failure(message: "\(refused.joined(separator: ", ")) is refused \(place)",
@@ -175,23 +176,66 @@ public enum ServeCommand {
 
         let source: FrameSource
         let target: ServerMessage.Target
+        var recorder: RecordingInputSink?
+        var recordingPoster: RecordingPoster?
+        var stack: InputStack?
+        let sink: InputSink?
         if config.testPattern {
             source = TestPatternSource(clock: clock, fps: min(config.jpegFps, config.effectiveFps))
             target = ServerMessage.Target(name: "Test pattern", bundle: "dev.keyhole.test-pattern")
+            if config.viewOnly {
+                sink = nil
+            } else if config.testHooks {
+                recorder = RecordingInputSink(allowTakeover: config.allowTakeover)
+                sink = recorder
+            } else {
+                sink = UnavailableInputSink(permitted: permissions.input)
+            }
         } else {
-            source = CaptureSource(config: config, clock: clock, log: log, audit: audit)
-            target = ServerMessage.Target(name: resolved?.name ?? identity.name,
-                                          bundle: identity.bundleId ?? resolved?.bundleId ?? "")
-        }
-        var recorder: RecordingInputSink?
-        let sink: InputSink?
-        if config.viewOnly {
-            sink = nil
-        } else if config.testHooks {
-            recorder = RecordingInputSink(allowTakeover: config.allowTakeover)
-            sink = recorder
-        } else {
-            sink = UnavailableInputSink(permitted: permissions.input)
+            // The panel guard classifies windows for capture (masking) and for input. It is not
+            // built for a view-only server or when the owner switched it off.
+            let panelGuard: PanelGuard? = config.viewOnly || config.unsafeNoPanelGuard ? nil : PanelGuard(clock: clock)
+            let capture = CaptureSource(config: config, clock: clock, log: log, audit: audit,
+                                        classifier: panelGuard ?? UnguardedClassifier())
+            capture.onGroupChange = { [weak panelGuard] pids in panelGuard?.setGroup(pids) }
+            source = capture
+            let bundleId = identity.bundleId ?? resolved?.bundleId
+            target = ServerMessage.Target(name: resolved?.name ?? identity.name, bundle: bundleId ?? "")
+            if config.viewOnly {
+                sink = nil
+            } else if config.testHooks && !config.testDryInput && !config.testDeliverInput {
+                recorder = RecordingInputSink(allowTakeover: config.allowTakeover)
+                sink = recorder
+            } else {
+                let poster: EventPoster
+                let permitted: () -> Bool
+                if config.testDryInput {
+                    // Nothing is posted: the whole stage runs and the poster remembers.
+                    let recording = RecordingPoster()
+                    recordingPoster = recording
+                    poster = recording
+                    permitted = { true }
+                } else {
+                    poster = LivePoster()
+                    permitted = { SystemState.preflightPermissions().input }
+                }
+                let built = InputStack(InputStack.Parameters(
+                    config: config, environment: capture, panelGuard: panelGuard, poster: poster, permissions: permitted,
+                    clock: clock, log: log, directory: directory, targetKind: targetKind, bundleId: bundleId,
+                    monitorSideEffects: !config.testDryInput))
+                built.start()
+                stack = built
+                sink = built.router
+                if !config.testDryInput {
+                    // The capability table (design 9.7): what resolved in this process.
+                    let caps = SkyLight.shared.capabilities
+                    log.info("input capabilities", ["bg_post": caps.has(.bgPost), "bg_window_location": caps.has(.bgWindowLocation),
+                                                    "bg_focus_record": caps.has(.bgFocusRecord),
+                                                    "bg_auth_envelope": caps.has(.bgAuthEnvelope),
+                                                    "front_read": caps.has(.frontRead), "front_set": caps.has(.frontSet),
+                                                    "ax_window_id": caps.has(.axWindowId)])
+                }
+            }
         }
 
         let hub = Hub(config: config, queue: queue, clock: clock, auth: authState, source: source, sink: sink,
@@ -205,10 +249,12 @@ public enum ServeCommand {
         server.delegate = router
         if let offsetClock {
             let hooks = TestHooks(clock: offsetClock, sink: recorder)
+            hooks.poster = recordingPoster
             hooks.afterClockChange = { [weak server] in server?.tick() }
             hooks.stats = { [weak server, weak hub] in
                 .obj(("connections", .int(server?.connectionCount ?? 0)), ("clients", .int(hub?.clientCount ?? 0)),
-                     ("sessions", .int(authState.sessions.count)), ("source", source.debugStats ?? .null))
+                     ("sessions", .int(authState.sessions.count)), ("source", source.debugStats ?? .null),
+                     ("input", stack?.router.debugStats ?? .null))
             }
             router.hooks = hooks
         }
@@ -271,6 +317,7 @@ public enum ServeCommand {
                 watcher.stop()
                 pathMonitor?.cancel()
                 hub.shutdown()
+                stack?.router.stop()
                 // Give the close frames a moment to leave before the sockets go away.
                 queue.asyncAfter(deadline: .now() + .milliseconds(300)) {
                     server.stop()
@@ -289,7 +336,7 @@ public enum ServeCommand {
         let keepAlive = Timer(timeInterval: 3600, repeats: true) { _ in }
         RunLoop.main.add(keepAlive, forMode: .common)
         while true {
-            withExtendedLifetime((signalSources, watcher, router, hub, server)) {
+            withExtendedLifetime((signalSources, watcher, router, hub, server, stack)) {
                 if CFRunLoopRunInMode(.defaultMode, 3600, false) == .finished {
                     Thread.sleep(forTimeInterval: 0.2)
                 }

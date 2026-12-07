@@ -39,6 +39,7 @@ public final class RecordingInputSink: InputSink {
     }
 
     public var onStatusChange: (() -> Void)?
+    public var onNote: ((NoteKind, NoteReason) -> Void)?
 
     private func append(_ entry: JSONValue) {
         state.withLock {
@@ -103,6 +104,8 @@ public final class RecordingInputSink: InputSink {
 /// | `POST /api/test/clock?advance=<seconds>` | moves the server clock forward and runs the timers once |
 /// | `GET /api/test/input-log` | events the recording sink accepted, oldest first |
 /// | `POST /api/test/input-log?clear=1` | empties that log |
+/// | `GET /api/test/posted` | with `--test-dry-input`: what the input stage would have posted |
+/// | `POST /api/test/posted?clear=1` | empties that log |
 /// | `GET /api/test/stats` | connections, WebSocket clients, sessions |
 public final class TestHooks {
     private let clock: OffsetClock
@@ -111,6 +114,8 @@ public final class TestHooks {
     public var afterClockChange: (() -> Void)?
     /// Counters for `/api/test/stats`; set by `serve`.
     public var stats: (() -> JSONValue)?
+    /// The poster of `--test-dry-input`: what the input stage would have posted.
+    public var poster: RecordingPoster?
 
     public init(clock: OffsetClock, sink: RecordingInputSink?) {
         self.clock = clock
@@ -151,6 +156,11 @@ public final class TestHooks {
             return .json(200, .obj(("events", .array(sink?.entries ?? []))))
         case ("/api/test/input-log", .post):
             sink?.removeAll()
+            return .json(200, .obj(("events", .array([]))))
+        case ("/api/test/posted", .get):
+            return .json(200, .obj(("events", .array(poster?.jsonEntries ?? []))))
+        case ("/api/test/posted", .post):
+            poster?.removeAll()
             return .json(200, .obj(("events", .array([]))))
         case ("/api/test/stats", .get):
             return .json(200, stats?() ?? .obj())

@@ -529,6 +529,17 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
             out["buttonClicks"] = buttonClicks
             out["popUp"] = popUpButton?.titleOfSelectedItem ?? ""
             out["scrollOffset"] = Double(scrollView?.contentView.bounds.origin.y ?? 0)
+            // Where the controls are, in points from the top-left corner of the window frame (the
+            // rectangle the window list reports), for input tests.
+            var controls: [String: Any] = [:]
+            let named: [(String, NSView?)] = [("button", button), ("text", textField), ("secure", secureField),
+                                              ("popup", popUpButton), ("scroll", scrollView)]
+            for (name, view) in named {
+                guard let view else { continue }
+                let r = view.convert(view.bounds, to: nil)
+                controls[name] = [Double(r.minX), Double(window.frame.height - r.maxY), Double(r.width), Double(r.height)]
+            }
+            out["controls"] = controls
         }
         if let solid {
             out["color"] = [solid.color.r, solid.color.g, solid.color.b]

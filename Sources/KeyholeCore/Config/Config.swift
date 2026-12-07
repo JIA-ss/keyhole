@@ -81,6 +81,12 @@ public struct Config: Sendable, Equatable {
     public var testPasswordFromEnv = false
     /// Hidden `--test-pattern`: a synthetic picture replaces the capture. Command line only.
     public var testPattern = false
+    /// Hidden `--test-dry-input`: the real input pipeline (gates, hit-testing, backends) runs, but
+    /// every event is recorded instead of posted. Command line only; needs `--test-hooks`.
+    public var testDryInput = false
+    /// Hidden `--test-deliver-input`: with `--test-hooks`, events are really delivered to the target
+    /// instead of being recorded (tier 3 tests against the fixture). Command line only.
+    public var testDeliverInput = false
 
     /// Things the owner should know that do not stop `serve` (printed and logged at start).
     public var warnings: [String] = []
@@ -150,6 +156,8 @@ public struct Config: Sendable, Equatable {
         if testHooks { out.append("test-hooks") }
         if testPasswordFromEnv { out.append("test-password-from-env") }
         if testPattern { out.append("test-pattern") }
+        if testDryInput { out.append("test-dry-input") }
+        if testDeliverInput { out.append("test-deliver-input") }
         return out
     }
 }
@@ -414,6 +422,15 @@ extension Config {
         c.testHooks = flag("test-hooks")
         c.testPasswordFromEnv = flag("test-password-from-env")
         c.testPattern = flag("test-pattern")
+        c.testDryInput = flag("test-dry-input")
+        c.testDeliverInput = flag("test-deliver-input")
+        if c.testDryInput || c.testDeliverInput {
+            guard c.testHooks else { throw ConfigError("--test-dry-input and --test-deliver-input need --test-hooks") }
+            guard !(c.testDryInput && c.testDeliverInput) else {
+                throw ConfigError("--test-dry-input and --test-deliver-input cannot be combined")
+            }
+            guard !c.testPattern else { throw ConfigError("--test-pattern has no target to send input to") }
+        }
 
         // Warnings: consistent but probably not what was meant.
         if c.fps > c.maxFps {

@@ -144,6 +144,8 @@ public enum ArgParser {
     /// the Host refuses them inside an app bundle.
     public static let hiddenServeOptions: [OptionSpec] = [
         OptionSpec(name: "test-pattern", kind: .flag, help: "testing only: stream a synthetic picture instead of a capture"),
+        OptionSpec(name: "test-dry-input", kind: .flag, help: "testing only: run the input pipeline but record events instead of posting them"),
+        OptionSpec(name: "test-deliver-input", kind: .flag, help: "testing only: deliver input for real although --test-hooks is on"),
     ]
 
     public static func spec(named name: String) -> OptionSpec? {
@@ -156,10 +158,10 @@ public enum ArgParser {
           keyhole serve [options]
           keyhole set-password [--lan] [--generate]
           keyhole unlock-logins
-          keyhole setup                  must be started through LaunchServices
+          keyhole setup [--request-permissions]   must be started through LaunchServices
           keyhole doctor [--json]        exit 0 ok, 2 permission missing, 3 not self-responsible, 4 config/bind error
           keyhole list-apps
-          keyhole selftest [--capture] [--input] [--takeover] [--report <path>]   fixture only
+          keyhole selftest [--capture] [--input] [--takeover] [--report <path>] [--request-permissions] [--fixture <path>]   fixture only
           keyhole version
 
         serve options (precedence: flag, KEYHOLE_* environment, config file, default):
@@ -190,8 +192,10 @@ public enum ArgParser {
             _ = try simpleFlags(rest, allowed: [], valued: [])
             return ParsedCommand(command: .unlockLogins)
         case "setup":
-            _ = try simpleFlags(rest, allowed: [], valued: [])
-            return ParsedCommand(command: .setup)
+            let f = try simpleFlags(rest, allowed: ["request-permissions"], valued: [])
+            var extras = ConfigLayer()
+            if f.flags.contains("request-permissions") { extras.values["request-permissions"] = .bool(true) }
+            return ParsedCommand(command: .setup, flags: extras)
         case "doctor":
             // `doctor` accepts the serve options too, so it can check the same configuration.
             var remaining: [String] = []
@@ -205,9 +209,16 @@ public enum ArgParser {
             _ = try simpleFlags(rest, allowed: [], valued: [])
             return ParsedCommand(command: .listApps)
         case "selftest":
-            let f = try simpleFlags(rest, allowed: ["capture", "input", "takeover"], valued: ["report"])
+            let f = try simpleFlags(rest, allowed: ["capture", "input", "takeover", "request-permissions"],
+                                    valued: ["report", "fixture"])
+            // `--request-permissions` and `--fixture` travel in `flags`, so the command value keeps
+            // its shape.
+            var extras = ConfigLayer()
+            if f.flags.contains("request-permissions") { extras.values["request-permissions"] = .bool(true) }
+            if let fixture = f.values["fixture"] { extras.values["fixture"] = .scalar(fixture) }
             return ParsedCommand(command: .selftest(capture: f.flags.contains("capture"), input: f.flags.contains("input"),
-                                                    takeover: f.flags.contains("takeover"), report: f.values["report"]))
+                                                    takeover: f.flags.contains("takeover"), report: f.values["report"]),
+                                 flags: extras)
         case "version", "--version", "-V":
             return ParsedCommand(command: .version)
         case "help", "--help", "-h":

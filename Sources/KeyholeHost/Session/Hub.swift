@@ -25,6 +25,7 @@ public final class Hub: FrameSourceDelegate {
     private var aggregator = AuditAggregator()
     private var lastKeyRequest: [VideoCodec: TimeInterval] = [:]
     private var shuttingDown = false
+    private var sessionWasOK = true
     private var lastFlowFeedback: TimeInterval = 0
     /// At most this often a JPEG client that fell behind is sent the newest picture again.
     static let staleRequestInterval: TimeInterval = 0.08
@@ -58,6 +59,15 @@ public final class Hub: FrameSourceDelegate {
             guard let self else { return }
             self.queue.async { self.broadcastState() }
         }
+        // Refusals the sink decides after `submit` returned go to whoever controls now.
+        sink?.onNote = { [weak self] kind, why in
+            guard let self else { return }
+            self.queue.async {
+                guard let controller = self.controller, let client = self.clients[controller] else { return }
+                self.note(client, kind: kind, why: why, now: self.clock.monotonic())
+            }
+        }
+        sessionWasOK = source.status.session == .ok
     }
 
     // MARK: Facts for the router
@@ -473,6 +483,10 @@ public final class Hub: FrameSourceDelegate {
         }
         if let why = sink.submit(event, from: client.session.logId) {
             note(client, kind: event.noteKind, why: why, now: now)
+            // Three queue overflows in 10 s: the connection is closed (design 6.6).
+            if why == .inputOverflow, !client.overflows.allow(now: now) {
+                close(client, code: WSCloseCode.policyViolation, reason: "input overflow")
+            }
         }
     }
 
@@ -578,7 +592,14 @@ public final class Hub: FrameSourceDelegate {
     }
 
     public func frameSourceStatusDidChange(_ source: FrameSource) {
-        queue.async { self.broadcastState() }
+        queue.async {
+            // Lock, fast user switching or the screen saver: nothing queued may be delivered later
+            // and nothing may stay held (design 9.1).
+            let ok = source.status.session == .ok
+            if self.sessionWasOK && !ok { self.sink?.flush(.hostLocked) }
+            self.sessionWasOK = ok
+            self.broadcastState()
+        }
     }
 
     /// Fan-out of one encoded frame (design 7.3).
