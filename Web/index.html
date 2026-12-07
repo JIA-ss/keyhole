@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Keyhole</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="toolbar">
+  <span id="status" class="status" data-state="connecting" role="status"><span class="dot" aria-hidden="true"></span><span id="status-text" data-i18n="status.connecting">Connecting…</span></span>
+  <button id="btn-reload" type="button" hidden data-i18n="btn.reload">Reload</button>
+  <span id="target-name" class="target"></span>
+  <span id="badge-role" class="badge" hidden></span>
+  <span id="badge-codec" class="badge" hidden></span>
+  <span id="stats" class="stats"></span>
+  <span class="spacer"></span>
+  <button id="btn-control" type="button" hidden></button>
+  <button id="btn-mode" type="button" hidden data-i18n-title="tip.mode"></button>
+  <button id="btn-paste" type="button" hidden data-i18n-title="tip.paste"></button>
+  <button id="btn-fit" type="button" data-i18n="btn.fit" data-i18n-title="tip.fit">Fit</button>
+  <button id="btn-actual" type="button" data-i18n="btn.actual" data-i18n-title="tip.actual">1:1</button>
+  <form method="post" action="/logout"><button type="submit" data-i18n="btn.logout">Sign out</button></form>
+</header>
+<main id="viewport">
+  <canvas id="screen" width="2" height="2"></canvas>
+  <textarea id="ime" class="ime" rows="1" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Keyboard input"></textarea>
+  <p id="placeholder" class="placeholder" data-i18n="placeholder.waiting">Waiting for the first picture…</p>
+</main>
+<div id="banners" class="banners"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<dialog id="dlg-take">
+  <form method="dialog">
+    <h2 data-i18n="dialog.take_title">Take control?</h2>
+    <p data-i18n="dialog.take_body">The browser that is in control now will be switched to watching.</p>
+    <div class="dialog-buttons">
+      <button value="cancel" data-i18n="btn.cancel">Cancel</button>
+      <button value="take" class="primary" data-i18n="btn.take">Take control</button>
+    </div>
+  </form>
+</dialog>
+<noscript><p class="placeholder">Keyhole needs JavaScript to show the app. / Keyhole 需要 JavaScript 才能显示应用。</p></noscript>
+</body>
+</html>

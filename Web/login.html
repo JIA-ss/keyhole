@@ -1,0 +1,54 @@
+<!doctype html>
+<!--
+  Keyhole sign-in page. No script: a plain form POST to /login.
+
+  The server selects a variant by adding classes to the body tag, whose class attribute holds the
+  single word login. That opening tag occurs exactly once in this file (this comment avoids
+  spelling it out), so a plain string replacement of the tag is safe. login.css then shows the
+  matching notice. Classes:
+    s-cleartext   the request arrived over an unencrypted connection (design 5.1, GET /login)
+    s-wrong       401: wrong password
+    s-limited     429: too many attempts
+    s-no-lan      unencrypted sign-in is refused because no LAN password is set (the form is hidden)
+  Example of the class value:  login s-cleartext s-wrong
+  Texts are bilingual because a script-less page cannot read navigator.language.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Keyhole · Sign in</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="login.css">
+</head>
+<body class="login">
+<main>
+  <h1><img src="favicon.svg" alt="" width="28" height="28"> Keyhole</h1>
+
+  <p class="notice warn n-cleartext" role="alert">
+    Unencrypted connection: anyone on this network path can read the password you type here and watch the session.
+    <span lang="zh-CN">连接未加密：此网络路径上的任何人都可以看到你输入的密码并查看会话。</span>
+  </p>
+  <p class="notice error n-wrong" role="alert">
+    Wrong password.
+    <span lang="zh-CN">密码错误。</span>
+  </p>
+  <p class="notice error n-limited" role="alert">
+    Too many attempts. Wait a while and try again.
+    <span lang="zh-CN">尝试次数过多，请稍后再试。</span>
+  </p>
+  <p class="notice error n-no-lan" role="alert">
+    Sign-in over an unencrypted connection is turned off because no LAN password is set on the Mac.
+    Use the HTTPS address, or set one on the Mac with <code>keyhole set-password --lan</code>.
+    <span lang="zh-CN">Mac 上未设置局域网密码，因此已禁止通过未加密连接登录。请使用 HTTPS 地址，或在 Mac 上运行 <code>keyhole set-password --lan</code> 设置。</span>
+  </p>
+
+  <form method="post" action="/login" autocomplete="off">
+    <label for="password">Password <span lang="zh-CN">密码</span></label>
+    <input id="password" name="password" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" required autofocus>
+    <button type="submit">Sign in <span lang="zh-CN">登录</span></button>
+  </form>
+</main>
+</body>
+</html>

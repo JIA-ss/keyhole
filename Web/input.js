@@ -1,0 +1,565 @@
+// Client input capture (design 6.5 and 9.6): pointer, click counting, wheel, keyboard, IME.
+// The top half is pure and runs under Node for tests; InputController binds it to the page.
+
+import { msg, Mods, Limits, splitText } from './proto.js';
+import { isModifier, isNeverSent } from './keymap.js';
+import { translateKey, pointerMods } from './winkeys.js';
+
+// ---- coordinates (6.5) -------------------------------------------------------------------
+
+export const NORM_MAX = 1 - 1e-6;
+
+// rect: { left, top, width, height } of the canvas in client coordinates.
+export function normalize(clientX, clientY, rect) {
+  return { nx: (clientX - rect.left) / rect.width, ny: (clientY - rect.top) / rect.height };
+}
+// A button down, or a move with no button held, counts only inside the picture.
+export function inRange(nx, ny) {
+  return nx >= 0 && nx < 1 && ny >= 0 && ny < 1;
+}
+// While a button is held the point is clamped into [0, 1 - 1e-6]. NaN maps to 0.
+export function clampNorm(v) {
+  if (!(v >= 0)) return 0;
+  return v > NORM_MAX ? NORM_MAX : v;
+}
+
+// ---- click counting ----------------------------------------------------------------------
+
+// PointerEvent.detail is 0 on pointerdown, so the count is computed here: same button, within
+// 500 ms and 4 CSS px of the previous down -> count + 1, clamped to 1..3.
+export class ClickCounter {
+  constructor({ intervalMs = 500, radiusPx = 4 } = {}) {
+    this.intervalMs = intervalMs;
+    this.radiusPx = radiusPx;
+    this.last = null;
+  }
+  down(button, timeMs, x, y) {
+    const p = this.last;
+    let n = 1;
+    if (p && p.button === button && timeMs - p.t >= 0 && timeMs - p.t <= this.intervalMs &&
+        Math.abs(x - p.x) <= this.radiusPx && Math.abs(y - p.y) <= this.radiusPx) {
+      n = Math.min(3, p.n + 1);
+    }
+    this.last = { button, t: timeMs, x, y, n };
+    return n;
+  }
+  reset() {
+    this.last = null;
+  }
+}
+
+// ---- wheel -------------------------------------------------------------------------------
+
+const LINE_PX = 16;
+
+// Deltas accumulate as floats; take() returns the integer part once per animation frame and
+// carries the fractional remainder. Each value is clamped to +-2000; the excess is dropped.
+export class WheelAccumulator {
+  constructor() {
+    this.ax = 0;
+    this.ay = 0;
+  }
+  add(deltaX, deltaY, deltaMode, pageHeightPx) {
+    const f = deltaMode === 1 ? LINE_PX : deltaMode === 2 ? pageHeightPx : 1;
+    if (Number.isFinite(deltaX)) this.ax += deltaX * f;
+    if (Number.isFinite(deltaY)) this.ay += deltaY * f;
+  }
+  take() {
+    const ix = Math.trunc(this.ax);
+    const iy = Math.trunc(this.ay);
+    this.ax -= ix;
+    this.ay -= iy;
+    const c = (v) => (v > Limits.wheelMax ? Limits.wheelMax : v < -Limits.wheelMax ? -Limits.wheelMax : v) || 0;
+    return { dx: c(ix), dy: c(iy) };
+  }
+  reset() {
+    this.ax = 0;
+    this.ay = 0;
+  }
+}
+
+// When the browser already turned Shift+wheel into a horizontal delta, Shift must not travel
+// again, or the Mac would turn it back.
+export function wheelMods(ev, isMac) {
+  let mods = pointerMods(ev, isMac);
+  if (ev.shiftKey && ev.deltaX !== 0 && ev.deltaY === 0) mods &= ~Mods.SHIFT;
+  return mods;
+}
+
+// ---- keyboard decision -------------------------------------------------------------------
+
+function isPrintable(key) {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const cps = [...key];
+  if (cps.length === 1) {
+    const cp = key.codePointAt(0);
+    return !(cp < 0x20 || (cp >= 0x7f && cp <= 0x9f));
+  }
+  return /[^\x00-\x7f]/.test(key); // named keys are ASCII words; anything else is text
+}
+
+// Decides what a keydown means. `ev` is a KeyboardEvent or a plain object with the same fields
+// (plus `altGraph` in place of getModifierState). env: { isMac, caps, pasteMode }.
+//   ignore  leave the event alone (the browser may act on it)
+//   text    let it reach the IME field; it arrives through `input` / composition events
+//   paste   let the browser paste its own clipboard into the IME field
+//   hint    show a one-line hint, send nothing
+//   send    { vk, mods, ch?, rep } -> a `k` message; the caller prevents the default
+export function classifyKeydown(ev, env) {
+  const { isMac = false, caps = {}, pasteMode = 'local' } = env || {};
+  if (ev.isComposing || ev.keyCode === 229) return { action: 'ignore' };
+  const key = ev.key;
+  if (key === 'Dead' || key === 'Process' || key === 'Unidentified') return { action: 'text' };
+  if (isModifier(ev.code, key)) return { action: 'ignore' };
+
+  const printable = isPrintable(key);
+  const altGraph = typeof ev.getModifierState === 'function' ? ev.getModifierState('AltGraph') : !!ev.altGraph;
+  const chord = !!(ev.ctrlKey || ev.metaKey || ev.altKey);
+  if (printable) {
+    if (!chord || altGraph) return { action: 'text' };
+    // On a Mac, Option + key types a character (the Mac's AltGr); it is text, not a chord.
+    if (isMac && ev.altKey && !ev.ctrlKey && !ev.metaKey) return { action: 'text' };
+  }
+
+  const cmd = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+  if (printable && cmd && !ev.altKey) {
+    const lower = key.toLowerCase();
+    if (lower === 'v' && !(caps.paste && pasteMode === 'mac')) return { action: 'paste' };
+    if ((lower === 'c' || lower === 'x') && !caps.copy) return { action: 'hint', hint: 'copy_off' };
+  }
+
+  const tr = translateKey(ev, isMac);
+  if (!tr) return { action: 'ignore' };
+  if (tr.ch === undefined && isNeverSent(tr.vk)) return { action: 'ignore' };
+  const out = { action: 'send', vk: tr.vk, mods: tr.mods, rep: !!ev.repeat };
+  if (tr.ch !== undefined) out.ch = tr.ch;
+  return out;
+}
+
+// ---- ordered, paced output for text and keys ---------------------------------------------
+
+// The server limits `text` to 2000 UTF-16 units and 30 messages per second per connection.
+// Long pastes are cut into pieces and paced below that; keys sent meanwhile wait behind the
+// queued text so "paste, then Enter" keeps its order.
+export class OrderedSender {
+  constructor({ send, now = () => performance.now(), setTimer = (cb, ms) => setTimeout(cb, ms), clearTimer = (id) => clearTimeout(id),
+                unitsPerSec = 1800, msgsPerSec = 20, chunkUnits = 900 } = {}) {
+    this.send = send;
+    this.now = now;
+    this.setTimer = setTimer;
+    this.clearTimer = clearTimer;
+    this.unitsPerSec = unitsPerSec;
+    this.msgsPerSec = msgsPerSec;
+    this.chunkUnits = chunkUnits;
+    this.queue = [];
+    this.sent = []; // { t, units } within the last second
+    this.timer = null;
+  }
+  text(s) {
+    for (const piece of splitText(s, this.chunkUnits)) this.queue.push({ m: msg.text(piece), units: piece.length });
+    this.flush();
+  }
+  key(m) {
+    this.queue.push({ m, units: 0 });
+    this.flush();
+  }
+  get pending() {
+    return this.queue.length;
+  }
+  flush() {
+    if (this.timer !== null) {
+      this.clearTimer(this.timer);
+      this.timer = null;
+    }
+    const t = this.now();
+    while (this.sent.length && t - this.sent[0].t >= 1000) this.sent.shift();
+    while (this.queue.length) {
+      const item = this.queue[0];
+      if (item.units > 0) {
+        const used = this.sent.reduce((a, x) => a + x.units, 0);
+        if (this.sent.length >= this.msgsPerSec || (this.sent.length > 0 && used + item.units > this.unitsPerSec)) {
+          const wait = Math.max(1, 1000 - (t - this.sent[0].t));
+          this.timer = this.setTimer(() => {
+            this.timer = null;
+            this.flush();
+          }, wait);
+          return;
+        }
+        this.sent.push({ t, units: item.units });
+      }
+      this.queue.shift();
+      this.send(item.m);
+    }
+  }
+  clear() {
+    this.queue = [];
+    if (this.timer !== null) {
+      this.clearTimer(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+// ---- page binding ------------------------------------------------------------------------
+
+const UA_INTERVAL_MS = 30000;
+const MOVE_BACKLOG_BYTES = 65536;
+
+export class InputController {
+  // opts: canvas, ime (textarea), surface (positioned ancestor of both), send(messageObject),
+  //       bufferedAmount(), getGeomId(), isMac, onHint(name), win
+  constructor(opts) {
+    this.canvas = opts.canvas;
+    this.ime = opts.ime;
+    this.surface = opts.surface;
+    this.sendRaw = opts.send;
+    this.bufferedAmount = opts.bufferedAmount || (() => 0);
+    this.getGeomId = opts.getGeomId;
+    this.isMac = !!opts.isMac;
+    this.onHint = opts.onHint || (() => {});
+    this.win = opts.win || globalThis;
+
+    this.enabled = false;
+    this.caps = {};
+    this.pasteMode = 'local';
+    this.maxText = Limits.maxText;
+
+    this.clicks = new ClickCounter();
+    this.wheel = new WheelAccumulator();
+    this.out = new OrderedSender({ send: (m) => this.send(m) });
+    this.dirty = false; // an input message went out since the last `act release`
+    this.grab = null; // { pointerId, button, mask, x, y, n, mods }
+    this.pendingMove = null;
+    this.wheelAt = null; // { x, y, mods } of the latest wheel event
+    this.raf = 0;
+    this.pressed = new Map(); // code -> { vk, mods, ch }
+    this.composing = false;
+    this.swallowNextInput = false;
+    this.lastClick = { x: 0, y: 0 };
+    this.lastUA = -Infinity;
+    this.listeners = [];
+  }
+
+  setCaps(caps) {
+    this.caps = caps || {};
+  }
+  setMaxText(n) {
+    if (Number.isFinite(n) && n >= 1) this.maxText = Math.min(n, Limits.maxText);
+  }
+  setPasteMode(mode) {
+    this.pasteMode = mode === 'mac' ? 'mac' : 'local';
+  }
+  // Input is forwarded only while this client is the controller of an input-capable session.
+  setEnabled(on) {
+    on = !!on;
+    if (this.enabled === on) return;
+    if (!on) this.dropLocalState();
+    this.enabled = on;
+  }
+  // The connection went away: the server has released everything on its side.
+  connectionLost() {
+    this.dropLocalState();
+    this.out.clear();
+    this.dirty = false;
+  }
+
+  attach() {
+    const c = this.canvas;
+    const i = this.ime;
+    const w = this.win;
+    const on = (target, type, fn, opts) => {
+      target.addEventListener(type, fn, opts);
+      this.listeners.push(() => target.removeEventListener(type, fn, opts));
+    };
+    on(c, 'pointerdown', (e) => this.onPointerDown(e));
+    on(c, 'pointermove', (e) => this.onPointerMove(e));
+    on(c, 'pointerup', (e) => this.onPointerUp(e));
+    on(c, 'pointercancel', (e) => this.onPointerLost(e));
+    on(c, 'lostpointercapture', (e) => this.onPointerLost(e));
+    // No autoscroll, history navigation, context menu, selection or image drag over the picture.
+    for (const type of ['mousedown', 'mouseup', 'auxclick', 'contextmenu', 'dragstart', 'selectstart', 'dblclick']) {
+      on(c, type, (e) => e.preventDefault());
+    }
+    on(c, 'wheel', (e) => this.onWheel(e), { passive: false });
+
+    on(i, 'keydown', (e) => this.onKeyDown(e));
+    on(i, 'keyup', (e) => this.onKeyUp(e));
+    on(i, 'compositionstart', () => this.onCompositionStart());
+    on(i, 'compositionupdate', () => this.sizeIme());
+    on(i, 'compositionend', (e) => this.onCompositionEnd(e));
+    on(i, 'input', (e) => this.onInput(e));
+    on(i, 'paste', (e) => this.onPaste(e));
+    on(i, 'blur', () => this.releaseAll());
+    on(w, 'blur', () => this.releaseAll());
+    on(w, 'pagehide', () => this.releaseAll());
+    on(w, 'beforeunload', () => this.releaseAll());
+  }
+  detach() {
+    for (const off of this.listeners) off();
+    this.listeners = [];
+  }
+
+  // ---- shared helpers ----
+
+  send(m) {
+    if (m.t !== 'ua' && m.t !== 'act') this.dirty = true;
+    this.sendRaw(m);
+  }
+  humanTouched(ev) {
+    if (ev && ev.isTrusted === false) return;
+    const t = performance.now();
+    if (t - this.lastUA < UA_INTERVAL_MS) return;
+    this.lastUA = t;
+    this.send(msg.ua());
+  }
+  focusIme() {
+    if (this.win.document && this.win.document.activeElement === this.ime) return;
+    try {
+      this.ime.focus({ preventScroll: true });
+    } catch {
+      this.ime.focus();
+    }
+  }
+  dropLocalState() {
+    this.pressed.clear();
+    this.pendingMove = null;
+    this.wheel.reset();
+    this.wheelAt = null;
+    if (this.grab) {
+      const id = this.grab.pointerId;
+      this.grab = null;
+      try {
+        this.canvas.releasePointerCapture(id);
+      } catch { /* already released */ }
+    }
+  }
+  // Blur, hidden page, unload: finish a held button, forget held keys, ask the server to release.
+  // Without `force`, nothing is sent when no input went out since the previous release.
+  releaseAll(force = false) {
+    if (this.grab) this.endGrab(null);
+    this.dropLocalState();
+    if (this.enabled && (force || this.dirty)) this.send(msg.act('release'));
+    this.dirty = false;
+  }
+  schedule() {
+    if (this.raf) return;
+    this.raf = this.win.requestAnimationFrame(() => {
+      this.raf = 0;
+      this.tick();
+    });
+  }
+  // Once per animation frame: the newest move, then the accumulated wheel.
+  tick() {
+    const g = this.getGeomId();
+    const mv = this.pendingMove;
+    this.pendingMove = null;
+    if (mv && g !== null && g !== undefined && this.enabled && this.bufferedAmount() <= MOVE_BACKLOG_BYTES) {
+      this.send(msg.m({ g, x: mv.x, y: mv.y, b: mv.b, mods: mv.mods }));
+    }
+    const at = this.wheelAt;
+    if (at) {
+      this.wheelAt = null;
+      const { dx, dy } = this.wheel.take();
+      if ((dx !== 0 || dy !== 0) && g !== null && g !== undefined && this.enabled) {
+        this.send(msg.w({ g, x: at.x, y: at.y, dx, dy, mods: at.mods }));
+      }
+    }
+  }
+  point(ev) {
+    return normalize(ev.clientX, ev.clientY, this.canvas.getBoundingClientRect());
+  }
+
+  // ---- pointer ----
+
+  onPointerDown(ev) {
+    ev.preventDefault(); // keeps focus on the IME field; stops autoscroll and text selection
+    this.focusIme();
+    this.humanTouched(ev);
+    if (ev.button !== 0 && ev.button !== 2) return; // middle, back, forward: not in the protocol
+    if (!this.enabled || this.grab) return;
+    if (ev.button === 2 && !this.caps.rightClick) {
+      this.onHint('right_click_off');
+      return;
+    }
+    const g = this.getGeomId();
+    if (g === null || g === undefined) return;
+    const { nx, ny } = this.point(ev);
+    if (!inRange(nx, ny)) return;
+    const n = this.clicks.down(ev.button, ev.timeStamp, ev.clientX, ev.clientY);
+    const mods = pointerMods(ev, this.isMac);
+    this.grab = { pointerId: ev.pointerId, button: ev.button, mask: ev.button === 0 ? 1 : 2, x: nx, y: ny, n, mods };
+    this.pendingMove = null;
+    const s = this.surface.getBoundingClientRect();
+    this.lastClick = { x: ev.clientX - s.left + this.surface.scrollLeft, y: ev.clientY - s.top + this.surface.scrollTop };
+    if (!this.composing) {
+      // Parked at the click already, so an IME opens its candidate window near it.
+      this.ime.style.left = `${this.lastClick.x}px`;
+      this.ime.style.top = `${this.lastClick.y}px`;
+    }
+    try {
+      this.canvas.setPointerCapture(ev.pointerId);
+    } catch { /* synthetic pointer */ }
+    this.send(msg.b({ g, x: nx, y: ny, btn: ev.button, down: true, n, mods }));
+  }
+
+  onPointerMove(ev) {
+    const grab = this.grab;
+    if (grab) {
+      if (ev.pointerId !== grab.pointerId) return;
+      if ((ev.buttons & grab.mask) === 0) {
+        this.endGrab(ev); // released while another button stayed down: no pointerup arrives
+        return;
+      }
+      const { nx, ny } = this.point(ev);
+      grab.x = clampNorm(nx);
+      grab.y = clampNorm(ny);
+      grab.mods = pointerMods(ev, this.isMac);
+      this.pendingMove = { x: grab.x, y: grab.y, b: grab.mask, mods: grab.mods };
+      this.schedule();
+      return;
+    }
+    if (!this.enabled || !this.caps.hover || ev.buttons !== 0) return;
+    const { nx, ny } = this.point(ev);
+    if (!inRange(nx, ny)) return;
+    this.pendingMove = { x: nx, y: ny, b: 0, mods: pointerMods(ev, this.isMac) };
+    this.schedule();
+  }
+
+  onPointerUp(ev) {
+    if (!this.grab || ev.pointerId !== this.grab.pointerId) return;
+    if (ev.button !== this.grab.button && (ev.buttons & this.grab.mask) !== 0) return;
+    this.endGrab(ev);
+  }
+
+  onPointerLost(ev) {
+    if (!this.grab || ev.pointerId !== this.grab.pointerId) return;
+    this.endGrab(null); // synthetic up at the last known position
+  }
+
+  // An up is always sent for an accepted down, with the point clamped into the picture.
+  endGrab(ev) {
+    const grab = this.grab;
+    if (!grab) return;
+    this.grab = null;
+    this.pendingMove = null;
+    if (ev && Number.isFinite(ev.clientX)) {
+      const { nx, ny } = this.point(ev);
+      grab.x = clampNorm(nx);
+      grab.y = clampNorm(ny);
+      grab.mods = pointerMods(ev, this.isMac);
+    }
+    try {
+      this.canvas.releasePointerCapture(grab.pointerId);
+    } catch { /* already released */ }
+    const g = this.getGeomId();
+    if (g === null || g === undefined) return; // connection reset: the server released on its side
+    this.send(msg.b({ g, x: grab.x, y: grab.y, btn: grab.button, down: false, n: grab.n, mods: grab.mods }));
+  }
+
+  // ---- wheel ----
+
+  onWheel(ev) {
+    ev.preventDefault(); // Ctrl+wheel must not zoom the page
+    if (!this.enabled) return;
+    this.humanTouched(ev);
+    // A trackpad pinch arrives as a wheel event with ctrlKey on Mac browsers; it is not a scroll.
+    if (this.isMac && ev.ctrlKey) return;
+    const { nx, ny } = this.point(ev);
+    if (!inRange(nx, ny)) return;
+    this.wheel.add(ev.deltaX, ev.deltaY, ev.deltaMode, this.canvas.getBoundingClientRect().height);
+    this.wheelAt = { x: nx, y: ny, mods: wheelMods(ev, this.isMac) };
+    this.schedule();
+  }
+
+  // ---- keyboard ----
+
+  onKeyDown(ev) {
+    const d = classifyKeydown(ev, { isMac: this.isMac, caps: this.caps, pasteMode: this.pasteMode });
+    if (d.action === 'ignore') return;
+    this.humanTouched(ev);
+    if (d.action === 'text' || d.action === 'paste') return;
+    if (d.action === 'hint') {
+      if (this.enabled) this.onHint(d.hint);
+      return;
+    }
+    ev.preventDefault();
+    if (!this.enabled) return;
+    const down = { vk: d.vk, down: true, mods: d.mods, rep: d.rep };
+    if (d.ch !== undefined) down.ch = d.ch;
+    this.out.key(msg.k(down));
+    if (d.mods & Mods.COMMAND) {
+      // Browsers on macOS deliver no keyup while Command is held, so the pair is sent at once.
+      this.out.key(msg.k({ ...down, down: false, rep: false }));
+    } else {
+      this.pressed.set(ev.code, { vk: d.vk, mods: d.mods, ch: d.ch });
+    }
+  }
+
+  onKeyUp(ev) {
+    const p = this.pressed.get(ev.code);
+    if (!p) return;
+    this.pressed.delete(ev.code);
+    ev.preventDefault();
+    if (!this.enabled) return;
+    const up = { vk: p.vk, down: false, mods: p.mods, rep: false };
+    if (p.ch !== undefined) up.ch = p.ch;
+    this.out.key(msg.k(up));
+  }
+
+  // ---- IME and text: one commit path ----
+
+  sendText(s) {
+    if (!this.enabled || !s) return;
+    if (s.length > this.maxText) {
+      const pieces = splitText(s, this.maxText);
+      s = pieces[0];
+      this.onHint('text_truncated');
+    }
+    if (s) this.out.text(s);
+  }
+
+  onCompositionStart() {
+    this.composing = true;
+    // Shown at the last click so the user sees the uncommitted string; not moved while composing.
+    this.ime.style.left = `${this.lastClick.x}px`;
+    this.ime.style.top = `${this.lastClick.y}px`;
+    this.ime.classList.add('composing');
+    this.sizeIme();
+  }
+  sizeIme() {
+    if (!this.composing) return;
+    this.ime.style.width = '2em';
+    this.ime.style.width = `${Math.max(32, this.ime.scrollWidth + 8)}px`;
+  }
+  onCompositionEnd(ev) {
+    this.composing = false;
+    if (ev.data) this.sendText(ev.data);
+    this.ime.value = '';
+    this.swallowNextInput = true; // Firefox fires one more `input` after compositionend
+    this.win.setTimeout(() => {
+      this.swallowNextInput = false;
+    }, 0);
+    this.ime.classList.remove('composing');
+    this.ime.style.width = '';
+  }
+  onInput(ev) {
+    if (ev.isComposing || this.composing) return;
+    if (this.swallowNextInput) {
+      this.swallowNextInput = false;
+      this.ime.value = '';
+      return;
+    }
+    const v = this.ime.value;
+    this.ime.value = '';
+    if (v) this.sendText(v);
+  }
+  // The browser's own paste: this PC's clipboard travels as a `text` message.
+  onPaste(ev) {
+    const data = ev.clipboardData;
+    if (!data) return; // the pasted text will arrive through `input`
+    ev.preventDefault();
+    this.humanTouched(ev);
+    const s = data.getData('text/plain');
+    if (s) this.sendText(s);
+  }
+}

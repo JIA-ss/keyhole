@@ -1,0 +1,444 @@
+// Page entry point (design 7.4, "Reconnect"): connect, reconnect with a status probe, wiring.
+// The policy helpers at the top are pure and tested under Node; App runs only in a browser.
+
+import { msg, encode, parseServerMessage, ClockSync, CloseCode, PROTOCOL_VERSION } from './proto.js';
+import { chooseCodec, VideoPlayer } from './video.js';
+import { StageLayout, applyRect } from './layout.js';
+import { InputController } from './input.js';
+import { detectMac } from './winkeys.js';
+import { UI, pickLocale, bannersFor, inputAllowed, serverViewOnly } from './ui.js';
+
+// ---- reconnect policy --------------------------------------------------------------------
+
+// 0.5 / 1 / 2 / 4 / 8 s, then 8 s; up to 25% jitter on top, capped at 10 s.
+export class Backoff {
+  constructor({ stepsMs = [500, 1000, 2000, 4000, 8000], capMs = 10000, jitter = 0.25, random = Math.random } = {}) {
+    this.stepsMs = stepsMs;
+    this.capMs = capMs;
+    this.jitter = jitter;
+    this.random = random;
+    this.attempt = 0;
+  }
+  next() {
+    const base = this.stepsMs[Math.min(this.attempt, this.stepsMs.length - 1)];
+    this.attempt += 1;
+    return Math.min(this.capMs, Math.round(base * (1 + this.jitter * this.random())));
+  }
+  reset() {
+    this.attempt = 0;
+  }
+}
+
+// What to do when the socket has closed. The WebSocket API does not expose the handshake status,
+// so every close that is not final is followed by a probe of /api/status.
+export function closeAction({ code, bye }) {
+  if (code === CloseCode.VERSION_UNSUPPORTED) return 'version';
+  if (bye === 'logout') return 'login';
+  return 'probe';
+}
+
+export const TOO_MANY_RETRY_MS = 10000;
+
+// What the answer of GET /api/status means. status 0 = network error.
+export function statusAction(status) {
+  if (status === 401) return { kind: 'login' };
+  if (status === 503) return { kind: 'wait', delayMs: TOO_MANY_RETRY_MS };
+  if (status === 200) return { kind: 'reconnect' };
+  return { kind: 'backoff' };
+}
+
+// `state.controller` is a JSON boolean: true when this connection holds control. The words
+// "you" / "other" / "none" are accepted as well; a string that is none of them is compared with
+// the id the server gave this connection in `hello`, when it gave one.
+export function controllerFrom(prev, hello, state) {
+  const c = state ? state.controller : undefined;
+  if (typeof c === 'boolean') return c;
+  if (c === null) return false;
+  if (c === 'you') return true;
+  if (c === 'other' || c === 'none') return false;
+  if (typeof c === 'string' && hello) {
+    const me = hello.logId ?? hello.id ?? hello.you;
+    if (typeof me === 'string') return c === me;
+  }
+  return prev;
+}
+
+// ---- application -------------------------------------------------------------------------
+
+const PING_MS = 2000;
+const SILENCE_LIMIT_MS = 20000;
+const STABLE_MS = 5000;
+const RESIZE_DEBOUNCE_MS = 150;
+
+class App {
+  constructor(win) {
+    this.win = win;
+    const doc = win.document;
+    const nav = win.navigator;
+    this.ui = new UI(doc, pickLocale(nav.languages && nav.languages.length ? [...nav.languages] : [nav.language]));
+    this.canvas = doc.getElementById('screen');
+    this.viewport = doc.getElementById('viewport');
+    this.ime = doc.getElementById('ime');
+    this.params = new URLSearchParams(win.location.search);
+    this.role = this.params.get('role') === 'view' ? 'view' : 'control';
+
+    this.clock = new ClockSync();
+    this.layout = new StageLayout();
+    this.backoff = new Backoff();
+    this.conn = null;
+    this.hello = null;
+    this.state = null;
+    this.isController = false;
+    this.pasteMode = 'local';
+    this.jpegFallback = false;
+    this.masked = false;
+    this.everConnected = false;
+    this.quickFailures = 0;
+    this.retryTimer = 0;
+    this.pingTimer = 0;
+    this.resizeTimer = 0;
+    this.rectSig = '';
+    this.sent = {};
+    this.statsPrev = { t: 0, drawn: 0, bytes: 0 };
+
+    this.player = new VideoPlayer({
+      canvas: this.canvas,
+      send: (m) => this.send(m),
+      clock: this.clock,
+      onDraw: (d) => this.onDraw(d),
+      onCodec: (codec, why) => this.onCodec(codec, why),
+      env: win,
+    });
+    this.input = new InputController({
+      canvas: this.canvas,
+      ime: this.ime,
+      surface: this.viewport,
+      send: (m) => this.send(m),
+      bufferedAmount: () => (this.conn ? this.conn.ws.bufferedAmount : 0),
+      getGeomId: () => this.player.currentGeomId,
+      isMac: detectMac(nav),
+      onHint: (name) => this.ui.hint(name),
+      win,
+    });
+  }
+
+  async start() {
+    const win = this.win;
+    this.player.codec = await chooseCodec(win);
+    this.measure();
+    this.input.attach();
+    this.wireUi();
+    win.addEventListener('resize', () => {
+      win.clearTimeout(this.resizeTimer);
+      this.resizeTimer = win.setTimeout(() => this.onResize(), RESIZE_DEBOUNCE_MS);
+    });
+    win.document.addEventListener('visibilitychange', () => this.onVisibility());
+    win.setInterval(() => this.updateStats(), 1000);
+    // Read-only handle for diagnostics and browser tests.
+    win.__keyhole = {
+      app: this,
+      get connected() { return !!(this.app.conn && this.app.conn.opened && !this.app.conn.closed); },
+      get codec() { return this.app.player.activeCodec; },
+      get geomId() { return this.app.player.currentGeomId; },
+      get stats() { return this.app.player.stats; },
+      get sent() { return this.app.sent; },
+    };
+    this.refreshUi();
+    this.connect();
+  }
+
+  wireUi() {
+    const ui = this.ui;
+    ui.on('btn-fit', () => this.applyLayout(this.layout.fit()));
+    ui.on('btn-actual', () => this.applyLayout(this.layout.setScale(1)));
+    ui.on('btn-reload', () => this.win.location.reload());
+    ui.on('btn-control', async () => {
+      if (this.isController) {
+        this.send(msg.ctl('release'));
+      } else if (await ui.confirmTake()) {
+        this.send(msg.ctl('take'));
+      }
+    });
+    ui.on('btn-paste', () => {
+      this.pasteMode = this.pasteMode === 'mac' ? 'local' : 'mac';
+      this.input.setPasteMode(this.pasteMode);
+      this.refreshUi();
+    });
+    ui.on('btn-mode', () => {
+      const next = this.state && this.state.mode === 'takeover' ? 'background' : 'takeover';
+      this.send(msg.set({ mode: next }));
+    });
+    ui.onAction('restore', () => this.send(msg.act('restore')));
+  }
+
+  // ---- connection ----
+
+  send(m) {
+    const c = this.conn;
+    if (!c || !c.opened || c.closed || c.ws.readyState !== 1) return false;
+    let text;
+    try {
+      text = encode(m);
+    } catch (e) {
+      console.warn('keyhole: message not sent:', e.message);
+      return false;
+    }
+    c.ws.send(text);
+    this.sent[m.t] = (this.sent[m.t] || 0) + 1;
+    return true;
+  }
+
+  connect() {
+    const win = this.win;
+    win.clearTimeout(this.retryTimer);
+    this.ui.setConnection(this.everConnected ? 'reconnecting' : 'connecting');
+    const url = `${win.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${win.location.host}/ws`;
+    const conn = { ws: null, opened: false, closed: false, bye: null, openedAt: 0, lastRx: 0 };
+    this.conn = conn;
+    try {
+      conn.ws = new win.WebSocket(url);
+    } catch {
+      this.onClose(conn, 1006);
+      return;
+    }
+    conn.ws.binaryType = 'arraybuffer';
+    conn.ws.onopen = () => this.onOpen(conn);
+    conn.ws.onmessage = (ev) => {
+      if (this.conn !== conn || conn.closed) return;
+      conn.lastRx = win.performance.now();
+      if (typeof ev.data === 'string') this.onText(conn, ev.data);
+      else this.player.onBinary(ev.data);
+    };
+    conn.ws.onclose = (ev) => this.onClose(conn, ev.code);
+    conn.ws.onerror = () => {};
+  }
+
+  onOpen(conn) {
+    if (this.conn !== conn) return;
+    const win = this.win;
+    conn.opened = true;
+    conn.openedAt = conn.lastRx = win.performance.now();
+    this.everConnected = true;
+    this.player.reset();
+    this.layout.reset();
+    this.clock.reset();
+    this.rectSig = '';
+    this.measure();
+    this.send(msg.hello({ codec: this.player.codec, role: this.role, dpr: win.devicePixelRatio || 1, vw: this.layout.vw, vh: this.layout.vh }));
+    if (win.document.hidden) this.send(msg.set({ paused: true }));
+    this.ui.setConnection('live');
+    const ping = () => {
+      if (win.performance.now() - conn.lastRx > SILENCE_LIMIT_MS) {
+        this.onClose(conn, 1006); // the server pings every 15 s; this connection is dead
+        return;
+      }
+      this.send(msg.ping(win.performance.now()));
+    };
+    ping();
+    this.pingTimer = win.setInterval(ping, PING_MS);
+  }
+
+  onText(conn, text) {
+    const m = parseServerMessage(text);
+    if (!m) return;
+    switch (m.t) {
+      case 'hello':
+        if (m.v !== PROTOCOL_VERSION) {
+          this.onClose(conn, CloseCode.VERSION_UNSUPPORTED);
+          return;
+        }
+        this.hello = m;
+        this.isController = m.role === 'control';
+        this.ui.setTarget(m.target && typeof m.target.name === 'string' ? m.target.name : '');
+        this.input.setCaps(m.caps);
+        if (m.limits) this.input.setMaxText(m.limits.maxText);
+        this.refreshUi();
+        break;
+      case 'config':
+        this.player.onConfig(m);
+        break;
+      case 'geom':
+        this.player.onGeom(m);
+        break;
+      case 'state':
+        this.state = m;
+        this.isController = controllerFrom(this.isController, this.hello, m);
+        this.refreshUi();
+        break;
+      case 'pong':
+        this.clock.sample(this.win.performance.now(), m.c, m.s);
+        break;
+      case 'note':
+        if (m.why === 'control_taken') {
+          this.isController = false;
+          this.refreshUi();
+        }
+        this.ui.note(m);
+        break;
+      case 'bye':
+        conn.bye = m.why;
+        break;
+      case 'err':
+        console.warn('keyhole: server error', m.code);
+        break;
+      default:
+        break;
+    }
+  }
+
+  onClose(conn, code) {
+    if (conn.closed) return;
+    conn.closed = true;
+    if (conn.ws) {
+      conn.ws.onopen = conn.ws.onmessage = conn.ws.onclose = conn.ws.onerror = null;
+      try {
+        conn.ws.close();
+      } catch { /* not open */ }
+    }
+    if (this.conn !== conn) return;
+    const win = this.win;
+    win.clearInterval(this.pingTimer);
+    this.input.connectionLost();
+    this.player.reset();
+    this.state = null;
+    this.isController = false;
+    this.refreshUi();
+    this.ui.setStats(null);
+
+    const stable = conn.opened && win.performance.now() - conn.openedAt >= STABLE_MS;
+    if (stable) {
+      this.backoff.reset();
+      this.quickFailures = 0;
+    } else {
+      this.quickFailures += 1;
+    }
+    const action = closeAction({ code, bye: conn.bye });
+    if (action === 'version') {
+      this.ui.setConnection('version');
+      return;
+    }
+    if (action === 'login') {
+      this.goToLogin();
+      return;
+    }
+    this.ui.setConnection(conn.bye === 'shutdown' || code === CloseCode.SHUTDOWN ? 'shutdown' : 'reconnecting');
+    this.probe();
+  }
+
+  async probe() {
+    let status = 0;
+    try {
+      const r = await this.win.fetch('/api/status', { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' });
+      status = r.type === 'opaqueredirect' ? 401 : r.status;
+    } catch {
+      status = 0;
+    }
+    const a = statusAction(status);
+    if (a.kind === 'login') this.goToLogin();
+    else if (a.kind === 'wait') this.retryIn(a.delayMs, 'too_many');
+    else if (a.kind === 'reconnect') {
+      // The server is up and the session is valid. Reconnect at once, unless the socket keeps failing.
+      if (this.quickFailures <= 1) this.connect();
+      else this.retryIn(this.backoff.next(), 'retry');
+    } else this.retryIn(this.backoff.next(), 'retry');
+  }
+
+  retryIn(delayMs, uiState) {
+    this.ui.setConnection(uiState, { s: Math.max(1, Math.ceil(delayMs / 1000)) });
+    this.win.clearTimeout(this.retryTimer);
+    this.retryTimer = this.win.setTimeout(() => this.connect(), delayMs);
+  }
+
+  goToLogin() {
+    this.ui.setConnection('ended');
+    this.win.location.assign('/login');
+  }
+
+  // ---- state and layout ----
+
+  refreshUi() {
+    const { hello, state, isController, ui } = this;
+    const live = !!(hello && state);
+    const viewOnly = serverViewOnly(hello, state);
+    this.input.setEnabled(inputAllowed(hello, state, isController));
+    ui.setRole(!live ? null : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
+    ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
+    const caps = (hello && hello.caps) || {};
+    ui.setPasteButton(live && caps.paste && isController ? this.pasteMode : null);
+    ui.setModeButton(live && caps.takeover && isController ? (state.mode === 'takeover' ? 'takeover' : 'background') : null);
+    ui.setBanners(bannersFor(hello, state, { isController, masked: this.masked && live, jpegFallback: this.jpegFallback }));
+  }
+
+  onCodec(codec, why) {
+    this.ui.setCodec(codec);
+    if (why) {
+      this.jpegFallback = true;
+      this.refreshUi();
+    }
+  }
+
+  measure() {
+    // The outer size: scrollbars of a manually zoomed picture must not shrink the viewport.
+    this.layout.setViewport(this.viewport.offsetWidth, this.viewport.offsetHeight);
+  }
+
+  applyLayout(r) {
+    if (!r) return;
+    this.viewport.classList.toggle('scroll', this.layout.manual); // scrollbars only for a user-chosen scale
+    const sig = `${r.left},${r.top},${r.width},${r.height}`;
+    if (sig === this.rectSig) return;
+    this.rectSig = sig;
+    applyRect(this.canvas, r);
+  }
+
+  // A frame was drawn: the layout follows the geometry of exactly that frame.
+  onDraw(d) {
+    if (d.geom) this.applyLayout(this.layout.update(d.geom));
+    this.ui.setPlaceholder(false);
+    if (d.masked !== this.masked) {
+      this.masked = d.masked;
+      this.refreshUi();
+    }
+  }
+
+  onResize() {
+    this.measure();
+    this.applyLayout(this.layout.manual ? this.layout.setScale(this.layout.s) : this.layout.fit());
+    this.send(msg.set({ vw: this.layout.vw, vh: this.layout.vh, dpr: this.win.devicePixelRatio || 1 }));
+  }
+
+  onVisibility() {
+    const hidden = this.win.document.hidden;
+    if (hidden) {
+      this.input.releaseAll(true);
+      this.send(msg.set({ paused: true }));
+      this.player.setVisible(false);
+    } else {
+      this.send(msg.set({ paused: false }));
+      this.player.setVisible(true);
+    }
+  }
+
+  updateStats() {
+    const c = this.conn;
+    if (!c || !c.opened || c.closed) return;
+    const t = this.win.performance.now();
+    const s = this.player.stats;
+    const p = this.statsPrev;
+    const dt = (t - p.t) / 1000;
+    if (p.t && dt > 0 && s.drawn >= p.drawn) {
+      this.ui.setStats({
+        fps: (s.drawn - p.drawn) / dt,
+        kbps: ((s.bytes - p.bytes) * 8) / 1000 / dt,
+        latencyMs: this.player.latencyMs(),
+      });
+    }
+    this.statsPrev = { t, drawn: s.drawn, bytes: s.bytes };
+  }
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const boot = () => new App(window).start();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+  else boot();
+}
