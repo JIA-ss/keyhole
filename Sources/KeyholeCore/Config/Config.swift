@@ -79,6 +79,8 @@ public struct Config: Sendable, Equatable {
     public var logDir = Config.defaultLogDirectory
     public var testHooks = false
     public var testPasswordFromEnv = false
+    /// Hidden `--test-pattern`: a synthetic picture replaces the capture. Command line only.
+    public var testPattern = false
 
     /// Things the owner should know that do not stop `serve` (printed and logged at start).
     public var warnings: [String] = []
@@ -147,6 +149,7 @@ public struct Config: Sendable, Equatable {
         if iUnderstandFullAccess { out.append("i-understand-full-access") }
         if testHooks { out.append("test-hooks") }
         if testPasswordFromEnv { out.append("test-password-from-env") }
+        if testPattern { out.append("test-pattern") }
         return out
     }
 }
@@ -410,6 +413,7 @@ extension Config {
         if let d = string("log-dir"), !d.isEmpty { c.logDir = d }
         c.testHooks = flag("test-hooks")
         c.testPasswordFromEnv = flag("test-password-from-env")
+        c.testPattern = flag("test-pattern")
 
         // Warnings: consistent but probably not what was meant.
         if c.fps > c.maxFps {

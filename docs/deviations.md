@@ -93,3 +93,48 @@ Configuration:
 - Config file keys are the long option names without the leading dashes (`"allow-right-click": true`); unknown keys, including `config` and anything that looks like a password, are errors. In the environment, list options are comma-separated, except `KEYHOLE_ALLOW_CHORD`, which is separated by `;`.
 - `--fps` above `--max-fps`, `--kbps` above `--max-kbps` and `--scale` above `--max-scale` are clamped with a warning, not refused.
 - `doctor` accepts the `serve` options as well, so it can check the same configuration.
+
+## Network server and `keyhole` executable (M1)
+
+Not implemented in this work package (the seams exist, the behaviour does not):
+
+- No capture, no H.264, no real input. `Capture/*`, `Encode/H264Encoder.swift`, `Encode/JPEGEncoder.swift`, `Encode/VideoPipeline.swift`, `Target/TargetResolver.swift`, `Target/WindowTracker.swift`, `Target/PanelGuard.swift` and everything under `Input/` are not written. `serve` without `--test-pattern` starts the server with an `UnavailableFrameSource` (clients get `hello`/`state` with `capture: failed` and no picture) and an `UnavailableInputSink` (`state.input` is `no_permission`; every input message is answered with a `note`).
+- A client that asks for `h264` is served JPEG when the frame source offers no H.264 (`hello.codec` says so). The only source in this package is the test pattern, which is JPEG only.
+- `selftest` is recognised and exits 1 with "needs the capture and input stages". `App/SelfTestCommand.swift`, `App/StatusItem.swift` and `App/PowerAssertion.swift` are not written; `serve` runs on `dispatchMain()` without `NSApplication`, so there is no status item and no power assertion.
+- `setup` is a terminal placeholder: it creates the support directory, asks for a main password if none is stored and prints the current permission state. It never requests a permission and opens no System Settings pane (12.3 is not implemented).
+- `doctor` checks configuration, state directory, stored passwords, the three permission preflights, the responsible process and the web assets; capture and input are reported as "not part of this build". When several things are wrong the exit code is the first of 4 (configuration), 3 (not self-responsible), 2 (permission missing).
+- `list-apps` prints `bundle-id<TAB>name[<TAB>full-access]` for regular running apps from `NSWorkspace`; it does not check which of them have windows.
+- The target is not resolved or watched. `state.target` is `visible` with the test pattern and is otherwise whatever the frame source reports; `Target/SystemState.swift` holds the permission preflights, the responsible-process diagnostic, the interface list for `--bind-all` and a name/bundle-id lookup among running apps, but no lock, console, display-sleep or Secure Input tracking.
+- `Hub` has no input queue or input epoch yet: accepted input is handed straight to the `InputSink`, and the sink is flushed on release, controller change, controller silence and disconnect. Gates A-D of 9.1 belong to the input stage.
+- No rate adaptation: the test pattern runs at a fixed rate; `set` values are validated, stored and echoed in `config`, nothing else acts on them.
+
+Additions:
+
+- Files that 3.2 does not list: `App/StateDirectory.swift` (support directory, `auth.json`, device key, `serve.lock`), `Net/AuthState.swift` (passwords, sessions and limiter behind one type, with the `auth` queue), `Session/FrameSource.swift` and `Session/InputSink.swift` (the two protocols later stages implement, plus the "unavailable" and recording implementations), `Encode/TestPatternSource.swift`. `SetupCommand` and `ListAppsCommand` live in `App/DoctorCommand.swift`. Reason: the seams had to be named somewhere, and the three small commands share the same report code.
+- `--test-pattern` (hidden, command line only, not accepted in the config file or environment): streams a synthetic 640x400 JPEG picture (red, green, blue and white quadrants, a dark strip with a moving yellow block) so the whole client path can be tested without Screen Recording. It is counted as a risk flag in the audit log and, like `--test-hooks` and `--test-password-from-env`, refused inside an app bundle or under launchd.
+- `KEYHOLE_STATE_DIR` relocates the support directory (and with it the default `config.json`). Reason: tests and the Node suite must never read or write the real one under the user's Library.
+- `run` is accepted as an alias of `serve` and `passwd` as an alias of `set-password`.
+- Test hooks beyond the two the design names: `POST /api/test/clock?advance=<seconds>` moves an offset clock (the server keeps using real dispatch timers; the periodic tick is run once right after the response is written), `GET`/`POST /api/test/input-log` reads and clears the recording sink, `GET /api/test/stats` returns connection counters. With `--test-hooks` the input sink is the recording sink, which accepts everything and delivers nothing.
+- `set-password` reads the password twice from the terminal (`/dev/tty`, echo off) or, when stdin is not a terminal, takes the first line of stdin; `--generate` prints the generated password once on stdout. No command takes a password as an argument. Stored records below 100000 PBKDF2 iterations are refused on load.
+
+HTTP and WebSocket behaviour the design leaves open:
+
+- A request whose head or body does not arrive within its deadline is answered with 408 and the connection is closed; the design only says the connection is dropped.
+- Every close is a lingering close: the response is written, the write side is shut down and input is drained for at most 2 s before the socket is released. Reason: closing with unread input makes the kernel send a reset, which can destroy the response (a 400 or 413) before the peer has read it.
+- A request without a `Host` header gets 421, because the host check runs before routing. An HTTP/1.0 request is 400.
+- `POST /login` on a cleartext-class request while no LAN password is set answers 403 with the sign-in page in its `s-no-lan` variant; no hash is computed and the limiter is not charged.
+- `POST /logout` without a valid session still answers 303 to `/login` and clears the cookie.
+- `GET /api/status` answers `{"state":{...},"clients":n}`, where `state` is the object of the `state` message as that session would receive it. The design lists the route without a body.
+- The write-stall limit (30 s) is measured from the moment bytes start waiting in an empty send queue, not from the last completed write. Reason: otherwise the first write after 30 quiet seconds counts as stalled at once.
+- A WebSocket beyond `--max-clients` is refused with 503 before the upgrade (`/api/status` answers 503 `too_many_clients` in the same situation, so the page can tell the user); a login from a locked-out key gets 429 with `Retry-After` and the `s-limited` page; a client key over its connection cap gets 429 with `Retry-After: 5`.
+- If `auth.json` disappears or becomes unreadable while the server runs, logins answer 503 until a password is set again; existing sessions are ended.
+- Input is refused with `note` (`outside_target`) while the frame source reports the target as anything but `visible`, in addition to the `locked` and permission cases.
+- When the controller disconnects or releases control, nobody is promoted: the next `control` hello or `ctl take` gets it (10.4 defines only those two ways).
+- `App/ControlWatcher.swift` polls the `auth.json` stamp and `control/unlock-logins` once per second on the network queue instead of using a file-system event source. Reason: atomic replacement swaps the inode, which a vnode source on the file loses; a one-second poll of two `stat` calls is simpler and has no such gap. `unlock-logins` without a running server edits `limiter.json` directly.
+
+Tests:
+
+- The server cases the design lists under `e2e/proto.test.mjs` are in `e2e/server.test.mjs`; `proto.test.mjs` stays the client codec test. The real-server browser and proxy runs are `e2e/server-browser.test.mjs` and `e2e/server-proxy.test.mjs` (the browser ones opt-in with `KEYHOLE_BROWSER=1`). `e2e/stream.test.mjs`, `e2e/browser-input.test.mjs`, `e2e/input.test.mjs`, `e2e/lib/bidi.mjs` and `e2e/lib/fixture.mjs` are still not written; they need capture and input.
+- The proxy tests use the in-repo proxy of `e2e/lib/proxy.mjs`, not Caddy or nginx. The HTTPS class is exercised over plain HTTP with `X-Forwarded-Proto: https`; no TLS is terminated anywhere in the tests, and a browser was only driven through the cleartext class and the loopback class.
+- Never run: `--bind-all` (interface enumeration, path monitor, cleartext audit line), password entry on a real terminal, `setup` interactively, a launchd or app-bundle start, any browser other than headless Chrome.
+- The Swift live-listener tests and the Node launcher probe for a free port and retry on "address already in use", since another process can take the port between probe and bind.

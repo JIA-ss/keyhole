@@ -1,0 +1,615 @@
+import Foundation
+import CoreGraphics
+import KeyholeCore
+
+/// Clients, controller arbitration, frame fan-out, state broadcasts and session expiry (design 3.2).
+///
+/// Everything here runs on the `net` queue. The frame source and the input sink live on their own
+/// queues and are reached through their protocols.
+public final class Hub: FrameSourceDelegate {
+    private let config: Config
+    private let queue: DispatchQueue
+    private let clock: any KeyholeClock
+    private let auth: AuthState
+    private let source: FrameSource
+    /// `nil` on a view-only server: no input object exists at all (design 9.1).
+    private let sink: InputSink?
+    private let log: Log
+    private let audit: AuditLog
+    private let target: ServerMessage.Target
+    private let chords: [String]
+
+    private var clients: [ConnectionID: ClientSession] = [:]
+    private var controller: ConnectionID?
+    private var lastDemand: FrameDemand?
+    private var aggregator = AuditAggregator()
+    private var lastKeyRequest: [VideoCodec: TimeInterval] = [:]
+    private var shuttingDown = false
+
+    // Controller settings, already clamped to the owner's ceilings.
+    private var fps: Int
+    private var kbps: Int?
+    private var scale: ScaleMode
+
+    public init(config: Config, queue: DispatchQueue, clock: any KeyholeClock, auth: AuthState, source: FrameSource,
+                sink: InputSink?, log: Log, audit: AuditLog, target: ServerMessage.Target) {
+        self.config = config
+        self.queue = queue
+        self.clock = clock
+        self.auth = auth
+        self.source = source
+        self.sink = config.viewOnly ? nil : sink
+        self.log = log
+        self.audit = audit
+        self.target = target
+        self.chords = KeyPolicy(options: config.keyPolicyOptions).allowedChordStrings
+        self.fps = config.effectiveFps
+        self.kbps = config.kbps
+        self.scale = config.scale
+    }
+
+    /// Connects the source and the sink. Call once, on the `net` queue.
+    public func start() {
+        source.start(delegate: self)
+        sink?.onStatusChange = { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.broadcastState() }
+        }
+    }
+
+    // MARK: Facts for the router
+
+    public var clientCount: Int { clients.count }
+
+    /// `true` when the server refuses input from this connection class altogether.
+    private func inputRefused(for requestClass: RequestClass) -> InputState? {
+        if config.viewOnly || sink == nil { return .viewOnly }
+        if !config.inputAllowed(for: requestClass) { return .cleartextViewOnly }
+        return nil
+    }
+
+    private func stateMessage(requestClass: RequestClass, controller status: ControllerStatus) -> ServerMessage.State {
+        let s = source.status
+        let sinkStatus = sink?.status
+        let input = inputRefused(for: requestClass) ?? sinkStatus?.state ?? .viewOnly
+        let active = clients.values.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+        let controlling = controller.flatMap { clients[$0] }.map { $0.isActive ? 1 : 0 } ?? 0
+        return ServerMessage.State(
+            target: s.target,
+            session: s.session.hidingPresence(config.hidePresence),
+            perm: ServerMessage.Permissions(capture: s.capturePermitted, input: sinkStatus?.permitted ?? false),
+            capture: s.capture,
+            input: input,
+            mode: sinkStatus?.mode ?? .background,
+            controller: status,
+            viewers: max(0, active - controlling))
+    }
+
+    private func controllerStatus(for client: ClientSession) -> ControllerStatus {
+        guard let controller else { return .none }
+        return controller == client.id ? .you : .other
+    }
+
+    /// The document of `GET /api/status` for a session: the state as that session's class sees it
+    /// and the number of connected clients.
+    public func statusDocument(for session: Session) -> JSONValue {
+        let mine = clients.values.contains { $0.session.id == session.id && $0.id == controller }
+        let state = stateMessage(requestClass: session.requestClass, controller: mine ? .you : (controller == nil ? .none : .other))
+        var members: [JSONMember] = []
+        if case .object(let all) = ServerMessage.state(state).jsonValue {
+            members = all.filter { $0.key != "t" }
+        }
+        return .obj(("state", .object(members)), ("clients", .int(clients.count)))
+    }
+
+    // MARK: Connection lifecycle
+
+    /// A connection completed the WebSocket handshake.
+    public func attach(transport: ClientTransport, session: Session, requestClass: RequestClass, host: String) -> ClientSession {
+        let client = ClientSession(transport: transport, session: session, requestClass: requestClass, host: host,
+                                   now: clock.monotonic())
+        clients[client.id] = client
+        return client
+    }
+
+    /// The connection is gone (peer close, error, or our own close has completed).
+    public func detached(_ client: ClientSession, code: UInt16) {
+        guard clients[client.id] === client else { return }
+        clients[client.id] = nil
+        client.closing = true
+        if client.hello != nil {
+            audit.record(.wsClose(logId: client.session.logId, code: code))
+        }
+        log.debug("ws closed", ["code": code, "clients": clients.count])
+        if controller == client.id {
+            controller = nil
+            sink?.flush(.controllerDisconnected)
+        }
+        if !shuttingDown {
+            updateDemand()
+            broadcastState()
+        }
+    }
+
+    /// Sends a close frame and forgets the client at once, so control and the client slot are free
+    /// without waiting for the peer.
+    private func close(_ client: ClientSession, code: UInt16, reason: String = "") {
+        guard clients[client.id] === client else { return }
+        let transport = client.transport
+        detached(client, code: code)
+        transport?.closeWebSocket(code: code, reason: reason)
+    }
+
+    /// Ends every WebSocket that belongs to one of `sessions`: `bye`, then close 4001.
+    public func endSessions(_ sessions: Set<SessionID>, why: ByeReason) {
+        guard !sessions.isEmpty else { return }
+        for client in Array(clients.values) where sessions.contains(client.session.id) {
+            client.send(.bye(why))
+            close(client, code: WSCloseCode.sessionEnded, reason: why.rawValue)
+        }
+    }
+
+    /// Server shutdown: `bye shutdown`, close 4003, stop the source.
+    public func shutdown() {
+        shuttingDown = true
+        for client in Array(clients.values) {
+            client.send(.bye(.shutdown))
+            close(client, code: WSCloseCode.shutdown, reason: ByeReason.shutdown.rawValue)
+        }
+        sink?.flush(.shutdown)
+        source.stop()
+        for event in aggregator.flush(now: clock.monotonic(), force: true) { audit.record(event) }
+    }
+
+    // MARK: Timers
+
+    /// Called a few times per second by the server's tick.
+    public func tick(now: TimeInterval) {
+        for client in Array(clients.values) {
+            if client.hello == nil {
+                if now - client.openedAt >= WireLimits.helloDeadline {
+                    close(client, code: WSCloseCode.policyViolation, reason: "hello expected")
+                }
+                continue
+            }
+            if !auth.sessions.isLive(id: client.session.id, now: now) {
+                client.send(.bye(.expired))
+                close(client, code: WSCloseCode.sessionEnded, reason: ByeReason.expired.rawValue)
+                continue
+            }
+            for note in client.notes.drain(now: now) { client.send(.note(note)) }
+        }
+        // Held keys and buttons are released after 10 s without any message from the controller.
+        if let controller, let client = clients[controller] {
+            if now - client.lastMessageAt >= WireLimits.controllerSilenceRelease {
+                if !client.silenceReleased {
+                    client.silenceReleased = true
+                    sink?.flush(.controllerSilent)
+                }
+            }
+        }
+        for event in aggregator.flush(now: now) { audit.record(event) }
+    }
+
+    /// A request was refused by the Host allowlist (aggregated into `host_rejected`).
+    public func noteHostRejected() {
+        aggregator.addHostRejected(now: clock.monotonic())
+    }
+
+    // MARK: Messages from a client
+
+    public func received(text: String, from client: ClientSession) {
+        guard clients[client.id] === client, !client.closing else { return }
+        let now = clock.monotonic()
+        client.lastMessageAt = now
+        client.silenceReleased = false
+
+        let message: ClientMessage
+        do throws(WireError) {
+            message = try ClientMessage.parse(text)
+        } catch {
+            handleUnparsed(error, from: client, now: now)
+            return
+        }
+
+        switch client.validator.check(message, now: now) {
+        case .close:
+            close(client, code: WSCloseCode.policyViolation, reason: "message rate")
+            return
+        case .drop(let notify):
+            if notify { note(client, kind: Hub.noteKind(of: message), why: .rate, now: now) }
+            return
+        case .accept:
+            break
+        }
+
+        guard client.hello != nil else {
+            guard case .hello(let hello) = message else {
+                close(client, code: WSCloseCode.policyViolation, reason: "hello expected")
+                return
+            }
+            handleHello(hello, from: client, now: now)
+            return
+        }
+
+        if message.isUserActivity {
+            if case .ua = message {
+                // At most one per 30 s refreshes the idle timer; more are ignored without a note.
+                if let last = client.lastUserActivityMark, now - last < WireLimits.userActivityMinInterval {
+                    return
+                }
+                client.lastUserActivityMark = now
+            }
+            auth.sessions.userActivity(id: client.session.id, now: now)
+        }
+
+        switch message {
+        case .hello:
+            // A second hello is a protocol error, answered like any other bad message.
+            handleUnparsed(.badField("t"), from: client, now: now)
+        case .set(let params):
+            handleSet(params, from: client, now: now)
+        case .idr:
+            requestKeyframe(codec: client.codec, now: now, force: true)
+        case .ack(let seq):
+            switch client.acks.ack(seq) {
+            case .failure:
+                handleUnparsed(.badField("seq"), from: client, now: now)
+            case .success:
+                _ = client.h264.ack(seq, now: now)
+            }
+        case .ping(let c):
+            client.send(.pong(c: c, s: clock.monotonicMs()))
+        case .ua:
+            break
+        case .m, .b, .w, .k, .text:
+            if let event = InputEvent(message) { handleInput(event, from: client, now: now) }
+        case .act(let action):
+            handleAct(action, from: client, now: now)
+        case .ctl(let action):
+            handleControl(action, from: client, now: now)
+        }
+    }
+
+    private static func noteKind(of message: ClientMessage) -> NoteKind {
+        switch message {
+        case .m, .b, .w: return .pointer
+        case .k: return .key
+        case .text: return .text
+        case .set: return .mode
+        default: return .control
+        }
+    }
+
+    /// A message that failed to parse or failed a protocol rule: `err`, and on the third within ten
+    /// seconds (or before `hello`) close 1008.
+    private func handleUnparsed(_ error: WireError, from client: ClientSession, now: TimeInterval) {
+        if error == .unknownType {
+            // Not a "bad message" for the three-strikes rule, but still subject to the rates.
+            switch client.validator.check(kind: .other, now: now) {
+            case .close:
+                close(client, code: WSCloseCode.policyViolation, reason: "message rate")
+            case .drop:
+                break
+            case .accept:
+                if client.hello == nil {
+                    close(client, code: WSCloseCode.policyViolation, reason: "hello expected")
+                } else {
+                    client.send(.err(error))
+                }
+            }
+            return
+        }
+        if client.validator.badMessage(now: now) == .close || client.hello == nil {
+            if client.hello != nil { client.send(.err(error)) }
+            close(client, code: WSCloseCode.policyViolation, reason: "bad messages")
+            return
+        }
+        client.send(.err(error))
+    }
+
+    private func effectiveCodec(_ requested: VideoCodec) -> VideoCodec {
+        let available = source.codecs
+        return available.contains(requested) ? requested : (available.first ?? .jpeg)
+    }
+
+    private func handleHello(_ hello: ClientMessage.Hello, from client: ClientSession, now: TimeInterval) {
+        guard hello.v == KeyholeVersion.protocolVersion else {
+            close(client, code: WSCloseCode.versionUnsupported, reason: "protocol version")
+            return
+        }
+        client.hello = hello
+        client.requestedCodec = hello.codec
+        client.codec = effectiveCodec(hello.codec)
+        client.vw = hello.vw
+        client.vh = hello.vh
+        client.dpr = hello.dpr
+
+        // The first client that asks for control gets it (design 10.4).
+        let refused = inputRefused(for: client.requestClass)
+        var role = ClientRole.view
+        if hello.role == .control, refused == nil, controller == nil {
+            controller = client.id
+            role = .control
+        }
+        let sinkStatus = sink?.status
+        let caps = ServerMessage.Caps(
+            input: refused == nil,
+            rightClick: refused == nil && config.allowRightClick,
+            hover: refused == nil && (sinkStatus?.hover ?? false),
+            takeover: refused == nil && config.allowTakeover,
+            drag: refused == nil && (sinkStatus?.drag ?? false),
+            pointerMods: refused == nil && config.allowPointerMods,
+            paste: refused == nil && config.allowPaste,
+            copy: refused == nil && config.allowCopy)
+        client.send(.hello(ServerMessage.Hello(
+            role: role, target: target, conn: client.requestClass.connectionKind, caps: caps,
+            limits: ServerMessage.Limits(maxFps: config.maxFps, maxKbps: config.maxKbps, maxScale: config.maxScale),
+            chords: refused == nil ? chords : [])))
+        audit.record(.wsOpen(logId: client.session.logId, role: role, codec: client.codec))
+        log.debug("ws hello", ["role": role, "codec": client.codec, "class": client.requestClass, "clients": clients.count])
+
+        updateDemand()
+        broadcastState()
+        requestKeyframe(codec: client.codec, now: now, force: true)
+    }
+
+    private func handleSet(_ params: ClientMessage.SetParams, from client: ClientSession, now: TimeInterval) {
+        var wantsKey = false
+        if let codec = params.codec {
+            client.requestedCodec = codec
+            let effective = effectiveCodec(codec)
+            if effective != client.codec {
+                client.codec = effective
+                client.h264.requireKey()
+                wantsKey = true
+            }
+        }
+        if let vw = params.vw { client.vw = vw }
+        if let vh = params.vh { client.vh = vh }
+        if let dpr = params.dpr { client.dpr = dpr }
+        if let paused = params.paused, paused != client.paused {
+            client.paused = paused
+            if !paused {
+                // Resume sends a keyframe of the newest content.
+                client.h264.requireKey()
+                wantsKey = true
+            }
+        }
+
+        if params.hasControllerFields {
+            if inputRefused(for: client.requestClass) != nil {
+                note(client, kind: .mode, why: .viewOnly, now: now)
+            } else if controller != client.id {
+                note(client, kind: .control, why: .notController, now: now)
+            } else {
+                if let value = params.fps { fps = min(value, config.maxFps) }
+                if let value = params.kbps { kbps = min(value, config.maxKbps) }
+                if let value = params.scale {
+                    scale = value == 0 ? .auto : .fixed(min(value, config.maxScale))
+                }
+                if let mode = params.mode {
+                    if mode == .takeover, !config.allowTakeover {
+                        note(client, kind: .mode, why: .noPermission, now: now)
+                    } else if let why = sink?.setMode(mode) {
+                        note(client, kind: .mode, why: why, now: now)
+                    } else {
+                        audit.record(.modeChange(logId: client.session.logId, mode: mode))
+                        broadcastState()
+                    }
+                }
+            }
+        }
+        updateDemand()
+        if wantsKey { requestKeyframe(codec: client.codec, now: now, force: true) }
+    }
+
+    /// Gate A at arrival (design 9.1), then the sink.
+    private func handleInput(_ event: InputEvent, from client: ClientSession, now: TimeInterval) {
+        guard let sink, inputRefused(for: client.requestClass) == nil else {
+            note(client, kind: event.noteKind, why: .viewOnly, now: now)
+            return
+        }
+        guard controller == client.id else {
+            note(client, kind: event.noteKind, why: .notController, now: now)
+            return
+        }
+        let sourceStatus = source.status
+        guard sourceStatus.session == .ok else {
+            note(client, kind: event.noteKind, why: .locked, now: now)
+            return
+        }
+        guard sourceStatus.target == .visible else {
+            // Hidden, minimised or not running: there is nothing on screen the event could mean.
+            note(client, kind: event.noteKind, why: .outsideTarget, now: now)
+            return
+        }
+        switch sink.status.state {
+        case .on:
+            break
+        case .noPanelGuard:
+            note(client, kind: event.noteKind, why: .blockedWindow, now: now)
+            return
+        case .noPermission:
+            note(client, kind: event.noteKind, why: .noPermission, now: now)
+            return
+        case .paused, .viewOnly, .cleartextViewOnly:
+            note(client, kind: event.noteKind, why: .viewOnly, now: now)
+            return
+        }
+        if let why = sink.submit(event, from: client.session.logId) {
+            note(client, kind: event.noteKind, why: why, now: now)
+        }
+    }
+
+    private func handleAct(_ action: ActAction, from client: ClientSession, now: TimeInterval) {
+        switch action {
+        case .release:
+            // Sent by every page on blur and when hidden; only the controller's has an effect.
+            if controller == client.id { sink?.flush(.released) }
+        case .restore:
+            guard let sink, inputRefused(for: client.requestClass) == nil else {
+                note(client, kind: .control, why: .viewOnly, now: now)
+                return
+            }
+            guard controller == client.id else {
+                note(client, kind: .control, why: .notController, now: now)
+                return
+            }
+            if let why = sink.restore() { note(client, kind: .control, why: why, now: now) }
+        }
+    }
+
+    private func handleControl(_ action: ControlAction, from client: ClientSession, now: TimeInterval) {
+        switch action {
+        case .take:
+            guard inputRefused(for: client.requestClass) == nil else {
+                note(client, kind: .control, why: .viewOnly, now: now)
+                return
+            }
+            guard controller != client.id else { return }
+            guard auth.sessions.allowTakeControl(id: client.session.id, now: now) else {
+                note(client, kind: .control, why: .rate, now: now)
+                return
+            }
+            let previous = controller.flatMap { clients[$0] }
+            controller = client.id
+            sink?.flush(.controllerChanged)
+            if let previous {
+                note(previous, kind: .control, why: .controlTaken, by: client.session.logId, now: now)
+            }
+            audit.record(.controlTaken(by: client.session.logId, from: previous?.session.logId))
+        case .release:
+            guard controller == client.id else { return }
+            controller = nil
+            sink?.flush(.controllerChanged)
+        }
+        updateDemand()
+        broadcastState()
+    }
+
+    // MARK: Notes and state
+
+    private func note(_ client: ClientSession, kind: NoteKind, why: NoteReason, by: String? = nil, now: TimeInterval) {
+        let shown = why.hidingPresence(config.hidePresence)
+        if why != .controlTaken { aggregator.addBlocked(kind: kind, why: why, now: now) }
+        for note in client.notes.add(kind: kind, why: shown, by: by, now: now) {
+            client.send(.note(note))
+        }
+    }
+
+    /// Sends `state` to every client whose view of it changed.
+    public func broadcastState() {
+        for client in clients.values where client.isActive {
+            let state = stateMessage(requestClass: client.requestClass, controller: controllerStatus(for: client))
+            if client.lastState != state {
+                client.lastState = state
+                client.send(.state(state))
+            }
+        }
+    }
+
+    // MARK: Video
+
+    private func updateDemand() {
+        var demand = FrameDemand(fps: fps, kbps: kbps, scale: scale)
+        var caps = Set<Int>()
+        for client in clients.values where client.isActive && !client.paused {
+            switch client.codec {
+            case .jpeg:
+                demand.jpegClients += 1
+                caps.insert(client.jpegSizeCap(maxEdge: config.jpegMaxEdge))
+            case .h264:
+                demand.h264Clients += 1
+            }
+        }
+        demand.jpegSizeCaps = caps.sorted()
+        let lead = controller.flatMap { clients[$0] } ?? clients.values.filter(\.isActive).min { $0.openedAt < $1.openedAt }
+        if let lead, lead.isActive { demand.viewport = (lead.vw, lead.vh, lead.dpr) }
+        guard demand != lastDemand else { return }
+        lastDemand = demand
+        source.update(demand: demand)
+    }
+
+    /// Asks the source for a keyframe. Joins, resumes and a client's own `idr` (already limited to
+    /// 1/s per connection) go through at once; flow-control recovery is limited to one per second.
+    private func requestKeyframe(codec: VideoCodec, now: TimeInterval, force: Bool) {
+        if !force, let last = lastKeyRequest[codec], now - last < WireLimits.idrMinInterval { return }
+        lastKeyRequest[codec] = now
+        source.requestKeyframe(codec: codec)
+    }
+
+    public func frameSource(_ source: FrameSource, didProduce frame: EncodedFrame) {
+        queue.async { self.deliver(frame) }
+    }
+
+    public func frameSourceStatusDidChange(_ source: FrameSource) {
+        queue.async { self.broadcastState() }
+    }
+
+    /// Fan-out of one encoded frame (design 7.3).
+    func deliver(_ frame: EncodedFrame) {
+        guard !shuttingDown else { return }
+        let now = clock.monotonic()
+        let isKey = frame.flags.contains(.key)
+        var needKey = false
+        for client in clients.values where client.isActive && !client.paused && client.codec == frame.format.codec {
+            if let cap = frame.sizeCap, cap != client.jpegSizeCap(maxEdge: config.jpegMaxEdge) { continue }
+            let pending = client.transport?.pendingBytes ?? 0
+            switch frame.format.codec {
+            case .jpeg:
+                // At most 2 frames beyond the cumulative ack; otherwise this tick is skipped.
+                guard client.acks.unacked < WireLimits.jpegAckWindow, pending <= WireLimits.h264MaxPendingBytes else {
+                    client.framesSkipped += 1
+                    continue
+                }
+            case .h264:
+                if client.format != frame.format { client.h264.requireKey() }
+                switch client.h264.decide(isKey: isKey, pendingBytes: pending, now: now) {
+                case .send:
+                    break
+                case .hold:
+                    client.framesSkipped += 1
+                    continue
+                case .resumeWithKey:
+                    client.framesSkipped += 1
+                    needKey = true
+                    continue
+                }
+            }
+
+            // `config` for the epoch and `geom` for the geometry always precede the first frame that
+            // refers to them (design 5.3).
+            if client.format != frame.format {
+                client.epoch &+= 1
+                client.format = frame.format
+                client.send(.config(ServerMessage.Config(epoch: client.epoch, codec: frame.format.codecString,
+                                                         w: frame.format.width, h: frame.format.height,
+                                                         desc: frame.format.description)))
+            }
+            let geometry = frame.geometry
+            if !client.announcedGeometry.contains(geometry.id) {
+                let first = client.firstStageOrigin ?? geometry.stageOrigin
+                client.firstStageOrigin = first
+                client.announcedGeometry.append(geometry.id)
+                if client.announcedGeometry.count > WireLimits.geometryHistory {
+                    client.announcedGeometry.removeFirst(client.announcedGeometry.count - WireLimits.geometryHistory)
+                }
+                client.send(.geom(ServerMessage.Geom(g: geometry.id, w: Double(geometry.stageSize.width),
+                                                     h: Double(geometry.stageSize.height), k: geometry.k,
+                                                     ox: Double(geometry.stageOrigin.x - first.x),
+                                                     oy: Double(geometry.stageOrigin.y - first.y))))
+            }
+
+            client.seq &+= 1
+            let header = VideoFrameHeader(type: frame.format.codec == .h264 ? .h264 : .jpeg, flags: frame.flags,
+                                          epoch: client.epoch, seq: client.seq, captureTsMs: frame.captureTsMs,
+                                          geomId: geometry.id)
+            client.transport?.sendBinary(header.message(payload: frame.payload))
+            client.acks.sent(client.seq)
+            if frame.format.codec == .h264 { client.h264.sent(seq: client.seq, isKey: isKey, now: now) }
+            client.framesSent += 1
+        }
+        if needKey { requestKeyframe(codec: .h264, now: now, force: false) }
+    }
+}

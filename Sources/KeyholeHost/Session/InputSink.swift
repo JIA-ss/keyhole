@@ -1,0 +1,73 @@
+import Foundation
+import KeyholeCore
+
+/// What an input sink can do right now; becomes `state.input`, `perm.input` and part of `hello.caps`.
+public struct InputSinkStatus: Sendable, Equatable {
+    /// `perm.input`: the permissions that delivery needs are granted.
+    public var permitted: Bool
+    /// `.on`, `.paused`, `.noPermission` or `.noPanelGuard`. The Hub replaces it with `.viewOnly` or
+    /// `.cleartextViewOnly` where the server or the connection class refuses input altogether.
+    public var state: InputState
+    public var mode: InputMode
+    /// `caps.hover` and `caps.drag`.
+    public var hover: Bool
+    public var drag: Bool
+
+    public init(permitted: Bool, state: InputState, mode: InputMode = .background, hover: Bool = false, drag: Bool = false) {
+        self.permitted = permitted
+        self.state = state
+        self.mode = mode
+        self.hover = hover
+        self.drag = drag
+    }
+}
+
+/// Why the Hub tells the sink to drop what is queued and release what is held (design 9.1).
+public enum InputFlushReason: String, Sendable, Equatable {
+    case controllerChanged = "controller_changed"
+    case controllerDisconnected = "controller_disconnected"
+    case sessionEnded = "session_ended"
+    case controllerSilent = "controller_silent"
+    case released
+    case shutdown
+}
+
+/// Where validated input goes. The input router of a later milestone implements this; this milestone
+/// ships `UnavailableInputSink` (refuses everything) and, behind `--test-hooks`, a recording sink.
+///
+/// The Hub calls a sink only for events that passed gate A at arrival: the sender is the controller,
+/// the server is not view-only, the session's class may send input, the Mac session is `ok` and the
+/// sink's own state is `.on`. Everything after that (policy, confinement, the backends, re-checking
+/// gate A before every post) is the sink's business.
+///
+/// Every method is called on the `net` queue and must return quickly.
+public protocol InputSink: AnyObject {
+    /// Thread-safe.
+    var status: InputSinkStatus { get }
+    /// Called when `status` changed, on any queue; the Hub then broadcasts `state`.
+    var onStatusChange: (() -> Void)? { get set }
+    /// Accepts or refuses one event. A returned reason becomes a `note` to the sender.
+    func submit(_ event: InputEvent, from logId: String) -> NoteReason?
+    /// Bumps the input epoch, drops queued jobs and releases held keys and buttons.
+    func flush(_ reason: InputFlushReason)
+    /// `act restore`: unhide / un-minimise the target without activating it.
+    func restore() -> NoteReason?
+    /// `set.mode`. Returns the reason when the mode is refused.
+    func setMode(_ mode: InputMode) -> NoteReason?
+}
+
+/// The sink of a build or a run without input delivery.
+public final class UnavailableInputSink: InputSink {
+    private let permitted: Bool
+
+    public init(permitted: Bool) {
+        self.permitted = permitted
+    }
+
+    public var status: InputSinkStatus { InputSinkStatus(permitted: permitted, state: .noPermission) }
+    public var onStatusChange: (() -> Void)?
+    public func submit(_ event: InputEvent, from logId: String) -> NoteReason? { .noPermission }
+    public func flush(_ reason: InputFlushReason) {}
+    public func restore() -> NoteReason? { .noPermission }
+    public func setMode(_ mode: InputMode) -> NoteReason? { .noPermission }
+}

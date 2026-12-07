@@ -36,3 +36,6 @@ out/
 *.swp
 .vscode/
 .idea/
+
+# Screenshots written by the browser tests (test pattern only)
+e2e/artifacts/

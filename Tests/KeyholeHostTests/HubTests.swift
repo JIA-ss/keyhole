@@ -1,0 +1,431 @@
+import XCTest
+import CoreGraphics
+import KeyholeCore
+@testable import KeyholeHost
+
+/// The control protocol as the Hub speaks it (design 5.2, 5.3, 7.3, 10.4), with a recording transport
+/// in place of a socket.
+final class HubTests: XCTestCase {
+    // MARK: hello
+
+    func testHelloIsAnsweredWithHelloThenState() {
+        let h = HubHarness()
+        let (_, t) = h.connect()
+        XCTAssertEqual(Array(t.types.prefix(2)), ["hello", "state"])
+        let hello = t.messages("hello")[0]
+        XCTAssertEqual(hello["v"] as? Int, 1)
+        XCTAssertEqual(hello["role"] as? String, "control")
+        XCTAssertEqual(hello["conn"] as? String, "loopback")
+        XCTAssertEqual((hello["target"] as? [String: Any])?["bundle"] as? String, "dev.keyhole.fixture")
+        XCTAssertEqual((hello["caps"] as? [String: Any])?["input"] as? Bool, true)
+        let state = t.messages("state")[0]
+        XCTAssertEqual(state["controller"] as? Bool, true)
+        XCTAssertEqual(state["input"] as? String, "on")
+        XCTAssertEqual(state["viewers"] as? Int, 0)
+        XCTAssertNil(t.closed)
+        XCTAssertEqual(h.source.keyframeRequests, [.jpeg])
+        XCTAssertEqual(h.source.demands.last?.jpegClients, 1)
+        XCTAssertTrue(h.auditEvents.contains("ws_open"))
+    }
+
+    func testAnotherProtocolVersionIsClosedWith4004() {
+        let h = HubHarness()
+        let (client, t) = h.connect(hello: false)
+        h.hub.received(text: #"{"t":"hello","v":2,"codec":"jpeg","role":"view","dpr":1,"vw":10,"vh":10}"#, from: client)
+        XCTAssertEqual(t.closed?.code, WSCloseCode.versionUnsupported)
+        XCTAssertTrue(t.texts.isEmpty)
+        XCTAssertEqual(h.hub.clientCount, 0)
+    }
+
+    func testAnythingBeforeHelloIsClosedWith1008() {
+        let h = HubHarness()
+        let (client, t) = h.connect(hello: false)
+        h.hub.received(text: #"{"t":"ping","c":1}"#, from: client)
+        XCTAssertEqual(t.closed?.code, WSCloseCode.policyViolation)
+
+        let (other, t2) = h.connect(hello: false)
+        h.hub.received(text: "not json", from: other)
+        XCTAssertEqual(t2.closed?.code, WSCloseCode.policyViolation)
+    }
+
+    func testMissingHelloIsClosedAfterTheDeadline() {
+        let h = HubHarness()
+        let (_, t) = h.connect(hello: false)
+        h.clock.advance(by: WireLimits.helloDeadline - 0.5)
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertNil(t.closed)
+        h.clock.advance(by: 1)
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertEqual(t.closed?.code, WSCloseCode.policyViolation)
+    }
+
+    func testH264RequestIsServedTheCodecTheSourceHas() {
+        let h = HubHarness()
+        let (client, t) = h.connect(codec: "h264")
+        XCTAssertEqual(client.codec, .jpeg)
+        h.hub.deliver(FakeSource.jpegFrame())
+        XCTAssertEqual((t.messages("config").first?["codec"] as? String), "jpeg")
+        XCTAssertEqual(t.binaries.count, 1)
+    }
+
+    // MARK: ping, errors
+
+    func testPingIsAnsweredWithPongEchoingTheClientTime() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.received(text: #"{"t":"ping","c":4242.5}"#, from: client)
+        let pong = t.messages("pong")
+        XCTAssertEqual(pong.count, 1)
+        XCTAssertEqual(pong[0]["c"] as? Double, 4242.5)
+        XCTAssertEqual(pong[0]["s"] as? Double, h.clock.monotonicMs())
+    }
+
+    func testUnknownTypeIsAnErrWithoutClosing() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        for _ in 0..<5 { h.hub.received(text: #"{"t":"nope"}"#, from: client) }
+        XCTAssertEqual(t.messages("err").count, 5)
+        XCTAssertEqual(t.messages("err")[0]["code"] as? String, "unknown_type")
+        XCTAssertNil(t.closed)
+    }
+
+    func testThreeBadMessagesInTenSecondsClose1008() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.received(text: "{", from: client)
+        h.hub.received(text: #"{"t":"ack"}"#, from: client)
+        XCTAssertNil(t.closed)
+        XCTAssertEqual(t.messages("err").count, 2)
+        h.hub.received(text: #"{"t":"m","g":1,"x":7,"y":0}"#, from: client)
+        XCTAssertEqual(t.closed?.code, WSCloseCode.policyViolation)
+    }
+
+    func testBadMessagesSpreadOverTimeDoNotClose() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        for _ in 0..<4 {
+            h.hub.received(text: "{", from: client)
+            h.clock.advance(by: WireLimits.badMessageWindow + 1)
+        }
+        XCTAssertNil(t.closed)
+    }
+
+    func testASecondHelloIsABadMessage() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.received(text: #"{"t":"hello","v":1,"codec":"jpeg","role":"view","dpr":1,"vw":10,"vh":10}"#, from: client)
+        XCTAssertEqual(t.messages("err").count, 1)
+        XCTAssertEqual(t.messages("hello").count, 1)
+    }
+
+    // MARK: Video
+
+    func testConfigAndGeomPrecedeTheFirstFrameAndSeqStartsAtOne() {
+        let h = HubHarness()
+        let (_, t) = h.connect()
+        h.hub.deliver(FakeSource.jpegFrame(payload: [0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]))
+
+        XCTAssertEqual(t.types, ["hello", "state", "config", "geom"])
+        let config = t.messages("config")[0]
+        XCTAssertEqual(config["epoch"] as? Int, 1)
+        XCTAssertEqual(config["codec"] as? String, "jpeg")
+        XCTAssertEqual(config["w"] as? Int, 640)
+        XCTAssertEqual(config["h"] as? Int, 400)
+        let geom = t.messages("geom")[0]
+        XCTAssertEqual(geom["g"] as? Int, 1)
+        XCTAssertEqual(geom["w"] as? Double, 640)
+        XCTAssertEqual(geom["h"] as? Double, 400)
+        XCTAssertEqual(geom["ox"] as? Double, 0)
+
+        XCTAssertEqual(t.binaries.count, 1)
+        let message = [UInt8](t.binaries[0])
+        XCTAssertEqual(message.count, 20 + 7)
+        XCTAssertEqual(message[0], 2, "type 2 is JPEG")
+        XCTAssertEqual(message[1] & 1, 1, "key flag")
+        XCTAssertEqual(UInt16(message[2]) | UInt16(message[3]) << 8, 1, "epoch")
+        XCTAssertEqual(UInt32(message[4]) | UInt32(message[5]) << 8 | UInt32(message[6]) << 16 | UInt32(message[7]) << 24, 1, "seq")
+        XCTAssertEqual(Array(message[20...]), [0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9])
+    }
+
+    func testJPEGIsHeldAtTwoUnackedFramesAndResumesOnAck() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        for _ in 0..<5 { h.hub.deliver(FakeSource.jpegFrame()) }
+        XCTAssertEqual(t.binaries.count, WireLimits.jpegAckWindow)
+        XCTAssertEqual(client.framesSkipped, 3)
+
+        h.hub.received(text: #"{"t":"ack","seq":2}"#, from: client)
+        for _ in 0..<5 { h.hub.deliver(FakeSource.jpegFrame()) }
+        XCTAssertEqual(t.binaries.count, 4)
+        // config and geom are sent once per format and geometry.
+        XCTAssertEqual(t.messages("config").count, 1)
+        XCTAssertEqual(t.messages("geom").count, 1)
+    }
+
+    func testAckOfAFrameThatWasNeverSentIsABadMessage() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.deliver(FakeSource.jpegFrame())
+        h.hub.received(text: #"{"t":"ack","seq":9}"#, from: client)
+        XCTAssertEqual(t.messages("err").count, 1)
+        XCTAssertNil(t.closed)
+    }
+
+    func testANewGeometryIsAnnouncedRelativeToTheFirstStageOrigin() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.deliver(FakeSource.jpegFrame(geometry: 1, origin: CGPoint(x: 100, y: 50)))
+        h.hub.received(text: #"{"t":"ack","seq":1}"#, from: client)
+        h.hub.deliver(FakeSource.jpegFrame(geometry: 2, origin: CGPoint(x: 130, y: 40)))
+        let geoms = t.messages("geom")
+        XCTAssertEqual(geoms.count, 2)
+        XCTAssertEqual(geoms[0]["ox"] as? Double, 0)
+        XCTAssertEqual(geoms[1]["g"] as? Int, 2)
+        XCTAssertEqual(geoms[1]["ox"] as? Double, 30)
+        XCTAssertEqual(geoms[1]["oy"] as? Double, -10)
+    }
+
+    func testAFormatChangeStartsANewEpoch() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.deliver(FakeSource.jpegFrame())
+        h.hub.received(text: #"{"t":"ack","seq":1}"#, from: client)
+        h.hub.deliver(FakeSource.jpegFrame(width: 320, height: 200))
+        XCTAssertEqual(t.messages("config").map { $0["epoch"] as? Int }, [1, 2])
+        XCTAssertEqual(t.messages("config")[1]["w"] as? Int, 320)
+    }
+
+    func testAPausedClientGetsNoFramesAndAKeyframeOnResume() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.received(text: #"{"t":"set","paused":true}"#, from: client)
+        XCTAssertEqual(h.source.demands.last?.jpegClients, 0)
+        XCTAssertEqual(h.source.demands.last?.isIdle, true)
+        h.hub.deliver(FakeSource.jpegFrame())
+        XCTAssertTrue(t.binaries.isEmpty)
+
+        let before = h.source.keyframeRequests.count
+        h.hub.received(text: #"{"t":"set","paused":false}"#, from: client)
+        XCTAssertEqual(h.source.demands.last?.jpegClients, 1)
+        XCTAssertEqual(h.source.keyframeRequests.count, before + 1)
+        h.hub.deliver(FakeSource.jpegFrame())
+        XCTAssertEqual(t.binaries.count, 1)
+    }
+
+    func testEveryClientHasItsOwnSeq() {
+        let h = HubHarness()
+        let (_, first) = h.connect()
+        h.hub.deliver(FakeSource.jpegFrame())
+        let (_, second) = h.connect(role: "view")
+        h.hub.deliver(FakeSource.jpegFrame())
+        func seq(_ data: Data) -> UInt8 { [UInt8](data)[4] }
+        XCTAssertEqual(first.binaries.map(seq), [1, 2])
+        XCTAssertEqual(second.binaries.map(seq), [1])
+        XCTAssertEqual(second.messages("config").count, 1)
+    }
+
+    // MARK: Control and input
+
+    func testTheFirstControlClientControlsAndOthersWatch() {
+        let h = HubHarness()
+        let (a, ta) = h.connect()
+        let (b, tb) = h.connect()
+        XCTAssertEqual(ta.messages("hello")[0]["role"] as? String, "control")
+        XCTAssertEqual(tb.messages("hello")[0]["role"] as? String, "view")
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, false)
+        XCTAssertEqual(ta.messages("state").last?["viewers"] as? Int, 1)
+
+        h.hub.received(text: #"{"t":"k","vk":0,"down":true,"ch":"a"}"#, from: b)
+        XCTAssertEqual(tb.messages("note").first?["why"] as? String, "not_controller")
+        h.hub.received(text: #"{"t":"k","vk":0,"down":true,"ch":"a"}"#, from: a)
+        XCTAssertEqual(h.sink?.entries.count, 1)
+        XCTAssertTrue(ta.messages("note").isEmpty)
+    }
+
+    func testTakeControlMovesControlAndTellsThePreviousController() {
+        let h = HubHarness()
+        let (_, ta) = h.connect()
+        let (b, tb) = h.connect()
+        h.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: b)
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, true)
+        XCTAssertEqual(ta.messages("state").last?["controller"] as? Bool, false)
+        let note = ta.messages("note").first
+        XCTAssertEqual(note?["why"] as? String, "control_taken")
+        XCTAssertEqual(note?["by"] as? String, b.session.logId)
+        XCTAssertTrue(h.auditEvents.contains("control_taken"))
+        // The held keys of the previous controller are released.
+        XCTAssertEqual(h.sink?.entries.last?.serialized().contains("controller_changed"), true)
+    }
+
+    func testTakeControlIsLimitedPerSession() {
+        let h = HubHarness()
+        let (a, _) = h.connect()
+        let (b, tb) = h.connect()
+        h.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: b)
+        h.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: a)
+        h.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: b)
+        XCTAssertEqual(tb.messages("note").last?["why"] as? String, "rate")
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, false)
+    }
+
+    func testControlIsFreedWhenTheControllerLeaves() {
+        let h = HubHarness()
+        let (a, _) = h.connect()
+        let (b, tb) = h.connect()
+        h.hub.detached(a, code: 1001)
+        XCTAssertEqual(h.hub.clientCount, 1)
+        XCTAssertEqual(tb.messages("state").last?["viewers"] as? Int, 1)
+        h.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: b)
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, true)
+    }
+
+    func testViewOnlyRefusesInputAndControl() {
+        let h = HubHarness(["--view-only"])
+        let (client, t) = h.connect()
+        XCTAssertEqual(t.messages("hello")[0]["role"] as? String, "view")
+        XCTAssertEqual((t.messages("hello")[0]["caps"] as? [String: Any])?["input"] as? Bool, false)
+        XCTAssertEqual(t.messages("state")[0]["input"] as? String, "view_only")
+        h.hub.received(text: #"{"t":"b","g":1,"x":0.5,"y":0.5,"btn":0,"down":true}"#, from: client)
+        h.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: client)
+        XCTAssertEqual(t.messages("note").first?["why"] as? String, "view_only")
+        XCTAssertEqual(t.messages("state").last?["controller"] as? Bool, false)
+    }
+
+    func testCleartextSessionsAreViewOnlyUnlessAllowed() {
+        let h = HubHarness()
+        let (client, t) = h.connect(.cleartext)
+        XCTAssertEqual(t.messages("hello")[0]["role"] as? String, "view")
+        XCTAssertEqual(t.messages("hello")[0]["conn"] as? String, "cleartext")
+        XCTAssertEqual(t.messages("state")[0]["input"] as? String, "cleartext_view_only")
+        h.hub.received(text: #"{"t":"m","g":1,"x":0.5,"y":0.5}"#, from: client)
+        XCTAssertTrue(h.sink?.entries.isEmpty ?? false)
+
+        let allowed = HubHarness(["--bind", "192.0.2.10", "--lan-allow-input"])
+        let (_, t2) = allowed.connect(.cleartext)
+        XCTAssertEqual(t2.messages("hello")[0]["role"] as? String, "control")
+    }
+
+    func testInputReachesTheSinkWithItsFields() {
+        let h = HubHarness()
+        let (client, _) = h.connect()
+        h.hub.received(text: #"{"t":"m","g":1,"x":0.25,"y":0.75,"b":1}"#, from: client)
+        h.hub.received(text: #"{"t":"b","g":1,"x":0.25,"y":0.75,"btn":0,"down":true,"n":2}"#, from: client)
+        h.hub.received(text: #"{"t":"w","g":1,"x":0.5,"y":0.5,"dx":0,"dy":-120}"#, from: client)
+        h.hub.received(text: #"{"t":"text","s":"hello"}"#, from: client)
+        let entries = (h.sink?.entries ?? []).map { $0.serialized() }
+        XCTAssertEqual(entries.count, 4)
+        XCTAssertTrue(entries[0].contains(#""kind":"move""#) && entries[0].contains(#""x":0.25"#))
+        XCTAssertTrue(entries[1].contains(#""kind":"button""#) && entries[1].contains(#""count":2"#))
+        XCTAssertTrue(entries[2].contains(#""kind":"wheel""#) && entries[2].contains(#""dy":-120"#))
+        XCTAssertTrue(entries[3].contains(#""s":"hello""#))
+    }
+
+    func testInputIsRefusedWhileTheHostSessionIsLocked() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.source.currentStatus.session = .locked
+        h.hub.received(text: #"{"t":"k","vk":0,"down":true,"ch":"a"}"#, from: client)
+        XCTAssertEqual(t.messages("note").first?["why"] as? String, "locked")
+        XCTAssertTrue(h.sink?.entries.isEmpty ?? false)
+    }
+
+    func testInputIsRefusedWhileTheTargetIsNotVisible() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        for target in [TargetState.hidden, .noWindow, .notRunning] {
+            h.source.currentStatus.target = target
+            h.hub.received(text: #"{"t":"b","g":1,"x":0.5,"y":0.5,"btn":0,"down":true}"#, from: client)
+        }
+        XCTAssertEqual(t.messages("note").first?["why"] as? String, "outside_target")
+        XCTAssertTrue(h.sink?.entries.isEmpty ?? false)
+        h.source.currentStatus.target = .visible
+        h.hub.received(text: #"{"t":"b","g":1,"x":0.5,"y":0.5,"btn":0,"down":true}"#, from: client)
+        XCTAssertEqual(h.sink?.entries.count, 1)
+    }
+
+    func testAControllerThatFallsSilentHasItsKeysReleasedOnce() {
+        let h = HubHarness()
+        _ = h.connect()
+        h.clock.advance(by: WireLimits.controllerSilenceRelease + 1)
+        h.hub.tick(now: h.clock.monotonic())
+        h.hub.tick(now: h.clock.monotonic())
+        let flushes = (h.sink?.entries ?? []).filter { $0.serialized().contains("controller_silent") }
+        XCTAssertEqual(flushes.count, 1)
+    }
+
+    func testTakeoverModeNeedsTheFlag() {
+        let h = HubHarness()
+        let (client, t) = h.connect()
+        h.hub.received(text: #"{"t":"set","mode":"takeover"}"#, from: client)
+        XCTAssertEqual(t.messages("note").first?["why"] as? String, "no_permission")
+        XCTAssertEqual(t.messages("state").last?["mode"] as? String, "background")
+
+        let allowed = HubHarness(["--allow-takeover"])
+        let (c2, t2) = allowed.connect()
+        allowed.hub.received(text: #"{"t":"set","mode":"takeover"}"#, from: c2)
+        XCTAssertEqual(t2.messages("state").last?["mode"] as? String, "takeover")
+        XCTAssertTrue(allowed.auditEvents.contains("mode_change"))
+    }
+
+    // MARK: Sessions and shutdown
+
+    func testEndingASessionSendsByeAndCloses4001() {
+        let h = HubHarness()
+        let session = h.session()
+        let (_, mine) = h.connect(session: session)
+        let (_, same) = h.connect(session: session, role: "view")
+        let (_, other) = h.connect(role: "view")
+        h.hub.endSessions([session.id], why: .logout)
+        for t in [mine, same] {
+            XCTAssertEqual(t.messages("bye").first?["why"] as? String, "logout")
+            XCTAssertEqual(t.closed?.code, WSCloseCode.sessionEnded)
+        }
+        XCTAssertNil(other.closed)
+        XCTAssertEqual(h.hub.clientCount, 1)
+    }
+
+    func testAnIdleSessionIsEndedByTheTimer() {
+        let h = HubHarness(["--idle-timeout-min", "1"])
+        let (client, t) = h.connect()
+        h.clock.advance(by: 50)
+        // ping is not user activity.
+        h.hub.received(text: #"{"t":"ping","c":1}"#, from: client)
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertNil(t.closed)
+        h.clock.advance(by: 15)
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertEqual(t.messages("bye").first?["why"] as? String, "expired")
+        XCTAssertEqual(t.closed?.code, WSCloseCode.sessionEnded)
+    }
+
+    func testUserActivityKeepsTheSessionAlive() {
+        let h = HubHarness(["--idle-timeout-min", "1"])
+        let (client, t) = h.connect()
+        h.clock.advance(by: 50)
+        h.hub.received(text: #"{"t":"ua"}"#, from: client)
+        h.clock.advance(by: 50)
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertNil(t.closed)
+    }
+
+    func testShutdownSaysByeAndCloses4003() {
+        let h = HubHarness()
+        let (_, t) = h.connect()
+        h.hub.shutdown()
+        XCTAssertEqual(t.messages("bye").first?["why"] as? String, "shutdown")
+        XCTAssertEqual(t.closed?.code, WSCloseCode.shutdown)
+        XCTAssertTrue(h.source.stopped)
+        h.hub.deliver(FakeSource.jpegFrame())
+        XCTAssertTrue(t.binaries.isEmpty)
+    }
+
+    func testStatusDocumentHasTheStateAndTheClientCount() {
+        let h = HubHarness()
+        let session = h.session()
+        _ = h.connect(session: session)
+        let text = h.hub.statusDocument(for: session).serialized()
+        XCTAssertTrue(text.contains(#""clients":1"#))
+        XCTAssertTrue(text.contains(#""controller":true"#))
+        XCTAssertFalse(text.contains(#""t":"#))
+    }
+}

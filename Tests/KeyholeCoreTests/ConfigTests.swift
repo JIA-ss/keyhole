@@ -512,3 +512,38 @@ final class RiskyTargetsTests: XCTestCase {
         XCTAssertEqual(FullAccessRule.evaluate(bundleId: "com.apple.TextEdit", kind: .appkit, acknowledged: true), .allowed)
     }
 }
+
+/// Command aliases and the hidden test option added with the server milestone.
+final class ArgParserAliasTests: XCTestCase {
+    func testRunAndPasswdAreAliases() throws {
+        XCTAssertEqual(try ArgParser.parse(["run", "--target", "com.example.App"]).command, .serve)
+        XCTAssertEqual(try ArgParser.parse(["run", "--target", "com.example.App"]),
+                       try ArgParser.parse(["serve", "--target", "com.example.App"]))
+        XCTAssertEqual(try ArgParser.parse(["passwd", "--lan"]).command, .setPassword(lan: true, generate: false))
+        XCTAssertEqual(try ArgParser.parse(["passwd"]).command, .setPassword(lan: false, generate: false))
+    }
+
+    func testPasswordCommandsTakeNoPositionalArgument() {
+        // A password can never be given on the command line, under either spelling.
+        for name in ["set-password", "passwd"] {
+            XCTAssertThrowsError(try ArgParser.parse([name, "correct horse battery"]))
+            XCTAssertThrowsError(try ArgParser.parse([name, "--password", "x"]))
+            XCTAssertThrowsError(try ArgParser.parse([name, "--password=x"]))
+        }
+    }
+
+    func testHiddenTestPatternIsCommandLineOnly() throws {
+        XCTAssertFalse(ArgParser.usage.contains("test-pattern"), "hidden options are not advertised")
+        XCTAssertNil(ArgParser.spec(named: "test-pattern"))
+        let on = try Config.load(flags: try ArgParser.parse(["serve", "--target", "com.example.App", "--test-pattern"]).flags,
+                                 environment: [:], readFile: { _ in nil })
+        XCTAssertTrue(on.testPattern)
+        XCTAssertTrue(on.riskFlags.contains("test-pattern"))
+        let off = try Config.load(flags: try ArgParser.parse(["serve", "--target", "com.example.App"]).flags,
+                                  environment: ["KEYHOLE_TEST_PATTERN": "1"], readFile: { _ in nil })
+        XCTAssertFalse(off.testPattern, "the environment cannot switch it on")
+        XCTAssertThrowsError(try Config.load(flags: try ArgParser.parse(["serve", "--target", "com.example.App"]).flags,
+                                             environment: [:], readFile: { _ in Data(#"{"test-pattern": true}"#.utf8) }),
+                             "the config file cannot switch it on")
+    }
+}

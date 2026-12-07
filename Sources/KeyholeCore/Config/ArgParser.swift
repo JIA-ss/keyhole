@@ -139,6 +139,13 @@ public enum ArgParser {
         OptionSpec(name: "test-password-from-env", kind: .flag, help: "testing only: read KEYHOLE_PASSWORD once; refused inside an app bundle"),
     ]
 
+    /// Options that `serve` and `doctor` accept on the command line but that are neither listed in
+    /// `usage` nor readable from the environment or the config file. Development and test aids only;
+    /// the Host refuses them inside an app bundle.
+    public static let hiddenServeOptions: [OptionSpec] = [
+        OptionSpec(name: "test-pattern", kind: .flag, help: "testing only: stream a synthetic picture instead of a capture"),
+    ]
+
     public static func spec(named name: String) -> OptionSpec? {
         serveOptions.first { $0.name == name }
     }
@@ -174,9 +181,9 @@ public enum ArgParser {
         guard let first = args.first else { return ParsedCommand(command: .help) }
         let rest = Array(args.dropFirst())
         switch first {
-        case "serve":
-            return ParsedCommand(command: .serve, flags: try parseOptions(rest, specs: serveOptions))
-        case "set-password":
+        case "serve", "run":
+            return ParsedCommand(command: .serve, flags: try parseOptions(rest, specs: serveOptions + hiddenServeOptions))
+        case "set-password", "passwd":
             let f = try simpleFlags(rest, allowed: ["lan", "generate"], valued: [])
             return ParsedCommand(command: .setPassword(lan: f.flags.contains("lan"), generate: f.flags.contains("generate")))
         case "unlock-logins":
@@ -192,7 +199,8 @@ public enum ArgParser {
             for a in rest {
                 if a == "--json" { json = true } else { remaining.append(a) }
             }
-            return ParsedCommand(command: .doctor(json: json), flags: try parseOptions(remaining, specs: serveOptions))
+            return ParsedCommand(command: .doctor(json: json),
+                                 flags: try parseOptions(remaining, specs: serveOptions + hiddenServeOptions))
         case "list-apps":
             _ = try simpleFlags(rest, allowed: [], valued: [])
             return ParsedCommand(command: .listApps)
