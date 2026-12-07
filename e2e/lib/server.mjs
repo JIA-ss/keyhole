@@ -3,10 +3,10 @@
 // Every instance gets its own state directory and log directory under the system temp directory
 // (KEYHOLE_STATE_DIR, --log-dir), listens on 127.0.0.1 only, on a port that was free a moment
 // before, and is killed when the test file ends. Nothing under the user's Library is read or
-// written, and the server streams its built-in test pattern: no screen is captured and no input
-// is delivered anywhere.
+// written, and by default the server streams its built-in test pattern: no screen is captured and
+// no input is delivered anywhere. (The capture tests pass `testPattern: false` and a fixture pid.)
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, copyFileSync, chmodSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,20 @@ export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 export function findBinary() {
   const candidate = process.env.KEYHOLE_BIN || path.join(repoRoot, '.build', 'debug', 'keyhole');
   return existsSync(candidate) ? candidate : null;
+}
+
+// A copy of the executable in a directory of its own: { bin, remove() }.
+//
+// Why: macOS tells command-line screen-capture clients apart by executable path. Two `keyhole`
+// processes started from the same file can get each other's capture (docs/deviations.md, M2), so a
+// test that captures while another server may be running starts its server from a copy.
+export function copyBinary(source = findBinary()) {
+  if (!source) throw new Error('keyhole binary not found: run "swift build" first');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'keyhole-bin-'));
+  const bin = path.join(dir, 'keyhole');
+  copyFileSync(source, bin);
+  chmodSync(bin, 0o755);
+  return { bin, remove: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 export const PASSWORD = 'correct horse battery';
@@ -80,12 +94,14 @@ export function makeStateDir() {
 //   lanPassword   LAN password, set the same way
 //   testPattern, testHooks   the two test-only flags (both on by default)
 //   stateDir      reuse a directory instead of creating one
+//   target        what --target names (capture tests pass `pid:<fixture pid>`)
 //   env           extra environment for `serve`
+//   bin           the executable (default: findBinary())
 // Resolves with { port, origin, host, stateDir, logDir, stderr(), exited, stop(), signal(name) }.
 export async function startServer({
   args = [], password = PASSWORD, lanPassword = null, testPattern = true, testHooks = true, stateDir = null, env = {}, port = null,
+  target = 'dev.keyhole.fixture', bin = findBinary(),
 } = {}) {
-  const bin = findBinary();
   if (!bin) throw new Error('keyhole binary not found: run "swift build" first');
   const ownsDir = !stateDir;
   const dir = stateDir || makeStateDir();
@@ -103,7 +119,7 @@ export async function startServer({
   for (let attempt = 0; attempt < 5; attempt++) {
     const chosen = port ?? await freePort();
     const child = spawn(bin, [
-      'serve', '--target', 'dev.keyhole.fixture', '--port', String(chosen), '--log-dir', logDir,
+      'serve', '--target', target, '--port', String(chosen), '--log-dir', logDir,
       ...(testPattern ? ['--test-pattern'] : []), ...(testHooks ? ['--test-hooks'] : []), ...args,
     ], { env: { PATH: process.env.PATH, TMPDIR: os.tmpdir(), KEYHOLE_STATE_DIR: dir, ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
     live.add(child);

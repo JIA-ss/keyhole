@@ -129,8 +129,8 @@ public protocol FrameSourceDelegate: AnyObject {
     func frameSourceStatusDidChange(_ source: FrameSource)
 }
 
-/// Where encoded pictures come from. The capture pipeline of a later milestone implements this; the
-/// built-in `TestPatternSource` and `UnavailableFrameSource` are the two sources of this milestone.
+/// Where encoded pictures come from: `CaptureSource` (the real capture pipeline), the built-in
+/// `TestPatternSource` behind `--test-pattern`, and `UnavailableFrameSource`.
 ///
 /// Every method is called on the `net` queue and must return quickly; the source does its work on its
 /// own queue and reports back through the delegate.
@@ -146,6 +146,17 @@ public protocol FrameSource: AnyObject {
     /// `codec` soon, from the newest content.
     func requestKeyframe(codec: VideoCodec)
     func stop()
+    /// One step of rate adaptation (design 7.3), called every 500 ms while an H.264 client is
+    /// connected: the ack-delay estimate of the controller (or of the best client when nobody
+    /// controls) and its number of unacknowledged frames.
+    func flowFeedback(ewmaMs: Double?, unacked: Int)
+    /// Counters for `/api/test/stats` and diagnostics; `nil` when the source has none.
+    var debugStats: JSONValue? { get }
+}
+
+extension FrameSource {
+    public func flowFeedback(ewmaMs: Double?, unacked: Int) {}
+    public var debugStats: JSONValue? { nil }
 }
 
 /// The source of a build or a run that has no capture: produces nothing and says so in `state`.

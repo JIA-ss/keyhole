@@ -107,6 +107,9 @@ export function wsConnect({ port, host = '127.0.0.1', path = '/ws', headers = {}
     };
     api.ended = new Promise((res) => s.on('close', () => { api.closed = true; res(); }));
     const deliver = (m) => {
+      // `onMessage` sees every message first; returning true keeps it out of `messages`, so a
+      // long-running stream test does not hold every frame twice.
+      if (api.onMessage && api.onMessage(m) === true) return;
       api.messages.push(m);
       const i = waiters.findIndex((w) => w.pred(m));
       if (i >= 0) {

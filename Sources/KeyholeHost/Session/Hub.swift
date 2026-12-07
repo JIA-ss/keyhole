@@ -25,6 +25,9 @@ public final class Hub: FrameSourceDelegate {
     private var aggregator = AuditAggregator()
     private var lastKeyRequest: [VideoCodec: TimeInterval] = [:]
     private var shuttingDown = false
+    private var lastFlowFeedback: TimeInterval = 0
+    /// At most this often a JPEG client that fell behind is sent the newest picture again.
+    static let staleRequestInterval: TimeInterval = 0.08
 
     // Controller settings, already clamped to the owner's ceilings.
     private var fps: Int
@@ -189,6 +192,34 @@ public final class Hub: FrameSourceDelegate {
             }
         }
         for event in aggregator.flush(now: now) { audit.record(event) }
+        stepRateAdaptation(now: now)
+    }
+
+    /// Every 500 ms the source hears how the lead H.264 client is doing: the controller, or the
+    /// client with the lowest ack delay when nobody controls (design 7.3).
+    private func stepRateAdaptation(now: TimeInterval) {
+        guard now - lastFlowFeedback >= RateAdapt.stepInterval else { return }
+        lastFlowFeedback = now
+        let watching = clients.values.filter { $0.isActive && !$0.paused && $0.codec == .h264 }
+        guard !watching.isEmpty else { return }
+        let lead = controller.flatMap { id in watching.first { $0.id == id } }
+            ?? watching.min { ($0.ackDelay.ewmaMs ?? .infinity) < ($1.ackDelay.ewmaMs ?? .infinity) }
+        guard let lead else { return }
+        source.flowFeedback(ewmaMs: lead.ackDelay.ewmaMs, unacked: lead.h264.unacked)
+    }
+
+    /// A client whose last frame was skipped by flow control gets the newest picture as soon as it
+    /// can take one; otherwise a still screen would leave it on an old picture.
+    private func recoverStale(_ client: ClientSession, now: TimeInterval) {
+        guard client.stale, client.isActive, !client.paused else { return }
+        switch client.codec {
+        case .jpeg:
+            guard client.acks.unacked < WireLimits.jpegAckWindow, now - client.lastStaleRequest >= Hub.staleRequestInterval else { return }
+            client.lastStaleRequest = now
+            source.requestKeyframe(codec: .jpeg)
+        case .h264:
+            requestKeyframe(codec: .h264, now: now, force: false)
+        }
     }
 
     /// A request was refused by the Host allowlist (aggregated into `host_rejected`).
@@ -256,7 +287,10 @@ public final class Hub: FrameSourceDelegate {
             case .failure:
                 handleUnparsed(.badField("seq"), from: client, now: now)
             case .success:
-                _ = client.h264.ack(seq, now: now)
+                if case .success(let delay?) = client.h264.ack(seq, now: now), client.codec == .h264 {
+                    client.ackDelay.add(delayMs: delay)
+                }
+                recoverStale(client, now: now)
             }
         case .ping(let c):
             client.send(.pong(c: c, s: clock.monotonicMs()))
@@ -561,6 +595,7 @@ public final class Hub: FrameSourceDelegate {
                 // At most 2 frames beyond the cumulative ack; otherwise this tick is skipped.
                 guard client.acks.unacked < WireLimits.jpegAckWindow, pending <= WireLimits.h264MaxPendingBytes else {
                     client.framesSkipped += 1
+                    client.stale = true
                     continue
                 }
             case .h264:
@@ -570,9 +605,11 @@ public final class Hub: FrameSourceDelegate {
                     break
                 case .hold:
                     client.framesSkipped += 1
+                    client.stale = true
                     continue
                 case .resumeWithKey:
                     client.framesSkipped += 1
+                    client.stale = true
                     needKey = true
                     continue
                 }
@@ -609,6 +646,7 @@ public final class Hub: FrameSourceDelegate {
             client.acks.sent(client.seq)
             if frame.format.codec == .h264 { client.h264.sent(seq: client.seq, isKey: isKey, now: now) }
             client.framesSent += 1
+            client.stale = false
         }
         if needKey { requestKeyframe(codec: .h264, now: now, force: false) }
     }

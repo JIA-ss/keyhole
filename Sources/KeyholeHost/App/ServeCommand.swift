@@ -139,7 +139,11 @@ public enum ServeCommand {
 
         // Target identity and the full-access rule.
         let identity = SystemState.identifyTarget(config.target)
-        switch FullAccessRule.evaluate(bundleId: identity.bundleId, kind: config.targetKind ?? .appkit,
+        // The kind is detected from the running target's bundle unless --target-kind names it.
+        let resolved = config.testPattern
+            ? nil : TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind).resolve()
+        let targetKind = config.targetKind ?? resolved?.kind ?? .appkit
+        switch FullAccessRule.evaluate(bundleId: identity.bundleId ?? resolved?.bundleId, kind: targetKind,
                                        acknowledged: config.iUnderstandFullAccess) {
         case .allowed:
             break
@@ -175,8 +179,9 @@ public enum ServeCommand {
             source = TestPatternSource(clock: clock, fps: min(config.jpegFps, config.effectiveFps))
             target = ServerMessage.Target(name: "Test pattern", bundle: "dev.keyhole.test-pattern")
         } else {
-            source = UnavailableFrameSource(capturePermitted: permissions.capture)
-            target = ServerMessage.Target(name: identity.name, bundle: identity.bundleId ?? "")
+            source = CaptureSource(config: config, clock: clock, log: log, audit: audit)
+            target = ServerMessage.Target(name: resolved?.name ?? identity.name,
+                                          bundle: identity.bundleId ?? resolved?.bundleId ?? "")
         }
         var recorder: RecordingInputSink?
         let sink: InputSink?
@@ -203,7 +208,7 @@ public enum ServeCommand {
             hooks.afterClockChange = { [weak server] in server?.tick() }
             hooks.stats = { [weak server, weak hub] in
                 .obj(("connections", .int(server?.connectionCount ?? 0)), ("clients", .int(hub?.clientCount ?? 0)),
-                     ("sessions", .int(authState.sessions.count)))
+                     ("sessions", .int(authState.sessions.count)), ("source", source.debugStats ?? .null))
             }
             router.hooks = hooks
         }
@@ -217,7 +222,7 @@ public enum ServeCommand {
         // From here on the server is up.
         audit.record(.permissionState(capture: permissions.capture, input: permissions.input))
         for flag in config.riskFlags { audit.record(.unsafeFlag(name: flag)) }
-        if identity.bundleId.map(RiskyTargets.isRisky) ?? false || config.targetKind == .chromium {
+        if identity.bundleId.map(RiskyTargets.isRisky) ?? false || targetKind == .chromium {
             audit.record(.fullAccessTarget(bundle: identity.bundleId ?? "", acknowledged: config.iUnderstandFullAccess))
         }
         if config.isCleartextReachable {
@@ -228,6 +233,13 @@ public enum ServeCommand {
         }
         if !permissions.capture && !config.testPattern {
             CLI.note("keyhole: warning: Screen Recording permission is missing; run 'keyhole setup'")
+        }
+        if !config.testPattern {
+            let others = SystemState.otherInstances()
+            if !others.isEmpty {
+                CLI.note("keyhole: warning: another keyhole process from this executable is running; \(SystemState.otherInstanceNote)")
+                log.warn("another process of this executable is running", ["count": others.count])
+            }
         }
         log.info("serve started", ["port": config.port, "bind_all": config.bindAll, "view_only": config.viewOnly,
                                     "capture_permitted": permissions.capture, "input_permitted": permissions.input,
@@ -271,8 +283,17 @@ public enum ServeCommand {
 
         let shown = config.bindAll ? "0.0.0.0" : config.bind.hostText
         CLI.note("keyhole: listening on http://\(shown):\(config.port)/")
-        withExtendedLifetime((signalSources, watcher, router, hub, server)) {
-            dispatchMain()
+        // A running main run loop, not dispatchMain(): the workspace and lock notifications the
+        // capture stage listens to are delivered through it. Blocks for the main queue run too.
+        // The timer keeps the loop from finishing at once when nothing else is attached to it.
+        let keepAlive = Timer(timeInterval: 3600, repeats: true) { _ in }
+        RunLoop.main.add(keepAlive, forMode: .common)
+        while true {
+            withExtendedLifetime((signalSources, watcher, router, hub, server)) {
+                if CFRunLoopRunInMode(.defaultMode, 3600, false) == .finished {
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+            }
         }
     }
 }

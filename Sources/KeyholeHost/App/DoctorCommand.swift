@@ -1,13 +1,15 @@
 import Foundation
 import AppKit
+import ScreenCaptureKit
 import KeyholeCore
 
 /// `keyhole doctor [--json]` (design section 11): exit 0 ok, 2 permission missing, 3 not
 /// self-responsible, 4 configuration error.
 ///
-/// This milestone checks what exists so far: configuration, the support directory and its file
-/// modes, passwords, permissions (read, never requested), the responsible process and the embedded
-/// web client. The checks that belong to capture, input and signing arrive with those stages.
+/// Checked so far: configuration, the support directory and its file modes, passwords, permissions
+/// (read, never requested), the responsible process, the embedded web client and capture
+/// (ScreenCaptureKit reachable, the H.264 encoder, the target, other instances, the session). The
+/// checks that belong to input and signing arrive with those stages.
 public enum DoctorCommand {
     public enum Level: String, Sendable {
         case ok, warn, fail, info
@@ -41,11 +43,103 @@ public enum DoctorCommand {
         }
     }
 
-    /// Builds the report. `permissions` and `selfResponsible` are parameters so that tests can state
-    /// them.
+    /// What `doctor` found out about capture. Gathered by `gatherCaptureFacts` (which talks to the
+    /// system) and judged by `report` (which does not), so the judging can be tested anywhere.
+    public struct CaptureFacts: Sendable, Equatable {
+        public enum Content: Sendable, Equatable {
+            /// Not asked: the permission is missing, and asking would be refused or would prompt.
+            case notAsked
+            case reachable(displays: Int, applications: Int)
+            case failed(String)
+        }
+
+        public struct Target: Sendable, Equatable {
+            public var running: Bool
+            public var kind: TargetKind?
+            public var processes: Int
+            public var windows: Int
+            /// ScreenCaptureKit lists the main process (only known when the content was read).
+            public var shareable: Bool?
+
+            public init(running: Bool, kind: TargetKind? = nil, processes: Int = 0, windows: Int = 0, shareable: Bool? = nil) {
+                self.running = running
+                self.kind = kind
+                self.processes = processes
+                self.windows = windows
+                self.shareable = shareable
+            }
+        }
+
+        public var content: Content = .notAsked
+        /// `nil`: not tried. Otherwise whether a low-latency H.264 session could be made, and whether
+        /// it is hardware accelerated.
+        public var encoder: (available: Bool, hardware: Bool?)?
+        public var target: Target?
+        public var otherInstances = 0
+        public var session: HostSessionState?
+        public var displays = 0
+
+        public init() {}
+
+        public static func == (a: CaptureFacts, b: CaptureFacts) -> Bool {
+            a.content == b.content && a.encoder?.available == b.encoder?.available && a.encoder?.hardware == b.encoder?.hardware
+                && a.target == b.target && a.otherInstances == b.otherInstances && a.session == b.session && a.displays == b.displays
+        }
+    }
+
+    /// Reads the capture facts from the system. Nothing is captured: the window list is read for
+    /// counts and owners, ScreenCaptureKit is asked for its content list only when the permission
+    /// is already granted (it would prompt otherwise), and the encoder is made and released.
+    public static func gatherCaptureFacts(config: Config?, permissions: SystemState.Permissions) -> CaptureFacts {
+        var facts = CaptureFacts()
+        facts.otherInstances = SystemState.otherInstances().count
+        facts.session = SessionMonitor().poll()
+        facts.displays = WindowTracker.activeDisplays().count
+        facts.encoder = H264Encoder.probe()
+        var shareablePids: Set<pid_t>?
+        if permissions.capture {
+            let shim = SCKShim()
+            let done = DispatchSemaphore(value: 0)
+            let answer = Locked<CaptureFacts.Content>(.failed("no answer"))
+            let pids = Locked<Set<pid_t>?>(nil)
+            shim.shareableContent(queue: DispatchQueue(label: "dev.keyhole.doctor")) { result in
+                switch result {
+                case .success(let content):
+                    answer.set(.reachable(displays: content.displays.count, applications: content.applications.count))
+                    pids.set(Set(content.applications.map(\.processID)))
+                case .failure(let failure):
+                    answer.set(.failed("\(failure.logCode)"))
+                }
+                done.signal()
+            }
+            if done.wait(timeout: .now() + SCKShim.contentTimeout + 1) == .timedOut {
+                answer.set(.failed("timeout"))
+            }
+            facts.content = answer.value
+            shareablePids = pids.value
+        }
+        if let config, !config.testPattern {
+            let raw = WindowTracker.readWindowList()
+            var owners: [pid_t] = []
+            for window in raw where !owners.contains(window.pid) { owners.append(window.pid) }
+            let resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind)
+            if let group = resolver.resolve(windowOwners: owners) {
+                let windows = raw.filter { group.contains($0.pid) && $0.layer == 0 }.count
+                facts.target = .init(running: true, kind: group.kind, processes: group.pids.count, windows: windows,
+                                     shareable: shareablePids.map { $0.contains(group.mainPid) })
+            } else {
+                facts.target = .init(running: false)
+            }
+        }
+        return facts
+    }
+
+    /// Builds the report. `permissions`, `selfResponsible` and `capture` are parameters so that tests
+    /// can state them; without `capture` the capture checks say that they were not run.
     public static func report(flags: ConfigLayer, environment: [String: String],
                               permissions: SystemState.Permissions = SystemState.preflightPermissions(),
-                              selfResponsible: Bool? = SystemState.isSelfResponsible()) -> Report {
+                              selfResponsible: Bool? = SystemState.isSelfResponsible(),
+                              capture: CaptureFacts? = nil) -> Report {
         var report = Report()
         let directory = StateDirectory.resolve(environment: environment)
         var configFailed = false
@@ -135,7 +229,13 @@ public enum DoctorCommand {
                                    : "missing: \(missing.joined(separator: ", "))")
         if !missing.isEmpty { configFailed = true }
 
-        report.add("capture", .info, "not part of this build")
+        // Capture (design 6, 7, 8). A failure here does not change the exit code beyond what the
+        // permission check already decided: the exit codes of section 11 have no value for it.
+        if let capture {
+            addCaptureChecks(capture, permissions: permissions, to: &report)
+        } else {
+            report.add("capture", .info, "not checked")
+        }
         report.add("input", .info, "not part of this build")
 
         if configFailed {
@@ -148,8 +248,73 @@ public enum DoctorCommand {
         return report
     }
 
+    static func addCaptureChecks(_ capture: CaptureFacts, permissions: SystemState.Permissions, to report: inout Report) {
+        switch capture.content {
+        case .notAsked:
+            report.add("capture", permissions.capture ? .info : .fail,
+                       permissions.capture ? "not checked" : "Screen Recording permission is missing; nothing can be captured")
+        case .reachable(let displays, let applications):
+            report.add("capture", displays > 0 ? .ok : .fail,
+                       "ScreenCaptureKit answers: \(displays) display\(displays == 1 ? "" : "s"), \(applications) shareable applications")
+        case .failed(let why):
+            report.add("capture", .fail, "ScreenCaptureKit does not answer (\(why))")
+        }
+        if capture.displays > 1 {
+            report.add("displays", .warn, "\(capture.displays) displays; the stream shows the one that holds most of the target's windows")
+        }
+        if let encoder = capture.encoder {
+            if encoder.available {
+                let how = encoder.hardware.map { $0 ? "hardware" : "software" } ?? "unknown acceleration"
+                report.add("h264-encoder", encoder.hardware == false ? .warn : .ok, "low-latency H.264 available (\(how))")
+            } else {
+                report.add("h264-encoder", .warn, "no H.264 encoder session; clients get JPEG")
+            }
+        }
+        if let target = capture.target {
+            if !target.running {
+                report.add("target", .info, "not running; the stream starts when it does")
+            } else {
+                var detail = "running; kind \(target.kind?.rawValue ?? "unknown"), \(target.processes) process\(target.processes == 1 ? "" : "es"), "
+                    + "\(target.windows) window\(target.windows == 1 ? "" : "s") on screen"
+                var level: Level = .ok
+                if target.shareable == false {
+                    level = .warn
+                    detail += "; ScreenCaptureKit does not list it yet"
+                } else if target.windows == 0 {
+                    level = .info
+                }
+                report.add("target", level, detail)
+            }
+        }
+        if capture.otherInstances > 0 {
+            report.add("other-instances", .warn,
+                       "\(capture.otherInstances) other keyhole process\(capture.otherInstances == 1 ? "" : "es") from this executable: "
+                       + SystemState.otherInstanceNote)
+        }
+        switch capture.session {
+        case .some(.locked):
+            report.add("session", .warn, "the screen is locked; nothing is streamed until it is unlocked")
+        case .some(.offConsole):
+            report.add("session", .warn, "the login session is not on the console; nothing is streamed")
+        case .some(.displayAsleep):
+            report.add("session", .info, "the display is asleep")
+        case .some(.ok):
+            report.add("session", .ok, "unlocked and on the console (lock detection unverified in this build)")
+        case .some(.unavailable), .none:
+            break
+        }
+    }
+
     public static func run(json: Bool, flags: ConfigLayer, environment: [String: String]) -> Int32 {
-        let report = self.report(flags: flags, environment: environment)
+        let permissions = SystemState.preflightPermissions()
+        let config: Config?
+        if case .success(let plan) = ServeCommand.plan(flags: flags, environment: environment), !flags.isEmpty || environment["KEYHOLE_TARGET"] != nil {
+            config = plan.config
+        } else {
+            config = nil
+        }
+        let facts = gatherCaptureFacts(config: config, permissions: permissions)
+        let report = self.report(flags: flags, environment: environment, permissions: permissions, capture: facts)
         print(json ? report.json.serialized() : report.text)
         return report.exitCode
     }
@@ -181,18 +346,64 @@ public enum SetupCommand {
     }
 }
 
-/// `keyhole list-apps`: the applications that could be a `--target`, one per line as
-/// `bundle-id<TAB>name`. Names and identifiers only; nothing is captured.
+/// `keyhole list-apps`: the applications that could be a `--target`, one per line, tab separated:
+/// `bundle-id  name  pid:N  windows=N  kind [full-access]`. An application without a bundle
+/// identifier is listed by `pid:N`, which `--target` accepts too. Listed are the regular
+/// applications and every other one that has a normal window on screen (an accessory application
+/// can be a target as well). Names, identifiers and window counts only: nothing is captured, and no
+/// window title is read.
 public enum ListAppsCommand {
-    public static func run() -> Int32 {
-        var seen = Set<String>()
-        var lines: [String] = []
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-            guard let bundle = app.bundleIdentifier, seen.insert(bundle).inserted else { continue }
-            let flag = RiskyTargets.isRisky(bundle) ? "\tfull-access" : ""
-            lines.append("\(bundle)\t\(app.localizedName ?? "")\(flag)")
+    public struct Entry: Sendable, Equatable {
+        public var bundleId: String?
+        public var name: String
+        public var pid: pid_t
+        public var windows: Int
+        public var kind: TargetKind
+
+        public var line: String {
+            var fields = [bundleId ?? "pid:\(pid)", name, "pid:\(pid)", "windows=\(windows)", kind.rawValue]
+            // The rule of design 6.1: `serve` asks for the acknowledgement flag for these.
+            if FullAccessRule.evaluate(bundleId: bundleId, kind: kind, acknowledged: false) == .needsAcknowledgement {
+                fields.append("full-access")
+            }
+            return fields.joined(separator: "\t")
         }
-        print(lines.sorted().joined(separator: "\n"))
+    }
+
+    /// Sorted by the first column; one line per bundle identifier (the process with most windows).
+    public static func lines(_ entries: [Entry]) -> [String] {
+        var best: [String: Entry] = [:]
+        for entry in entries {
+            let key = entry.bundleId ?? "pid:\(entry.pid)"
+            if let old = best[key], old.windows >= entry.windows { continue }
+            best[key] = entry
+        }
+        return best.keys.sorted().compactMap { best[$0]?.line }
+    }
+
+    public static func entries() -> [Entry] {
+        var windows: [pid_t: Int] = [:]
+        for window in WindowTracker.readWindowList() where window.layer == 0 {
+            windows[window.pid, default: 0] += 1
+        }
+        var entries: [Entry] = []
+        var seen = Set<pid_t>()
+        func add(_ app: NSRunningApplication) {
+            guard !app.isTerminated, seen.insert(app.processIdentifier).inserted else { return }
+            entries.append(Entry(bundleId: app.bundleIdentifier, name: app.localizedName ?? "",
+                                 pid: app.processIdentifier, windows: windows[app.processIdentifier] ?? 0,
+                                 kind: TargetResolver.kind(bundleURL: app.bundleURL, bundleId: app.bundleIdentifier)))
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular { add(app) }
+        // Window owners that the workspace list does not show as regular (accessory applications).
+        for pid in windows.keys.sorted() where !seen.contains(pid) {
+            if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy != .prohibited { add(app) }
+        }
+        return entries
+    }
+
+    public static func run() -> Int32 {
+        print(lines(entries()).joined(separator: "\n"))
         return CLI.exitOK
     }
 }

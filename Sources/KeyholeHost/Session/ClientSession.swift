@@ -54,6 +54,12 @@ public final class ClientSession {
     var h264 = H264Flow()
     var framesSent = 0
     var framesSkipped = 0
+    /// Ack-delay estimate of this client's H.264 stream (design 7.3).
+    var ackDelay = AckDelayEstimator()
+    /// A frame for this client was skipped by flow control and nothing newer was sent since: its
+    /// picture is behind. Cleared by the next frame that is sent.
+    var stale = false
+    var lastStaleRequest: TimeInterval = 0
 
     // Liveness.
     var lastMessageAt: TimeInterval
