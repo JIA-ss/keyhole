@@ -13,7 +13,7 @@ final class FrontRestoreObservationTests: XCTestCase {
         let probe = FakeProbe()
         let h = RouterHarness(monitor: SideEffectMonitor(probe: probe, clock: SystemClock()))
         var attempts: [pid_t] = []
-        h.router.reactions.revertFront = { pid, observed in
+        h.router.reactions.restoreObservedFront = { pid, observed in
             guard probe.front == observed else { return .failed }
             attempts.append(pid)
             if case .activated = restoreOutcome { probe.front = pid }
@@ -113,7 +113,7 @@ final class FrontRestoreObservationTests: XCTestCase {
         let h = RouterHarness(monitor: SideEffectMonitor(probe: probe, clock: SystemClock()))
         let handoff = expectation(description: "controller changed during activation")
         h.backend.before = { self.activateOnClick(probe, $0) }
-        h.router.reactions.revertFront = { [weak router = h.router] previous, _ in
+        h.router.reactions.restoreObservedFront = { [weak router = h.router] previous, _ in
             router?.flush(.controllerChanged)
             probe.front = previous
             handoff.fulfill()

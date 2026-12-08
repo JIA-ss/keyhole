@@ -106,10 +106,14 @@ public final class InputStack {
         let log = p.log
         var reactions = InputRouter.Reactions()
         reactions.warpCursor = { poster.warpCursor(to: $0) }
-        reactions.revertFront = { pid, observed in
+        func restoreFront(_ pid: pid_t) -> Activation.Outcome {
             // Never the private front-process call for a mere revert.
+            activation.activate(pid: pid, windowId: nil, maxRung: .accessibility)
+        }
+        reactions.revertFront = { _ = restoreFront($0) }
+        reactions.restoreObservedFront = { pid, observed in
             guard probe.frontPid() == observed else { return .failed }
-            return activation.activate(pid: pid, windowId: nil, maxRung: .accessibility)
+            return restoreFront(pid)
         }
         reactions.primerLeaked = { [weak background] in
             background?.options.primer = false

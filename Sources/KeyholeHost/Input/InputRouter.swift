@@ -108,8 +108,12 @@ public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, 
     public struct Reactions {
         /// Puts the real cursor back.
         public var warpCursor: (CGPoint) -> Void = { _ in }
-        /// Restores the previous PID if the observed PID is still frontmost, and reports the outcome.
-        public var revertFront: (_ previous: pid_t, _ observed: pid_t) -> Activation.Outcome = { _, _ in .failed }
+        /// Brings the previous front process back. A custom callback cannot confirm the outcome.
+        public var revertFront: (pid_t) -> Void = { _ in } {
+            didSet { restoreObservedFront = nil }
+        }
+        /// The live backend verifies the observed front PID and the result of its activation step.
+        var restoreObservedFront: ((_ previous: pid_t, _ observed: pid_t) -> Activation.Outcome)?
         /// The primer moved the cursor: remember it for this host.
         public var primerLeaked: () -> Void = {}
 
@@ -936,7 +940,13 @@ public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, 
                 log.warn("side effect: the real cursor moved; the primer move is now off")
             case .frontChanged(let from, let to):
                 guard backgroundOff.value[kind] == nil else { continue }
-                let outcome = reactions.revertFront(from, to)
+                let outcome: Activation.Outcome
+                if let restore = reactions.restoreObservedFront {
+                    outcome = restore(from, to)
+                } else {
+                    reactions.revertFront(from)
+                    outcome = .failed
+                }
                 guard jobs.epoch == epoch, shared.value.mode == .background else { return }
                 if case .activated = outcome {
                     frontRestores.append(ConfirmedFrontRestore(before: observed, hidIdle: hidIdle, restoredPid: from))
