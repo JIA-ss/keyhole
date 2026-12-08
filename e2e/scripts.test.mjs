@@ -221,11 +221,11 @@ test('both READMEs say what stays off the viewing computer without promising con
   const zh = readFileSync(path.join(repoRoot, 'README.zh-CN.md'), 'utf8').replace(/\s*\n>?\s*/g, '');
   // What it does not do is stated plainly, in both languages.
   for (const must of ['It is not hidden from software on that PC', 'It is not hidden from the network',
-    'Use it only where you are permitted to', 'Input has never been delivered to a real application']) {
+    'Use it only where you are permitted to', 'One Mac, one macOS version, a handful of actions']) {
     assert.ok(en.includes(must), `README.md states: ${must}`);
   }
   for (const must of ['那台电脑上的软件看得到它', '网络侧看得到这条连接', '只在你有权这么做的地方使用',
-    '输入还从来没有真正送进过任何一个真实应用']) {
+    '只有一台 Mac、一个系统版本、少量操作']) {
     assert.ok(zh.includes(must), `README.zh-CN.md states: ${must}`);
   }
   // Wording the design (section 17) rules out, and its equivalents.
