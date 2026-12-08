@@ -1046,6 +1046,14 @@ test('opening or restoring the viewer never presents an old input warning as a n
     assert.match(status, /前台应用切换.*滚动/);
     assert.match(status, /应用的配置未启用文字输入/);
     assert.doesNotMatch(status, /没有提供原因/);
+    await page.click(rect.left + 80, rect.top + 80);
+    await settle(page);
+    c.sendJSON({ t: 'note', kind: 'pointer', why: 'background_focus_changed', n: 1 });
+    await page.waitFor("!!document.querySelector('#toasts .toast button')");
+    const clicksBeforeRecovery = c.of('b').length;
+    await page.clickOn('#toasts .toast button');
+    await page.waitFor("document.querySelector('#dlg-input-limits').open");
+    assert.equal(c.of('b').length, clicksBeforeRecovery, 'opening local recovery options must not click the Mac');
   } finally {
     await page.close();
   }

@@ -98,6 +98,8 @@ export KEYHOLE_STATE_DIR="$HOME/Library/Application Support/Keyhole-Telegram"
 
 旧版 Mac 服务只报告通用原因。新版页面会把这类历史提示放进「输入状态」。打开或从托盘恢复窗口时，不会把旧提示显示成刚发生的一次操作。
 
+出现具体的后台输入暂停提示时，也可以直接点提示里的「查看恢复方法」。这是 Windows 本地操作，微信不会收到这次点击。如果工具栏没有模式切换按钮，当前连接没有可用的接管通道。重启 Mac 上该应用对应的 Keyhole 服务可清除前台切换触发的运行期暂停。
+
 ## 构建与测试
 
 需要 Windows x64、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。运行时需要 Microsoft Edge WebView2 Runtime。
