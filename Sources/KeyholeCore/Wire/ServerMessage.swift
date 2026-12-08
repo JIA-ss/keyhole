@@ -204,17 +204,15 @@ public enum ServerMessage: Sendable, Equatable {
         public var clipOut: Bool
         /// `--allow-upload` and the session may send input.
         public var upload: Bool
-        public var audio: Bool
         public var windows = false
         public var windowPreview = false
 
         public init(input: Bool = false, rightClick: Bool = false, hover: Bool = false, takeover: Bool = false,
                     drag: Bool = false, pointerMods: Bool = false, paste: Bool = false, copy: Bool = false,
-                    clipOut: Bool = false, upload: Bool = false, audio: Bool = false) {
+                    clipOut: Bool = false, upload: Bool = false) {
             self.input = input; self.rightClick = rightClick; self.hover = hover; self.takeover = takeover
             self.drag = drag; self.pointerMods = pointerMods; self.paste = paste; self.copy = copy
             self.clipOut = clipOut; self.upload = upload
-            self.audio = audio
         }
     }
 
@@ -308,7 +306,7 @@ public enum ServerMessage: Sendable, Equatable {
         public var quality: QualityPreset?
         /// Absent unless the owner enabled matching and an AX window backend is available.
         public var windowMatched: Bool?
-        public var audioUnavailable = false
+        public var cursor: TargetCursor? = nil
 
         public init(target: TargetState, session: HostSessionState, perm: Permissions, capture: CaptureState,
                     input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int, hover: Bool = false,
@@ -374,7 +372,6 @@ public enum ServerMessage: Sendable, Equatable {
                     ("copy", .bool(h.caps.copy)),
                     ("clipOut", .bool(h.caps.clipOut)),
                     ("upload", .bool(h.caps.upload)),
-                    ("audio", h.caps.audio ? .bool(true) : nil),
                     ("windows", h.caps.windows ? .bool(true) : nil),
                     ("windowPreview", h.caps.windowPreview ? .bool(true) : nil))),
                 ("limits", .obj(
@@ -415,7 +412,7 @@ public enum ServerMessage: Sendable, Equatable {
                 ("viewers", .int(s.viewers)),
                 ("quality", .string(s.quality?.rawValue ?? "custom")),
                 ("windowMatched", s.windowMatched.map { .bool($0) }),
-                ("audioUnavailable", s.audioUnavailable ? .bool(true) : nil))
+                ("cursor", s.cursor.map { .string($0.rawValue) }))
         case .pong(let c, let s):
             return .obj(("t", .string("pong")), ("c", .double(c)), ("s", .double(s)))
         case .note(let n):

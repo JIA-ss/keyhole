@@ -3,11 +3,10 @@
 
 import { msg, encode, parseServerMessage, ClockSync, CloseCode, PROTOCOL_VERSION } from './proto.js';
 import { chooseCodec, VideoPlayer } from './video.js';
-import { AppAudioPlayer } from './audio.js';
 import { StageLayout, applyRect } from './layout.js';
 import { InputController } from './input.js';
 import { detectMac } from './winkeys.js';
-import { UI, pickLocale, bannersFor, inputAllowed, serverViewOnly } from './ui.js';
+import { UI, pickLocale, bannersFor, inputAllowed, serverViewOnly, targetCursor } from './ui.js';
 import { TransferController } from './transfer.js';
 
 // ---- reconnect policy --------------------------------------------------------------------
@@ -87,7 +86,6 @@ class App {
     this.role = this.preview || this.params.get('role') === 'view' ? 'view' : 'control';
 
     this.clock = new ClockSync();
-    this.audio = new AppAudioPlayer(win.AudioContext);
     this.layout = new StageLayout();
     this.backoff = new Backoff();
     this.conn = null;
@@ -169,24 +167,6 @@ class App {
 
   wireUi() {
     const ui = this.ui;
-    ui.on('btn-audio', async () => {
-      if (this.audio.context) {
-        this.muteAudio();
-        return;
-      }
-      if (!this.audioAvailable()) return;
-      const conn = this.conn;
-      let enabled = false;
-      try { enabled = await this.audio.enable(); } catch { /* audio device unavailable */ }
-      if (!enabled) {
-        if (this.conn === conn && !this.win.document.hidden) this.ui.toast(this.ui.t('audio.failed'));
-      } else if (this.conn === conn && this.audioAvailable()) {
-        this.send(msg.set({ audio: true, audioId: this.audio.subscription }));
-      } else {
-        this.muteAudio();
-      }
-      this.refreshUi();
-    });
     ui.on('btn-fit', () => this.applyLayout(this.layout.fit()));
     ui.on('btn-windows', () => this.send(msg.act('windows')));
     ui.on('btn-window-size', () => {
@@ -265,11 +245,7 @@ class App {
       conn.lastRx = win.performance.now();
       conn.pingAt = null; // anything that arrives answers the question the ping asked
       if (typeof ev.data === 'string') this.onText(conn, ev.data);
-      else {
-        const bytes = new Uint8Array(ev.data);
-        if (bytes[0] === 3) this.audio.receive(bytes);
-        else if (!this.preview || this.hello?.caps?.windowPreview === true) this.player.onBinary(ev.data);
-      }
+      else if (!this.preview || this.hello?.caps?.windowPreview === true) this.player.onBinary(ev.data);
     };
     conn.ws.onclose = (ev) => this.onClose(conn, ev.code, ev.reason);
     conn.ws.onerror = () => {};
@@ -340,7 +316,6 @@ class App {
         this.player.onGeom(m);
         break;
       case 'state':
-        if (m.audioUnavailable && this.audio.context) this.ui.toast(this.ui.t('audio.failed'));
         this.state = m;
         const hadControl = this.isController;
         this.isController = controllerFrom(this.isController, this.hello, m);
@@ -404,7 +379,6 @@ class App {
     this.pip?.window.close();
     this.input.connectionLost();
     this.transfer.connectionLost();
-    this.audio.stop();
     this.player.reset();
     this.state = null;
     this.isController = false;
@@ -492,6 +466,7 @@ class App {
     const viewOnly = serverViewOnly(hello, state);
     if (this.pip && (state?.session !== 'ok' || state.target !== 'visible' || state.capture !== 'running')) this.pip.window.close();
     const allowed = inputAllowed(hello, state, isController);
+    this.canvas.style.cursor = targetCursor(state, allowed && !this.win.document.hidden);
     this.input.setEnabled(allowed);
     this.transfer.setControl({ controller: live && isController && !viewOnly, allowed });
     ui.setRole(!live ? null : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
@@ -502,8 +477,6 @@ class App {
     const windowButton = ui.$('btn-windows');
     if (windowButton) windowButton.hidden = !(live && isController && caps.windows && this.win.location.protocol === 'https:');
     if (!isController && ui.$('dlg-windows')?.open) ui.$('dlg-windows').close();
-    if (this.audio.context && !this.audioAvailable()) this.muteAudio();
-    ui.setAudioButton(this.audioAvailable(), !!this.audio.context);
     ui.setPasteButton(live && caps.paste && isController ? this.pasteMode : null);
     ui.setModeButton(live && caps.takeover && isController ? (state.mode === 'takeover' ? 'takeover' : 'background') : null);
     ui.setBanners(bannersFor(hello, state, { isController, masked: this.masked && live, jpegFallback: this.jpegFallback }));
@@ -521,8 +494,12 @@ class App {
       button.addEventListener('click', () => {
         dialog.close();
         if (!this.isController || !this.hello?.caps?.windows || this.win.location.protocol !== 'https:') return;
-        const open = new this.win.CustomEvent('keyhole-open-window', { cancelable: true, detail: { token: item.token } });
-        if (this.win.dispatchEvent(open)) this.win.open('/#window=' + item.token, '_blank', 'noopener,noreferrer');
+        const scale = Math.min(1, (this.win.screen.availWidth - 24) / item.w, (this.win.screen.availHeight - 56) / item.h);
+        const width = Math.max(240, Math.round(item.w * scale)), height = Math.max(160, Math.round(item.h * scale));
+        const open = new this.win.CustomEvent('keyhole-open-window', { cancelable: true, detail: { token: item.token, width, height } });
+        if (this.win.dispatchEvent(open)) {
+          this.win.open('/#window=' + item.token, '_blank', `popup,noopener,noreferrer,width=${width},height=${height}`);
+        }
       });
       list.append(button);
     }
@@ -535,19 +512,6 @@ class App {
     placeholder.textContent = this.ui.t('preview.ended');
     placeholder.hidden = false;
     this.win.dispatchEvent(new this.win.Event('keyhole-close-preview'));
-  }
-
-  audioAvailable() {
-    return !!(this.win.AudioContext && this.hello?.caps?.audio && !this.state?.audioUnavailable && this.conn?.authenticated && !this.conn.closed &&
-      !this.win.document.hidden && this.state?.session === 'ok' && this.state.target === 'visible' &&
-      this.state.capture === 'running');
-  }
-
-  muteAudio() {
-    if (!this.audio.context) return;
-    this.audio.stop();
-    this.send(msg.set({ audio: false }));
-    this.ui.setAudioButton(this.audioAvailable(), false);
   }
 
   onCodec(codec, why) {
@@ -651,7 +615,7 @@ class App {
   onVisibility() {
     const hidden = this.win.document.hidden;
     if (hidden) {
-      this.muteAudio();
+      this.canvas.style.cursor = '';
       this.input.releaseAll(true);
       this.send(msg.set({ paused: !this.pip }));
       this.player.setVisible(!!this.pip);

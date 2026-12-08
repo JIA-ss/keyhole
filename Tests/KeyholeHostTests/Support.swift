@@ -103,7 +103,6 @@ final class FakeTransport: ClientTransport {
 /// A frame source that produces what the test tells it to.
 final class FakeSource: FrameSource {
     var previewCandidates: [PreviewWindow] = []
-    var audioGeneration: Int?
     var codecs: [VideoCodec] = [.jpeg]
     var currentStatus = SourceStatus(target: .visible, session: .ok, capturePermitted: true, capture: .running)
     var demands: [FrameDemand] = []
@@ -145,12 +144,12 @@ final class HubHarness {
     let config: Config
     private var nextConnection: ConnectionID = 1
 
-    init(_ arguments: [String] = [], withSink: Bool = true, lan: Bool = false) {
+    init(_ arguments: [String] = [], withSink: Bool = true, lan: Bool = false, inputOverride: InputSink? = nil) {
         config = Fixtures.config(arguments)
         sink = withSink ? RecordingInputSink(allowTakeover: config.allowTakeover) : nil
         auth = AuthState(auth: Fixtures.auth(lan: lan), sessions: config.sessionStore(),
                          deviceKey: [UInt8](repeating: 7, count: DeviceCookie.keyBytes))
-        hub = Hub(config: config, queue: queue, clock: clock, auth: auth, source: source, sink: sink, log: .disabled,
+        hub = Hub(config: config, queue: queue, clock: clock, auth: auth, source: source, sink: inputOverride ?? sink, log: .disabled,
                   audit: AuditLog(sink: auditSink, clock: clock), target: ServerMessage.Target(name: "Fixture", bundle: "dev.keyhole.fixture"))
         hub.start()
     }

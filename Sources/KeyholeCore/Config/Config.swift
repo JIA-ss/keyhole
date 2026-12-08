@@ -64,8 +64,6 @@ public struct Config: Sendable, Equatable {
     public var unsafeNoPanelGuard = false
     public var allowPasteboardText = false
 
-    public var allowAudio = false
-
     // Transfer (docs/transfer.md)
     /// `--allow-clipboard-out`: offer what the target copies to the controller.
     public var allowClipboardOut = false
@@ -465,7 +463,6 @@ extension Config {
 
         // Presence, sessions
         c.hidePresence = flag("hide-presence")
-        c.allowAudio = flag("allow-audio")
         c.notifyBadges = flag("notify-badges")
         c.wakeDisplayOnConnect = flag("wake-display-on-connect")
         if let v = try int("idle-timeout-min", 1...1440) { c.idleTimeoutMin = v }

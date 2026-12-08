@@ -26,10 +26,13 @@ public final class Hub: FrameSourceDelegate {
     /// Counts the changes of `controller`, so that work started for one controller is never
     /// finished for the next.
     private var controlEpoch: UInt64 = 0
+    private var cursorInFlight = false
+    private var cursorShape: TargetCursor?
     private var windowTickets: [String: (window: PreviewWindow, owner: ControllerRef, expires: TimeInterval)] = [:]
     private var controller: ConnectionID? {
         didSet {
             guard controller != oldValue else { return }
+            cursorShape = nil
             // Takeover moves the Mac's real pointer even on hover. A new controller must opt in.
             if oldValue != nil, sink?.status.mode == .takeover {
                 _ = sink?.setMode(.background)
@@ -54,8 +57,6 @@ public final class Hub: FrameSourceDelegate {
         return client.session.id == session && client.isActive
     }
     private var lastDemand: FrameDemand?
-    /// Bounds capture-to-network handoff independently of the transport's pending-byte cap.
-    private let audioSlots = DispatchSemaphore(value: 4)
     private var aggregator = AuditAggregator()
     private var lastKeyRequest: [VideoCodec: TimeInterval] = [:]
     private var shuttingDown = false
@@ -157,7 +158,7 @@ public final class Hub: FrameSourceDelegate {
         let input = inputRefused(for: requestClass) ?? sinkStatus?.state ?? .viewOnly
         let active = clients.values.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
         let controlling = controller.flatMap { clients[$0] }.map { $0.isActive ? 1 : 0 } ?? 0
-        var result = ServerMessage.State(
+        return ServerMessage.State(
             target: s.target,
             session: s.session.hidingPresence(config.hidePresence),
             perm: ServerMessage.Permissions(capture: s.capturePermitted, input: sinkStatus?.permitted ?? false),
@@ -168,8 +169,6 @@ public final class Hub: FrameSourceDelegate {
             viewers: max(0, active - controlling),
             hover: input == .on && (sinkStatus?.hover ?? false), quality: quality,
             windowMatched: config.allowWindowResize && input == .on ? sinkStatus?.windowMatched : nil)
-        result.audioUnavailable = config.allowAudio && source.audioGeneration == nil
-        return result
     }
 
     private func controllerStatus(for client: ClientSession) -> ControllerStatus {
@@ -296,6 +295,7 @@ public final class Hub: FrameSourceDelegate {
         }
         for event in aggregator.flush(now: now) { audit.record(event) }
         transfer?.tick(now: now)
+        pollCursor()
         stepRateAdaptation(now: now)
     }
 
@@ -550,8 +550,7 @@ public final class Hub: FrameSourceDelegate {
             paste: refused == nil && config.allowPaste,
             copy: refused == nil && config.allowCopy,
             clipOut: refused == nil && config.allowClipboardOut && transfer != nil,
-            upload: refused == nil && config.allowUpload && transfer != nil,
-            audio: config.allowAudio && source.audioGeneration != nil)
+            upload: refused == nil && config.allowUpload && transfer != nil)
         caps.windows = client.preview == nil && client.requestClass == .proxiedHTTPS &&
             (source as? WindowPreviewProviding)?.supportsWindowPreviews == true
         if client.preview != nil { caps = ServerMessage.Caps(); caps.windowPreview = true; client.codec = .jpeg }
@@ -583,13 +582,8 @@ public final class Hub: FrameSourceDelegate {
         if let vw = params.vw { client.vw = vw }
         if let vh = params.vh { client.vh = vh }
         if let dpr = params.dpr { client.dpr = dpr }
-        if let audio = params.audio {
-            client.audioSince = audio && config.allowAudio && source.audioGeneration != nil && !client.paused ? now : nil
-            client.audioID = params.audioID ?? 0
-        }
         if let paused = params.paused, paused != client.paused {
             client.paused = paused
-            if paused { client.audioSince = nil }
             if !paused {
                 // Resume sends a keyframe of the newest content.
                 client.h264.requireKey()
@@ -766,6 +760,10 @@ public final class Hub: FrameSourceDelegate {
             note(client, kind: .control, why: .rate, now: now)
             return
         }
+        if case .match(let g, _, _) = request, !client.announcedGeometry.contains(g) {
+            note(client, kind: .control, why: .staleGeom, now: now)
+            return
+        }
         client.lastWindowResizeAt = now
         sink.resizeWindow(request) { [weak self, weak client] why in
             guard let self, let why else { return }
@@ -837,10 +835,41 @@ public final class Hub: FrameSourceDelegate {
         }
     }
 
+    private func cursorAllowed(_ client: ClientSession) -> Bool {
+        let status = source.status
+        let input = sink?.status
+        return config.allowTakeover && controller == client.id && client.isActive && !client.paused &&
+            client.preview == nil && inputRefused(for: client.requestClass) == nil && input?.mode == .takeover &&
+            input?.hover == true && input?.state == .on && status.capture == .running && status.capturePermitted &&
+            status.session == .ok && status.target == .visible && auth.sessions.isLive(id: client.session.id, now: clock.monotonic())
+    }
+
+    private func pollCursor() {
+        guard let controller, let client = clients[controller], let sink, cursorAllowed(client) else {
+            if cursorShape != nil { cursorShape = nil; broadcastState() }
+            return
+        }
+        guard !cursorInFlight else { return }
+        cursorInFlight = true
+        let epoch = controlEpoch
+        sink.readTargetCursor { [weak self, weak client] shape in
+            guard let self else { return }
+            self.queue.async {
+                self.cursorInFlight = false
+                guard let client, self.controlEpoch == epoch else { return }
+                let next = self.cursorAllowed(client) ? shape : nil
+                guard next != self.cursorShape else { return }
+                self.cursorShape = next
+                self.broadcastState()
+            }
+        }
+    }
+
     /// Sends `state` to every client whose view of it changed.
     public func broadcastState() {
         for client in clients.values where client.isActive {
             var state = stateMessage(requestClass: client.requestClass, controller: controllerStatus(for: client))
+            if cursorShape != nil && cursorAllowed(client) { state.cursor = cursorShape }
             if client.preview != nil { state.input = .viewOnly; state.hover = false; state.capture = .running }
             if client.lastState != state {
                 client.lastState = state
@@ -855,7 +884,6 @@ public final class Hub: FrameSourceDelegate {
         var demand = FrameDemand(fps: fps, kbps: kbps, scale: scale)
         var caps = Set<Int>()
         for client in clients.values where client.isActive && !client.paused && client.preview == nil {
-            if client.audioSince != nil { demand.audioRequested = true }
             switch client.codec {
             case .jpeg:
                 demand.jpegClients += 1
@@ -882,25 +910,6 @@ public final class Hub: FrameSourceDelegate {
 
     public func frameSource(_ source: FrameSource, didProduce frame: EncodedFrame) {
         queue.async { self.deliver(frame) }
-    }
-
-    public func frameSource(_ sender: FrameSource, audio pcm: Data, capturedAt: TimeInterval, generation: Int) {
-        guard audioSlots.wait(timeout: .now()) == .success else { return }
-        queue.async {
-            defer { self.audioSlots.signal() }
-            let now = self.clock.monotonic()
-            let status = sender.status
-            guard !self.shuttingDown, self.config.allowAudio, self.source === sender,
-                  sender.canDeliverAudio(generation: generation), status.session == .ok, status.capture == .running,
-                  status.capturePermitted, status.target == .visible, now - capturedAt <= 0.25 else { return }
-            for client in self.clients.values where client.isActive && !client.paused {
-                guard let since = client.audioSince, since <= capturedAt,
-                      self.auth.sessions.isLive(id: client.session.id, now: now),
-                      let transport = client.transport, transport.pendingBytes < 24_000,
-                      let packet = AppAudioPacket.encode(pcm: pcm, subscription: client.audioID) else { continue }
-                transport.sendBinary(packet)
-            }
-        }
     }
 
     public func frameSourceStatusDidChange(_ source: FrameSource) {
@@ -953,7 +962,7 @@ public final class Hub: FrameSourceDelegate {
     }
 
     // A preview consumes JPEG flow credit independently. None of its messages reach the main
-    // input, transfer, audio or room-control paths, even when its cookie belongs to the controller.
+    // input, transfer or room-control paths, even when its cookie belongs to the controller.
     private func receivePreview(_ message: ClientMessage, from client: ClientSession, now: TimeInterval) {
         switch message {
         case .set(let params):

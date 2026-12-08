@@ -36,6 +36,11 @@ public enum TakeoverCheck {
         all.first { $0.contains(point) }
     }
 
+    static func ownsCursorWindow(_ pointer: ResolvedPointer, at position: CGPoint, in windows: WindowSnapshot) -> Bool {
+        guard !cursorMoved(position, since: pointer.global), let top = topmost(at: position, in: windows.all) else { return false }
+        return top.id == pointer.windowId && top.pid == pointer.pid && top.cls.allowsPointer && windows.target.contains(top)
+    }
+
     /// Whether the local user did something since Keyhole's own last HID post. Written so that it
     /// holds whether or not HID posts reset the idle counter (unverified): when they do, the idle
     /// time is about the time since that post and never clearly below it.
@@ -120,6 +125,7 @@ public final class TakeoverBackend: InputBackend {
         var savedCursor: CGPoint?
         var previousPid: pid_t?
         var lastWarp: CGPoint?
+        var lastPointer: ResolvedPointer? = nil
         var lastRemote: TimeInterval
         var lastOwnPost: TimeInterval
         var held: Held?
@@ -237,12 +243,14 @@ public final class TakeoverBackend: InputBackend {
     }
 
     /// Step 5: warp, then post at the HID tap.
-    private func post(_ built: BuiltEvent?, at point: CGPoint) throws {
+    private func post(_ built: BuiltEvent?, at pointer: ResolvedPointer) throws {
+        let point = pointer.global
         guard let built else { throw BackendRefusal(.noPermission, "event could not be built") }
         poster.warpCursor(to: point)
         poster.postHID(built)
         let now = clock.monotonic()
         burst?.lastWarp = point
+        burst?.lastPointer = pointer
         burst?.lastOwnPost = now
         lastOwnHIDPost = now
         burst?.lastRemote = now
@@ -277,19 +285,50 @@ public final class TakeoverBackend: InputBackend {
         }
     }
 
+    /// Capture only the cursor at this burst's last delivered, unobscured target window.
+    /// AppKit returns a global cursor, so check current OS facts immediately before and after.
+    func readCursor(replyOn input: DispatchQueue, _ completion: @escaping (TargetCursor?) -> Void) {
+        let now = clock.monotonic()
+        guard let burst, let pointer = burst.lastPointer, now - burst.lastRemote < options.burstIdle,
+              localIdle(now: now) >= options.idleSeconds, !localUserTookOver(burst, now: now) else {
+            completion(nil)
+            return
+        }
+        let lastPost = burst.lastOwnPost
+        DispatchQueue.main.async { [group, snapshot, probe, clock, abortFlag] in
+            func ownsPointer() -> Bool {
+                let members = group()
+                guard !abortFlag.value, !probe.secureInputEnabled(),
+                      let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, members.contains(front),
+                      members.contains(pointer.pid), let position = probe.cursorPosition(),
+                      !TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: clock.monotonic() - lastPost)
+                else { return false }
+                return TakeoverCheck.ownsCursorWindow(pointer, at: position, in: snapshot())
+            }
+            var shape: TargetCursor?
+            if ownsPointer(), let recognized = SystemCursorShape.recognized(), ownsPointer() {
+                shape = recognized
+            }
+            let result = shape
+            input.async {
+                completion(self.burst?.lastPointer == pointer && self.burst?.lastOwnPost == lastPost ? result : nil)
+            }
+        }
+    }
+
     // MARK: InputBackend
 
     public func press(_ p: ResolvedPointer, button: Button, down: Bool, count: Int, flags: CGEventFlags) throws {
         if down {
             try begin(p)
             try guarded(p)
-            try post(factory.hidMouse(.mouseDown, at: p.global, button: button, clickState: count, flags: flags), at: p.global)
+            try post(factory.hidMouse(.mouseDown, at: p.global, button: button, clickState: count, flags: flags), at: p)
             burst?.held = Held(button: button, point: p.global, flags: flags, count: count)
         } else {
             // An up without a burst has nothing to release.
             guard burst != nil else { return }
             try guarded(p)
-            try post(factory.hidMouse(.mouseUp, at: p.global, button: button, clickState: count, flags: flags), at: p.global)
+            try post(factory.hidMouse(.mouseUp, at: p.global, button: button, clickState: count, flags: flags), at: p)
             burst?.held = nil
         }
     }
@@ -297,7 +336,7 @@ public final class TakeoverBackend: InputBackend {
     public func drag(_ p: ResolvedPointer, button: Button, flags: CGEventFlags) throws {
         guard burst != nil else { return }
         try guarded(p)
-        try post(factory.hidMouse(.mouseDragged, at: p.global, button: button, clickState: 1, flags: flags), at: p.global)
+        try post(factory.hidMouse(.mouseDragged, at: p.global, button: button, clickState: 1, flags: flags), at: p)
         burst?.held?.point = p.global
     }
 
@@ -305,13 +344,13 @@ public final class TakeoverBackend: InputBackend {
     public func hover(_ p: ResolvedPointer, flags: CGEventFlags) throws {
         try begin(p)
         try guarded(p)
-        try post(factory.hidMouse(.mouseMoved, at: p.global, button: .left, clickState: 0, flags: flags), at: p.global)
+        try post(factory.hidMouse(.mouseMoved, at: p.global, button: .left, clickState: 0, flags: flags), at: p)
     }
 
     public func scroll(_ p: ResolvedPointer, dx: Int32, dy: Int32, flags: CGEventFlags) throws {
         try begin(p)
         try guarded(p)
-        try post(factory.hidScroll(at: p.global, dx: dx, dy: dy, flags: flags), at: p.global)
+        try post(factory.hidScroll(at: p.global, dx: dx, dy: dy, flags: flags), at: p)
     }
 
     public func key(vk: UInt16, down: Bool, flags: CGEventFlags, route: KeyRoute, repeat isRepeat: Bool) throws {

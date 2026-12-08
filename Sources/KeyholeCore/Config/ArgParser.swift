@@ -135,7 +135,6 @@ public enum ArgParser {
         OptionSpec(name: "transfer-max-mb", kind: .int, help: "largest transferred file in MiB (default 100)"),
         OptionSpec(name: "transfer-quota-mb", kind: .int, help: "disk space for uploads in MiB (default 1024)"),
         OptionSpec(name: "hide-presence", kind: .flag, help: "do not tell clients whether someone is at the Mac"),
-        OptionSpec(name: "allow-audio", kind: .flag, help: "let signed-in viewers enable sound from the selected application"),
         OptionSpec(name: "notify-badges", kind: .flag, help: "signal unread Dock badge increases or local notify requests to signed-in viewers"),
         OptionSpec(name: "wake-display-on-connect", kind: .flag, help: "NOT IMPLEMENTED in this build (accepted, no effect): wake the display when a client connects"),
         OptionSpec(name: "idle-timeout-min", kind: .int, help: "session idle timeout in minutes (default 10)"),

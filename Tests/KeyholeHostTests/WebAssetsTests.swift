@@ -32,7 +32,7 @@ final class WebAssetsTests: XCTestCase {
         XCTAssertNotNil(assets.loginPage([]))
         XCTAssertTrue(assets.missingFiles().isEmpty)
         for name in ["app.js", "proto.js", "video.js", "layout.js", "input.js", "keymap.js", "winkeys.js", "ui.js",
-                     "transfer.js", "audio.js", "app.css", "login.css"] {
+                     "transfer.js", "app.css", "login.css"] {
             XCTAssertNotNil(assets.file(name), name)
         }
     }

@@ -36,9 +36,6 @@ public final class ClientSession {
     var vh = 1
     var dpr = 1.0
     var paused = false
-    /// Monotonic start time of this socket's explicit subscription. Never inherited on reconnect.
-    var audioSince: TimeInterval?
-    var audioID: UInt32 = 0
 
     // Rates and notes.
     var validator = InputValidator()

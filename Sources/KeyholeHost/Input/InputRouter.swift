@@ -258,6 +258,21 @@ public final class InputRouter: InputSink, @unchecked Sendable {
                                windowMatched: options.allowWindowResize && guardAvailable ? shared.value.windowMatched : nil)
     }
 
+    public func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void) {
+        queue.async {
+            let current = self.status
+            guard current.state == .on, current.hover, current.mode == .takeover, let takeover = self.takeover else {
+                completion(nil)
+                return
+            }
+            let epoch = self.jobs.epoch
+            takeover.readCursor(replyOn: self.queue) { shape in
+                let current = self.status
+                completion(self.jobs.epoch == epoch && current.state == .on && current.mode == .takeover && current.hover ? shape : nil)
+            }
+        }
+    }
+
     public var stats: Stats { shared.value.stats }
 
     public var debugStats: JSONValue {

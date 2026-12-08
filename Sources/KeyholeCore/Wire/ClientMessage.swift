@@ -116,9 +116,6 @@ public enum ClientMessage: Sendable, Equatable {
         public var vh: Int?
         public var dpr: Double?
         public var paused: Bool?
-        public var audio: Bool? = nil
-        /// Echoed on each audio packet, so delayed packets cannot cross a mute/unmute boundary.
-        public var audioID: UInt32? = nil
         public var fps: Int?
         /// 0 auto, 1, 2.
         public var scale: Int?
@@ -282,10 +279,6 @@ extension ClientMessage {
             if f.has("vh") { p.vh = try f.roundedInt("vh", in: WireLimits.viewportRange) }
             if f.has("dpr") { p.dpr = try f.number("dpr", in: WireLimits.dprRange) }
             if f.has("paused") { p.paused = try f.bool("paused") }
-            if f.has("audio") {
-                p.audio = try f.bool("audio")
-                if p.audio == true { p.audioID = UInt32(try f.int("audioId", in: 1...Int(UInt32.max))) }
-            }
             if f.has("fps") { p.fps = try f.int("fps", in: WireLimits.fpsRange) }
             if f.has("scale") { p.scale = try f.int("scale", in: 0...2) }
             if f.has("kbps") { p.kbps = try f.int("kbps", in: WireLimits.kbpsRange) }

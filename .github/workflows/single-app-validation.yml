@@ -7,12 +7,19 @@ permissions:
 jobs:
   build-and-test:
     runs-on: macos-26
-    timeout-minutes: 18
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: swift --version
       - run: bash scripts/gen-web-assets.sh --check
-      - run: swift build -c release
-      - run: swift test
+      - run: swift test --jobs 3
+  release:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift build -c release --jobs 3

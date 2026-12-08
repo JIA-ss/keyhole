@@ -596,6 +596,10 @@ final class HubTests: XCTestCase {
         h.clock.advance(by: 2)
         h.source.currentStatus.session = .ok
         h.hub.received(text: match, from: controller)
+        XCTAssertEqual(ctl.messages("note").last?["why"] as? String, "stale_geom")
+        h.clock.advance(by: 2)
+        h.hub.deliver(FakeSource.jpegFrame(geometry: 1))
+        h.hub.received(text: match, from: controller)
         h.queue.sync {} // the recording sink's asynchronous refusal precedes the rate-limit note
         h.hub.received(text: match, from: controller)
         XCTAssertEqual(ctl.messages("note").last?["why"] as? String, "rate")

@@ -605,8 +605,9 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         index < parts.count ? Double(parts[index]).map { CGFloat($0) } : nil
     }
 
-    private func solidWindow(frame: CGRect, color: FixtureLayout.RGB, level: NSWindow.Level) -> NSWindow {
-        let w = NSWindow(contentRect: appKitRect(frame), styleMask: [.borderless], backing: .buffered, defer: false)
+    private func solidWindow(frame: CGRect, color: FixtureLayout.RGB, level: NSWindow.Level, titled: Bool = false) -> NSWindow {
+        let w = NSWindow(contentRect: appKitRect(frame), styleMask: titled ? [.titled, .closable] : [.borderless],
+                         backing: .buffered, defer: false)
         w.isOpaque = true
         w.hasShadow = false
         w.isReleasedWhenClosed = false
@@ -676,14 +677,16 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         case "step":
             canvas?.tick += max(1, Int(number(parts, 1) ?? 1))
         case "second":
-            if parts.count > 1, parts[1] == "on" {
+            if parts.count > 1, parts[1] == "on" || parts[1] == "covered" {
                 let base = cgRect(window.frame)
                 let frame = CGRect(x: number(parts, 2) ?? base.maxX + 40, y: number(parts, 3) ?? base.minY + 40,
                                    width: number(parts, 4) ?? 240, height: number(parts, 5) ?? 160)
                 second?.orderOut(nil)
-                let w = solidWindow(frame: frame, color: FixtureLayout.second, level: .normal)
+                let covered = parts[1] == "covered"
+                let w = solidWindow(frame: frame, color: FixtureLayout.second, level: .normal, titled: covered)
                 w.orderFrontRegardless()
                 second = w
+                if covered { window.orderFrontRegardless() }
             } else {
                 second?.orderOut(nil)
                 second = nil

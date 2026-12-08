@@ -30,9 +30,6 @@ export const STRINGS = {
     'btn.restore_size': 'Restore Mac size',
     'tip.window_size': 'Resize the Mac app’s main window once to fit this view, or restore its previous size.',
     'note.window_size_unavailable': 'The Mac window could not be resized. It may have changed or may have a fixed size.',
-    'btn.audio_on': 'Play app sound',
-    'btn.audio_off': 'Mute app sound',
-    'audio.failed': 'Could not start audio playback.',
     'btn.actual': '1:1',
     'btn.pip': 'Picture-in-picture',
     'tip.pip': 'Watch this app in a floating window',
@@ -189,9 +186,6 @@ export const STRINGS = {
     'btn.restore_size': '还原 Mac 窗口尺寸',
     'tip.window_size': '将 Mac 应用主窗口调整到当前视图大小一次，或还原之前的尺寸。',
     'note.window_size_unavailable': '无法调整 Mac 窗口。窗口可能已变化或尺寸固定。',
-    'btn.audio_on': '播放应用声音',
-    'btn.audio_off': '静音',
-    'audio.failed': '无法开始播放应用声音。',
     'btn.actual': '1:1',
     'btn.pip': '画中画',
     'tip.pip': '在悬浮小窗中观看这个应用',
@@ -345,6 +339,13 @@ export function translator(locale) {
 }
 
 // Whether this client may send input right now.
+const TARGET_CURSORS = new Set(['text', 'pointer', 'crosshair', 'grab', 'grabbing', 'ew-resize', 'ns-resize', 'not-allowed']);
+
+export function targetCursor(state, controlling) {
+  return controlling && state?.session === 'ok' && state.capture === 'running' && state.mode === 'takeover' &&
+    state.input === 'on' && TARGET_CURSORS.has(state.cursor) ? state.cursor : '';
+}
+
 export function inputAllowed(hello, state, isController) {
   if (!hello || !state) return false;
   if (hello.caps && hello.caps.input === false) return false;
@@ -483,13 +484,6 @@ export class UI {
     const el = this.$('btn-paste');
     el.hidden = !mode;
     if (mode) el.textContent = this.t(mode === 'mac' ? 'btn.paste_mac' : 'btn.paste_local');
-  }
-  setAudioButton(available, enabled) {
-    const el = this.$('btn-audio');
-    if (!el) return;
-    el.hidden = !available;
-    el.setAttribute('aria-pressed', String(enabled));
-    el.textContent = this.t(enabled ? 'btn.audio_off' : 'btn.audio_on');
   }
   setModeButton(mode) {
     const el = this.$('btn-mode');

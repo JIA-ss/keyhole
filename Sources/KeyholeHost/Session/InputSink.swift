@@ -63,6 +63,7 @@ public protocol InputSink: AnyObject {
     /// `set.mode`. Returns the reason when the mode is refused.
     func setMode(_ mode: InputMode) -> NoteReason?
     func resizeWindow(_ request: WindowResizeRequest, completion: @escaping (NoteReason?) -> Void)
+    func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void)
     /// A `paste` message that passed gate A (docs/transfer.md T6.2). `completion` is called exactly
     /// once, on any queue: `nil` when the uploads were on the pasteboard and both events of the
     /// Cmd+V were delivered, the reason otherwise.
@@ -70,6 +71,7 @@ public protocol InputSink: AnyObject {
 }
 
 extension InputSink {
+    public func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void) { completion(nil) }
     public func resizeWindow(_ request: WindowResizeRequest, completion: @escaping (NoteReason?) -> Void) {
         completion(.windowSizeUnavailable)
     }

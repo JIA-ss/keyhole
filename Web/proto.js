@@ -202,13 +202,6 @@ export const msg = Object.freeze({
     if (o.vh !== undefined) m.vh = Math.round(num(o.vh, 'vh'));
     if (o.dpr !== undefined) m.dpr = num(o.dpr, 'dpr');
     if (o.paused !== undefined) m.paused = !!o.paused;
-    if (o.audio !== undefined) {
-      m.audio = !!o.audio;
-      if (m.audio) {
-        m.audioId = u32(o.audioId, 'audioId');
-        if (!m.audioId) throw new ProtoError('bad_field', 'audioId');
-      }
-    }
     if (o.fps !== undefined) m.fps = clamp(Math.round(num(o.fps, 'fps')), Limits.fpsMin, Limits.fpsMax);
     if (o.scale !== undefined) {
       if (o.scale !== 0 && o.scale !== 1 && o.scale !== 2) throw new ProtoError('bad_field', 'scale');
