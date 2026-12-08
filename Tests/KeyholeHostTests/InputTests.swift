@@ -1185,7 +1185,10 @@ final class InputRouterTests: XCTestCase {
         var warped: [CGPoint] = []
         var leaks = 0
         var reactions = InputRouter.Reactions()
-        reactions.revertFront = { reverted.append($0) }
+        reactions.revertFront = { pid, _ in
+            reverted.append(pid)
+            return .failed
+        }
         reactions.warpCursor = { warped.append($0) }
         reactions.primerLeaked = { leaks += 1 }
         h.router.reactions = reactions

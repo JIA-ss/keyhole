@@ -13,9 +13,11 @@ final class FrontRestoreObservationTests: XCTestCase {
         let probe = FakeProbe()
         let h = RouterHarness(monitor: SideEffectMonitor(probe: probe, clock: SystemClock()))
         var attempts: [pid_t] = []
-        h.router.reactions.revertFront = { pid in
+        h.router.reactions.revertFront = { pid, observed in
+            guard probe.front == observed else { return .failed }
             attempts.append(pid)
             if case .activated = restoreOutcome { probe.front = pid }
+            return restoreOutcome
         }
         h.backend.before = { onDelivery(probe, $0) }
         if let onFirstQuarantine {
@@ -104,5 +106,23 @@ final class FrontRestoreObservationTests: XCTestCase {
             XCTAssertEqual(result.attempts, [900])
             XCTAssertEqual(result.host.router.status.backgroundInputOff, ["pointer": .backgroundFocusChanged])
         }
+    }
+
+    func testHandoffDuringActivationCannotQuarantineNewController() {
+        let probe = FakeProbe()
+        let h = RouterHarness(monitor: SideEffectMonitor(probe: probe, clock: SystemClock()))
+        let handoff = expectation(description: "controller changed during activation")
+        h.backend.before = { self.activateOnClick(probe, $0) }
+        h.router.reactions.revertFront = { [weak router = h.router] previous, _ in
+            router?.flush(.controllerChanged)
+            probe.front = previous
+            handoff.fulfill()
+            return .activated(.cooperative)
+        }
+        XCTAssertNil(h.button(320, 240, down: true))
+        wait(for: [handoff], timeout: 2)
+        h.router.waitUntilIdle()
+        XCTAssertTrue(h.router.status.backgroundInputOff.isEmpty)
+        XCTAssertTrue(h.reasons.isEmpty)
     }
 }

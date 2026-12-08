@@ -18,7 +18,10 @@ final class InputProtectionTests: XCTestCase {
         let probe = FakeProbe()
         let h = RouterHarness(monitor: SideEffectMonitor(probe: probe, clock: SystemClock()))
         var reverts: [pid_t] = []
-        h.router.reactions.revertFront = { reverts.append($0) }
+        h.router.reactions.revertFront = { pid, _ in
+            reverts.append(pid)
+            return .failed
+        }
         // Force the whole transition onto the input queue before either delayed check can run.
         h.queue.sync {
             _ = h.router.submit(.wheel(g: 1, x: 0.5, y: 0.5, dx: 0, dy: 1, mods: []), from: "old")
