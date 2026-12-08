@@ -7,10 +7,10 @@ Swift, zero third-party dependencies.
 
 [简体中文](README.zh-CN.md)
 
-> **Status: 0.1, early.** Viewing works and is tested against the project's own test app.
-> **Input has never been delivered to a real application**: it is implemented and tested up to
-> the point where an event would leave the process, and no further. No real app (WeChat, the
-> Claude desktop app, anything) has been captured or driven by this project yet. Read
+> **Status: 0.1, early.** Viewing and background input both work on the author's Mac: against the
+> project's own test app (automated), and in a short manual run against the native WeChat 4.x
+> window (tab clicks, wheel, keys, Chinese text into the search field, with the real cursor and the
+> front application left alone). One Mac, one macOS version, a handful of actions: read
 > [Status](#status) before you plan around it.
 
 ![The Keyhole page in a browser, showing the project's own test app](docs/images/fixture-in-browser.png)
@@ -120,15 +120,14 @@ the binary. The wire protocol is in [docs/protocol.md](docs/protocol.md), the de
 ## Status
 
 Version 0.1.0. One development host: a Mac mini (Apple silicon), macOS 27, one display, Swift 6.4,
-Node 26, headless Chrome. That host has Screen Recording and **no Accessibility or event-posting
-grant**, which is why the middle column is as long as it is.
+Node 26, headless Chrome. Screen Recording, Accessibility and event posting are granted to the signed app there.
 
 | Verified by automated tests on the author's host | Implemented, not yet verified | Not implemented |
 |---|---|---|
-| HTTP/WebSocket server: strict parser, deadlines, connection limits | **All input delivery**: click, double click, wheel, keys, chords, text reaching an application. Nothing has been posted to any app; tier 3 (`scripts/test-input.sh`, part 2) has not run | Audio |
+| HTTP/WebSocket server: strict parser, deadlines, connection limits | Input delivery beyond what the first column lists: drags, hover, context menus, long text, held keys under load | Audio |
 | Sign-in, PBKDF2 password store, sessions, limiter lanes, device marker, `unlock-logins` | The file-panel guard's Accessibility calls, and with them window classification on a real app | File transfer, drag and drop |
 | Host allowlist (`421`), Origin rule, CSP and `no-store` on every response | Takeover mode (`--allow-takeover`) against the real system | Clipboard sync between the two machines |
-| Request classes (proxied HTTPS, loopback, plain HTTP) behind the in-repo test proxy | **Any real target app.** Only the repository's `KeyholeFixture` has ever been captured; WeChat, Claude desktop and every other app are untried | Hover; drag in Chromium-based and Qt apps |
+| Request classes (proxied HTTPS, loopback, plain HTTP) behind the in-repo test proxy | Real target apps other than the one manual WeChat run below: Claude desktop and other Chromium/Electron apps are untried | Hover; drag in Chromium-based and Qt apps |
 | Capture of one app's windows with ScreenCaptureKit, against the test app | Signing identity, `install.sh`, the LaunchAgent, the permission prompts of `setup`, grants surviving a rebuild | Status-bar item, "Pause input" menu, setup window |
 | H.264 and JPEG to a Node client and to headless Chrome, with pixel checks | Screen lock, display sleep, fast user switching (fail-closed code, never run against a real lock) | Power assertion, `--wake-display-on-connect` |
 | Geometry changes, idle stream sends nothing, full-display overlay masking | A second display; a target with helper processes | Pasteboard text fallback (`--allow-pasteboard-text`) |
@@ -136,6 +135,21 @@ grant**, which is why the middle column is as long as it is.
 | Browser client in headless Chrome: pointer, wheel, keyboard and IME capture, both codecs | Caddy, real TLS, a VPN path | Multi-display, other Spaces, native full screen |
 | Input **rules** with a recorder in place of the system call: key and chord policy, window admission, queue, releases | `--bind-all` and LAN binding | Cursor shapes, touch input, multi-line text |
 | Debug and release builds; `swift test`; `node --test e2e/` | | In-process TLS; toolbar controls for frame rate, bitrate, scale |
+
+Also verified on that host, with real events (tier 3, `scripts/test-input.sh` part 2, 19 tests, and
+`keyhole selftest --input`): click, double click, right click, wheel, keys, an allowed chord,
+ASCII/Chinese/emoji text and the file-panel block reach `KeyholeFixture` on the background path,
+from a Node client and from headless Chrome; the real cursor did not move and the system front
+application did not change. The application that receives a background click does consider itself
+active afterwards (`NSApp.isActive`), as the design predicted. The permission grants survived a
+rebuild signed with the same local identity.
+
+One manual run against a real app, the native WeChat 4.x for macOS (Qt): the window streamed to a
+Firefox-engine browser; clicks on the sidebar tabs and the search field, wheel scrolling, Backspace
+and Escape, and Chinese text typed in the page arrived on the background path, again without
+moving the cursor or changing the front application. The message composer, sending, context menus,
+file panels and mini programs were deliberately not touched. See
+[docs/deviations.md](docs/deviations.md) for the details and for one unexplained observation.
 
 Measurements from that one host (loopback, 1280x960 stream; single-host numbers, not guarantees):
 an idle window sends 0 frames; H.264 with a small animation runs at about 28 fps and under

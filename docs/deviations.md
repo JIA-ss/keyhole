@@ -365,3 +365,24 @@ Tests of this stage: the reproductions written by the reviews now pass and stay 
 - `docs/images/fixture-in-browser.png` is the tier-2 browser test's screenshot of headless Chrome showing `KeyholeFixture` (copied from `e2e/artifacts/browser-h264.png`). It shows no other application.
 - `e2e/scripts.test.mjs` gained a test that holds both READMEs to section 17: the three "does not" statements, the three-column status table, the same options in both languages, and a list of words neither may contain.
 - `swift build -c release` was run for the first time in this pass and succeeds; the quick start uses the release binary. Nothing else about the release configuration was tested (the test tiers run the debug build).
+
+## Measured with a real target (WeChat 4.x for macOS, Qt) after the first release
+
+- **Qt text path.** The design sent text to Qt targets through Accessibility (`kAXSelectedText`).
+  WeChat exposes no focused element through Accessibility, so every chunk was refused with
+  `outside_target`. Unicode key events routed to the pid do arrive (ASCII and Chinese typed into
+  the search field, then deleted with Backspace and Escape). Qt targets now use the Unicode path;
+  the Accessibility path is unused.
+- **`act restore` reopens a closed window.** A chat client keeps running after its last window is
+  closed; un-hide and un-minimise find nothing. `restore` now also asks LaunchServices to reopen
+  the application without activating it (measured: the WeChat window comes back, the system front
+  application does not change).
+- **Background input on WeChat, as measured on one Mac (macOS 27, WeChat 4.x):** clicks on the
+  sidebar tabs and the search field, wheel scrolling of the chat list, keys and text work on the
+  background path; the real cursor did not move and the system front application did not change.
+  Not exercised: the message composer, sending, context menus, file panels, drags, mini programs.
+- **One unexplained observation.** Once during these runs the WeChat window zoomed to the full
+  display width right after a click near the lower edge of the search field. A double click on
+  the title strip restored it. Five further attempts with the same click, on fresh and on running
+  servers and with both target kinds, did not reproduce it; the Mac's owner may also have been at
+  the machine. Recorded here because it is not understood.

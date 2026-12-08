@@ -95,10 +95,11 @@ public final class InputStack {
                                  background: background, takeover: takeover, layout: layout, monitor: monitor,
                                  permissions: p.permissions, clock: p.clock, log: p.log)
         router.apply(profile: target)
-        if let panelGuard, target.text == .l1, p.targetKind == .qt {
-            // Qt text fields do not take Unicode key events reliably: use the Accessibility path.
-            router.text = TextInjector(path: .accessibility) { text, pid in panelGuard.insertText(text, pid: pid) }
-        }
+        // Qt targets take the Unicode key path like everything else. Measured with WeChat 4.x for
+        // macOS (static Qt): Unicode key events routed to the pid arrive in its text fields, Chinese
+        // included, while the application exposes no focused element through Accessibility, so the
+        // Accessibility text path the design planned for Qt refused every chunk. That path stays
+        // (`TextInjector.Path.accessibility`) is kept in the code but nothing selects it.
 
         let poster = p.poster
         let directory = p.directory

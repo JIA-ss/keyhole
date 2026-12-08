@@ -443,8 +443,19 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         if !gate.permitted { return .noPermission }
         guard let pid = environment?.targetGroup?.mainPid else { return .outsideTarget }
         // Unhide, then un-minimise the first minimised window. The app is not activated.
-        NSRunningApplication(processIdentifier: pid)?.unhide()
+        let app = NSRunningApplication(processIdentifier: pid)
+        app?.unhide()
         panelGuard?.unminimize(pid: pid)
+        // An application whose last window was closed (it keeps running, as chat clients do) has
+        // nothing to un-minimise. A background "reopen" through LaunchServices is what a click on
+        // its Dock icon sends, without the activation (measured with WeChat 4.x: the main window
+        // comes back and the system front application stays the same).
+        if let url = app?.bundleURL {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            configuration.addsToRecentItems = false
+            NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: nil)
+        }
         return nil
     }
 
