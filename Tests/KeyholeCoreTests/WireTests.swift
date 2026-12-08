@@ -126,6 +126,10 @@ final class ClientMessageTests: XCTestCase {
 
     func testSet() throws {
         XCTAssertEqual(try parse(#"{"t":"set"}"#), .set(.init()))
+        XCTAssertEqual(try parse(#"{"t":"set","quality":"host"}"#), .set(.init(quality: .host)))
+        XCTAssertTrue(ClientMessage.SetParams(quality: .detail).hasControllerFields)
+        assertBad(#"{"t":"set","quality":"custom"}"#)
+        assertBad(#"{"t":"set","quality":"saver","kbps":1000}"#)
         let all = try parse(#"{"t":"set","codec":"jpeg","vw":640,"vh":480,"dpr":1.5,"paused":true,"fps":60,"scale":0,"kbps":20000,"mode":"takeover"}"#)
         XCTAssertEqual(all, .set(.init(codec: .jpeg, vw: 640, vh: 480, dpr: 1.5, paused: true, fps: 60, scale: 0, kbps: 20000, mode: .takeover)))
         guard case .set(let p) = try parse(#"{"t":"set","paused":false}"#) else { return XCTFail("not set") }
@@ -349,7 +353,7 @@ final class ServerMessageTests: XCTestCase {
         let state = ServerMessage.state(.init(target: .noWindow, session: .offConsole, perm: .init(capture: true, input: false),
                                               capture: .paused, input: .cleartextViewOnly, mode: .background,
                                               controller: .other, viewers: 2))
-        XCTAssertEqual(state.json(), #"{"t":"state","target":"no_window","session":"off_console","perm":{"capture":true,"input":false},"capture":"paused","input":"cleartext_view_only","mode":"background","hover":false,"controller":false,"viewers":2}"#)
+        XCTAssertEqual(state.json(), #"{"t":"state","target":"no_window","session":"off_console","perm":{"capture":true,"input":false},"capture":"paused","input":"cleartext_view_only","mode":"background","hover":false,"controller":false,"viewers":2,"quality":"host"}"#)
     }
 
     func testPongNoteByeErr() {

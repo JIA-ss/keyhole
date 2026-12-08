@@ -202,12 +202,25 @@ export const msg = Object.freeze({
     if (o.vh !== undefined) m.vh = Math.round(num(o.vh, 'vh'));
     if (o.dpr !== undefined) m.dpr = num(o.dpr, 'dpr');
     if (o.paused !== undefined) m.paused = !!o.paused;
+    if (o.audio !== undefined) {
+      m.audio = !!o.audio;
+      if (m.audio) {
+        m.audioId = u32(o.audioId, 'audioId');
+        if (!m.audioId) throw new ProtoError('bad_field', 'audioId');
+      }
+    }
     if (o.fps !== undefined) m.fps = clamp(Math.round(num(o.fps, 'fps')), Limits.fpsMin, Limits.fpsMax);
     if (o.scale !== undefined) {
       if (o.scale !== 0 && o.scale !== 1 && o.scale !== 2) throw new ProtoError('bad_field', 'scale');
       m.scale = o.scale;
     }
     if (o.kbps !== undefined) m.kbps = clamp(Math.round(num(o.kbps, 'kbps')), Limits.kbpsMin, Limits.kbpsMax);
+    if (o.quality !== undefined) {
+      if (!['host', 'saver', 'detail'].includes(o.quality) || o.fps !== undefined || o.kbps !== undefined || o.scale !== undefined) {
+        throw new ProtoError('bad_field', 'quality');
+      }
+      m.quality = o.quality;
+    }
     if (o.mode !== undefined) {
       if (o.mode !== 'background' && o.mode !== 'takeover') throw new ProtoError('bad_field', 'mode');
       m.mode = o.mode;
@@ -216,6 +229,12 @@ export const msg = Object.freeze({
   },
   idr() {
     return { t: 'idr' };
+  },
+  resizeWindow(a, g, w, h) {
+    if (a === 'restore') return { t: 'resize', a };
+    if (a !== 'match') throw new ProtoError('bad_field', 'a');
+    return { t: 'resize', a, g: u32(g, 'g'), w: clamp(Math.round(num(w, 'w')), 320, 3840),
+             h: clamp(Math.round(num(h, 'h')), 180, 2160) };
   },
   ack(seq) {
     return { t: 'ack', seq: u32(seq, 'seq') };

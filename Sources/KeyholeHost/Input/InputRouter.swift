@@ -88,6 +88,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         public var pointer: PointerOptions
         /// `--unsafe-no-panel-guard`: classification is CG-only and file panels become operable.
         public var unsafeNoPanelGuard: Bool
+        public var allowWindowResize = false
 
         public init(keyPolicy: KeyPolicyOptions = KeyPolicyOptions(), pointer: PointerOptions = PointerOptions(),
                     unsafeNoPanelGuard: Bool = false) {
@@ -99,6 +100,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         public init(config: Config) {
             self.init(keyPolicy: config.keyPolicyOptions, pointer: config.pointerOptions,
                       unsafeNoPanelGuard: config.unsafeNoPanelGuard)
+            allowWindowResize = config.allowWindowResize && !config.unsafeNoPanelGuard && !config.testDryInput
         }
     }
 
@@ -136,6 +138,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         /// one of them is a release (`submitRelease`); an up for any other key has nothing to release.
         var keysWanted: Set<UInt16> = []
         var lastStatus: InputSinkStatus?
+        var windowMatched = false
         var stats = Stats()
         /// Paste jobs that are queued and not yet taken by the `input` queue.
         var pasteTickets: [UInt64: PasteWaiter] = [:]
@@ -148,6 +151,13 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     private let options: Options
+    /// Owned by the input queue. The shared boolean is the net queue's read-only status.
+    private var matchedWindow: MatchedWindow? {
+        didSet {
+            shared.withLock { $0.windowMatched = matchedWindow != nil }
+            if (oldValue == nil) != (matchedWindow == nil) { onStatusChange?() }
+        }
+    }
     private weak var environment: InputEnvironment?
     private let panelGuard: PanelGuarding?
     private let background: InputBackend
@@ -244,7 +254,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         let usingTakeover = mode == .takeover && takeover?.disabled == false
         return InputSinkStatus(permitted: gate.permitted, state: InputGate.inputState(gate), mode: mode,
                                hover: pointerEnabled && usingTakeover,
-                               drag: pointerEnabled && (mode == .takeover ? usingTakeover : background.supportsDrag))
+                               drag: pointerEnabled && (mode == .takeover ? usingTakeover : background.supportsDrag),
+                               windowMatched: options.allowWindowResize && guardAvailable ? shared.value.windowMatched : nil)
     }
 
     public var stats: Stats { shared.value.stats }
@@ -299,6 +310,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         if activePointerBackend !== background { background.idle() }
         // Permissions and the guard can change while the server runs.
         if tickCount % 8 == 0 {
+            if let receipt = matchedWindow, !stillMatches(receipt) { matchedWindow = nil }
             let now = status
             let changed = shared.withLock { s -> Bool in
                 defer { s.lastStatus = now }
@@ -494,6 +506,14 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.releaseAll()
+            switch reason {
+            case .hostLocked:
+                self.matchedWindow = nil
+            case .controllerChanged, .controllerDisconnected, .sessionEnded, .shutdown:
+                _ = self.restoreWindow()
+            case .released, .controllerSilent:
+                break
+            }
             if reason == .released || reason == .shutdown || reason == .controllerChanged || reason == .controllerDisconnected || reason == .sessionEnded {
                 self.takeover?.finish()
             }
@@ -519,6 +539,63 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             configuration.addsToRecentItems = false
             NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: nil)
         }
+        return nil
+    }
+
+    public func resizeWindow(_ request: WindowResizeRequest, completion: @escaping (NoteReason?) -> Void) {
+        guard options.allowWindowResize, panelGuard?.isAvailable == true else { completion(.windowSizeUnavailable); return }
+        let epoch = jobs.epoch
+        queue.async { [weak self] in
+            guard let self, self.jobs.epoch == epoch else { completion(.notController); return }
+            if let why = InputGate.refusal(self.gateState) { completion(why); return }
+            switch request {
+            case .restore:
+                completion(self.restoreWindow())
+            case .match(let g, let width, let height):
+                completion(self.matchWindow(g: g, width: width, height: height, epoch: epoch))
+            }
+        }
+    }
+
+    private func matchWindow(g: UInt32, width: Int, height: Int, epoch: UInt64) -> NoteReason? {
+        guard matchedWindow == nil, let environment, let panelGuard,
+              let geometry = environment.geometry(for: g), let pid = environment.targetGroup?.mainPid,
+              let stamp = ProcessStamp.of(pid) else { return .windowSizeUnavailable }
+        let focus = panelGuard.focusVerdict(pid: pid)
+        guard focus.cls == .standard, let id = focus.windowId,
+              let pictured = geometry.windows.first(where: { $0.id == id && $0.pid == pid && $0.cls == .standard })
+        else { return .blockedWindow }
+        let snapshot = environment.snapshotNow()
+        guard let live = snapshot.target.first(where: { $0.id == id && $0.pid == pid && $0.cls == .standard && $0.layer == 0 }),
+              live.rect == pictured.rect else { return .staleGeom }
+        guard let display = WindowTracker.display(holding: [live.rect], displays: snapshot.displays),
+              let requested = MatchedWindow.size(width: width, height: height, from: live.rect, on: display)
+        else { return .windowSizeUnavailable }
+        guard let applied = panelGuard.resizeMainWindow(pid: pid, id: id, expected: live.rect.size, requested: requested,
+            authorized: { self.jobs.epoch == epoch && InputGate.refusal(self.gateState) == nil &&
+                environment.targetGroup?.mainPid == pid && ProcessStamp.of(pid) == stamp }) else { return .windowSizeUnavailable }
+        if applied != live.rect.size {
+            matchedWindow = MatchedWindow(pid: pid, process: stamp, id: id, original: live.rect.size, applied: applied)
+            environment.forceRefresh()
+        }
+        return nil
+    }
+
+    private func stillMatches(_ receipt: MatchedWindow) -> Bool {
+        guard let environment, InputGate.refusal(gateState) == nil else { return false }
+        let window = environment.snapshotNow().target.first { $0.id == receipt.id }
+        return receipt.stillMatches(window, pid: environment.targetGroup?.mainPid, process: ProcessStamp.of(receipt.pid))
+    }
+
+    private func restoreWindow() -> NoteReason? {
+        guard let receipt = matchedWindow else { return nil }
+        defer { matchedWindow = nil }
+        guard stillMatches(receipt), let panelGuard,
+              panelGuard.resizeMainWindow(pid: receipt.pid, id: receipt.id, expected: receipt.applied,
+                requested: receipt.original, authorized: { InputGate.refusal(self.gateState) == nil &&
+                    self.environment?.targetGroup?.mainPid == receipt.pid && ProcessStamp.of(receipt.pid) == receipt.process }) == receipt.original
+        else { return .windowSizeUnavailable }
+        environment?.forceRefresh()
         return nil
     }
 

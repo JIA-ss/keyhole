@@ -20,8 +20,19 @@
   <span class="spacer"></span>
   <button id="btn-control" type="button" hidden></button>
   <button id="btn-mode" type="button" hidden data-i18n-title="tip.mode"></button>
+  <label id="quality-control" hidden>
+    <span data-i18n="quality.label">Quality</span>
+    <select id="quality" data-i18n-title="quality.tip">
+      <option value="host" data-i18n="quality.host">Host default</option>
+      <option value="saver" data-i18n="quality.saver">Save bandwidth</option>
+      <option value="detail" data-i18n="quality.detail">Prefer detail</option>
+      <option value="custom" hidden disabled data-i18n="quality.custom">Custom</option>
+    </select>
+  </label>
   <button id="btn-paste" type="button" hidden data-i18n-title="tip.paste"></button>
+  <button id="btn-audio" type="button" hidden aria-pressed="false"></button>
   <button id="btn-fit" type="button" data-i18n="btn.fit" data-i18n-title="tip.fit">Fit</button>
+  <button id="btn-window-size" type="button" hidden data-i18n-title="tip.window_size"></button>
   <button id="btn-actual" type="button" data-i18n="btn.actual" data-i18n-title="tip.actual">1:1</button>
   <form method="post" action="/logout"><button type="submit" data-i18n="btn.logout">Sign out</button></form>
 </header>

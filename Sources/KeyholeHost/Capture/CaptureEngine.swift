@@ -20,6 +20,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         public var width: Int
         public var height: Int
         public var fps: Int
+        public var audio = false
 
         public init(stage: CGRect, width: Int, height: Int, fps: Int) {
             self.stage = stage
@@ -56,6 +57,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Called on the capture queue with every sample of the live stream and the stream's generation.
     public var onSample: ((CMSampleBuffer, Int) -> Void)?
+    public var onAudioSample: ((CMSampleBuffer, Int) -> Void)?
     public var onStateChange: ((State, CaptureFailure?) -> Void)?
     /// Every retained frame must be released now (design 6.2).
     public var onWillRestart: (() -> Void)?
@@ -85,6 +87,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         var pointPixelScale = 1.0
         /// The stream of this generation delivered at least one sample.
         var delivered = false
+        var audio = false
     }
     private let live = Locked(Live())
 
@@ -116,7 +119,12 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         config.colorSpaceName = CGColorSpace.sRGB
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.showsCursor = false
-        config.capturesAudio = false
+        config.capturesAudio = plan.audio
+        if plan.audio {
+            config.sampleRate = AppAudioPacket.sampleRate
+            config.channelCount = 1
+            config.excludesCurrentProcessAudio = true
+        }
         config.queueDepth = 6
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, plan.fps)))
         config.backgroundColor = CaptureEngine.stageBackground
@@ -253,6 +261,9 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            if onAudioSample != nil {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue)
+            }
         } catch {
             failed(.failed("addStreamOutput"))
             return
@@ -267,6 +278,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             $0.displayFrame = display.frame
             $0.pointPixelScale = Double(filter.pointPixelScale)
             $0.delivered = false
+            $0.audio = request.plan.audio
         }
         shim.start(stream, queue: control) { [weak self] failure in
             guard let self, token == self.startToken, self.stream === stream else { return }
@@ -287,6 +299,13 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Brings a running stream in line with `wanted`: configuration first, then the filter.
     private func reconcileRunning() {
         guard phase == .running, let stream, let request = wanted, let display = live.value.displayFrame else { return }
+        if onAudioSample != nil && request.pids != appliedPids {
+            // Never reuse an audio stream across a PID-set change. SCK can have older samples
+            // queued even after updateContentFilter completes.
+            restart()
+            return
+        }
+        if !request.plan.audio { live.withLock { $0.audio = false } }
         if request.plan != appliedPlan, !updateInFlight {
             let plan = request.plan
             updateInFlight = true
@@ -299,6 +318,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
                     return
                 }
                 self.appliedPlan = plan
+                self.live.withLock { $0.audio = plan.audio && self.wanted?.plan.audio == true }
                 self.reconcileRunning()
             }
         }
@@ -385,8 +405,13 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamOutput, SCStreamDelegate
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen else { return }
         let id = ObjectIdentifier(stream)
+        if type == .audio {
+            let current = live.value
+            if current.stream == id, current.audio { onAudioSample?(sampleBuffer, current.generation) }
+            return
+        }
+        guard type == .screen else { return }
         let current = live.withLock { live -> Live in
             if live.stream == id { live.delivered = true }
             return live

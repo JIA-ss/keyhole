@@ -187,6 +187,10 @@ public final class CaptureSource: FrameSource {
     /// H.264 is left out while its encoder keeps failing; the Hub then serves those clients JPEG.
     public var codecs: [VideoCodec] { h264Suspended.value ? [.jpeg] : [.h264, .jpeg] }
     public var status: SourceStatus { statusBox.value }
+    public var audioGeneration: Int? { config.allowAudio ? engine.generation : nil }
+    public func canDeliverAudio(generation: Int) -> Bool {
+        audioGeneration == generation && !gatePaused.value && sessionMonitor.poll() == .ok
+    }
 
     public func start(delegate: FrameSourceDelegate) {
         tracker.async { self.startOnTracker(delegate) }
@@ -212,6 +216,16 @@ public final class CaptureSource: FrameSource {
             }
         }
         engine.onSample = { [weak self] sample, generation in self?.gate(sample, generation: generation) }
+        if config.allowAudio {
+            engine.onAudioSample = { [weak self, weak delegate] sample, generation in
+                guard let self, let delegate, !self.gatePaused.value, self.status.target == .visible else { return }
+                let now = self.clock.monotonic()
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                let age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts))
+                guard age.isFinite, age >= -0.01, age <= 0.25, let pcm = AppAudioSample.pcm(sample) else { return }
+                delegate.frameSource(self, audio: pcm, capturedAt: now - max(0, age), generation: generation)
+            }
+        }
         engine.onWillRestart = { [weak self] in
             guard let self else { return }
             // The old stream is gone: whatever it still delivers belongs to an older generation.
@@ -450,7 +464,8 @@ public final class CaptureSource: FrameSource {
             ceilings.maxScale = min(ceilings.maxScale, nativeScaleCeiling(for: snapshot.targetDisplay))
             let viewport = demand.viewport.map { Viewport(vw: $0.vw, vh: $0.vh, dpr: $0.dpr) }
             let output = StagePlanner.outputSize(stage: stage.size, scaleMode: demand.scale, viewport: viewport, ceilings: ceilings)
-            let plan = CaptureEngine.Plan(stage: stage, width: output.width, height: output.height, fps: max(1, demand.fps))
+            var plan = CaptureEngine.Plan(stage: stage, width: output.width, height: output.height, fps: max(1, demand.fps))
+            plan.audio = config.allowAudio && demand.audioRequested && session == .ok && targetState == .visible
             let rects = snapshot.target.map(\.rect)
             if plan != lastPlan {
                 log.debug("capture plan", ["x": Double(stage.minX), "y": Double(stage.minY), "w": Double(stage.width),

@@ -177,9 +177,14 @@ public protocol PanelGuarding: AnyObject {
     func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?)
     /// `act restore`: un-minimise the first minimised window of the target. No activation.
     func unminimize(pid: pid_t)
+    /// Compare the normal main window's current size, write its size, then read it back.
+    func resizeMainWindow(pid: pid_t, id: UInt32, expected: CGSize, requested: CGSize,
+                          authorized: () -> Bool) -> CGSize?
 }
 
 public extension PanelGuarding {
+    func resizeMainWindow(pid: pid_t, id: UInt32, expected: CGSize, requested: CGSize,
+                          authorized: () -> Bool) -> CGSize? { nil }
     func classifyPointer(_ window: WindowRect, at point: CGPoint) -> WindowClass {
         classifyNow(windowId: window.id, pid: window.pid)
     }
@@ -312,6 +317,37 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
     public func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?) {
         guard isAvailable else { return (.unknown, nil) }
         return ax.sync { focusOnQueue(pid: pid) }
+    }
+
+    public func resizeMainWindow(pid: pid_t, id: UInt32, expected: CGSize, requested: CGSize,
+                                 authorized: () -> Bool) -> CGSize? {
+        ax.sync {
+            guard isAvailable, state.value.group.contains(pid), authorized(),
+                  let app = application(pid), let ref = attribute(app, kAXMainWindowAttribute as String),
+                  CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+            let window = ref as! AXUIElement
+            guard skylight.windowId(of: window) == id,
+                  string(window, kAXSubroleAttribute as String) == kAXStandardWindowSubrole as String,
+                  (attribute(window, "AXFullScreen") as? Bool) != true,
+                  (attribute(window, kAXMinimizedAttribute as String) as? Bool) == false else { return nil }
+            let focus = focusOnQueue(pid: pid)
+            guard focus.cls == .standard, focus.windowId == id else { return nil }
+            func readSize() -> CGSize? {
+                guard let value = attribute(window, kAXSizeAttribute as String),
+                      CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+                var size = CGSize.zero
+                return AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+            }
+            var settable = DarwinBoolean(false)
+            var size = requested
+            guard AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &settable) == .success,
+                  settable.boolValue, readSize() == expected, authorized(),
+                  let value = AXValueCreate(.cgSize, &size) else { return nil }
+            let error = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+            noteResult(error)
+            guard error == .success else { return nil }
+            return readSize()
+        }
     }
 
     public func unminimize(pid: pid_t) {

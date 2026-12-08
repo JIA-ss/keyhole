@@ -186,11 +186,11 @@ export class VideoPlayer {
     this.visible = true;
     this.generation = 0;
     this.stats = { frames: 0, bytes: 0, keys: 0, decoded: 0, drawn: 0, skipped: 0, errors: 0, configs: 0, maxQueue: 0, lastError: '' };
-    this.latency = [];
     this.clearState();
   }
 
   clearState() {
+    this.latency = [];
     this.configs = new Map(); // epoch -> config
     this.geoms = new Map(); // g -> geom
     this.latestEpoch = null;

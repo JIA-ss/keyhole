@@ -535,6 +535,50 @@ final class HubTests: XCTestCase {
         XCTAssertEqual(t2.messages("state").last?["hover"] as? Bool, false)
     }
 
+    func testOnlyControllerChangesSharedQualityAndReconnectingReadsTheCurrentPreset() {
+        let h = HubHarness(["--fps", "24", "--max-scale", "1"])
+        let (controller, ctl) = h.connect()
+        let (viewer, view) = h.connect(role: "view")
+        h.hub.received(text: #"{"t":"set","quality":"saver"}"#, from: viewer)
+        XCTAssertEqual(view.messages("note").last?["why"] as? String, "not_controller")
+        XCTAssertEqual(h.source.demands.last?.fps, 24)
+        h.hub.received(text: #"{"t":"set","quality":"saver"}"#, from: controller)
+        XCTAssertEqual(h.source.demands.last?.fps, 12)
+        XCTAssertEqual(h.source.demands.last?.scale, .fixed(1))
+        XCTAssertEqual(view.messages("state").last?["quality"] as? String, "saver")
+        h.hub.detached(controller, code: 1001)
+        let (next, joined) = h.connect()
+        XCTAssertEqual(joined.messages("state").last?["quality"] as? String, "saver")
+        h.hub.received(text: #"{"t":"set","quality":"detail"}"#, from: next)
+        XCTAssertEqual(h.source.demands.last?.fps, 24)
+        XCTAssertEqual(h.source.demands.last?.scale, .fixed(1))
+        h.hub.received(text: #"{"t":"set","kbps":1200}"#, from: next)
+        XCTAssertEqual(joined.messages("state").last?["quality"] as? String, "custom")
+        h.hub.received(text: #"{"t":"set","quality":"host"}"#, from: next)
+        XCTAssertNil(h.source.demands.last?.kbps)
+        XCTAssertEqual(h.source.demands.last?.scale, .auto)
+        XCTAssertEqual(view.messages("state").last?["quality"] as? String, "host")
+        XCTAssertEqual(ctl.messages("state").last?["quality"] as? String, "saver")
+    }
+
+    func testQualityUsesOwnerCeilingsAndHostDefaultRestoresPinnedSettings() {
+        let h = HubHarness(["--fps", "20", "--max-fps", "10", "--kbps", "500", "--max-kbps", "250", "--scale", "2"])
+        let (controller, _) = h.connect()
+        h.hub.received(text: #"{"t":"set","quality":"saver"}"#, from: controller)
+        XCTAssertEqual(h.source.demands.last?.fps, 5)
+        XCTAssertEqual(h.source.demands.last?.kbps, 200)
+        XCTAssertEqual(h.source.demands.last?.scale, .fixed(1))
+        h.hub.received(text: #"{"t":"set","quality":"host"}"#, from: controller)
+        XCTAssertEqual(h.source.demands.last?.fps, 10)
+        XCTAssertEqual(h.source.demands.last?.kbps, 250)
+        XCTAssertEqual(h.source.demands.last?.scale, .fixed(2))
+        let readOnly = HubHarness(["--view-only"])
+        let (client, t) = readOnly.connect()
+        readOnly.hub.received(text: #"{"t":"set","quality":"saver"}"#, from: client)
+        XCTAssertEqual(t.messages("note").last?["why"] as? String, "view_only")
+        XCTAssertEqual(t.messages("state").last?["quality"] as? String, "host")
+    }
+
     // MARK: Sessions and shutdown
 
     func testEndingASessionSendsByeAndCloses4001() {

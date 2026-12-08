@@ -3,6 +3,7 @@
 
 import { msg, encode, parseServerMessage, ClockSync, CloseCode, PROTOCOL_VERSION } from './proto.js';
 import { chooseCodec, VideoPlayer } from './video.js';
+import { AppAudioPlayer } from './audio.js';
 import { StageLayout, applyRect } from './layout.js';
 import { InputController } from './input.js';
 import { detectMac } from './winkeys.js';
@@ -84,6 +85,7 @@ class App {
     this.role = this.params.get('role') === 'view' ? 'view' : 'control';
 
     this.clock = new ClockSync();
+    this.audio = new AppAudioPlayer(win.AudioContext);
     this.layout = new StageLayout();
     this.backoff = new Backoff();
     this.conn = null;
@@ -101,7 +103,6 @@ class App {
     this.resizeTimer = 0;
     this.rectSig = '';
     this.sent = {};
-    this.statsPrev = { t: 0, drawn: 0, bytes: 0 };
 
     this.player = new VideoPlayer({
       canvas: this.canvas,
@@ -160,7 +161,34 @@ class App {
 
   wireUi() {
     const ui = this.ui;
+    ui.on('btn-audio', async () => {
+      if (this.audio.context) {
+        this.muteAudio();
+        return;
+      }
+      if (!this.audioAvailable()) return;
+      const conn = this.conn;
+      let enabled = false;
+      try { enabled = await this.audio.enable(); } catch { /* audio device unavailable */ }
+      if (!enabled) {
+        if (this.conn === conn && !this.win.document.hidden) this.ui.toast(this.ui.t('audio.failed'));
+      } else if (this.conn === conn && this.audioAvailable()) {
+        this.send(msg.set({ audio: true, audioId: this.audio.subscription }));
+      } else {
+        this.muteAudio();
+      }
+      this.refreshUi();
+    });
     ui.on('btn-fit', () => this.applyLayout(this.layout.fit()));
+    ui.on('btn-window-size', () => {
+      if (!inputAllowed(this.hello, this.state, this.isController) || this.state.target !== 'visible' ||
+          typeof this.state.windowMatched !== 'boolean') return;
+      if (this.state.windowMatched) {
+        this.send(msg.resizeWindow('restore'));
+      } else if (this.player.currentGeomId !== null) {
+        this.send(msg.resizeWindow('match', this.player.currentGeomId, this.viewport.offsetWidth, this.viewport.offsetHeight));
+      }
+    });
     ui.on('btn-actual', () => this.applyLayout(this.layout.setScale(1)));
     ui.on('btn-reload', () => this.win.location.reload());
     ui.on('btn-control', async () => {
@@ -178,6 +206,14 @@ class App {
     ui.on('btn-mode', () => {
       const next = this.state && this.state.mode === 'takeover' ? 'background' : 'takeover';
       this.send(msg.set({ mode: next }));
+    });
+    ui.$('quality').addEventListener('change', (event) => {
+      const preset = event.target.value;
+      if (this.isController && this.state?.quality && !serverViewOnly(this.hello, this.state)) {
+        this.send(msg.set({ quality: preset }));
+      }
+      // Keep displaying the host's confirmed setting until its next state arrives.
+      this.refreshUi();
     });
     ui.onAction('restore', () => this.send(msg.act('restore')));
   }
@@ -219,7 +255,11 @@ class App {
       conn.lastRx = win.performance.now();
       conn.pingAt = null; // anything that arrives answers the question the ping asked
       if (typeof ev.data === 'string') this.onText(conn, ev.data);
-      else this.player.onBinary(ev.data);
+      else {
+        const bytes = new Uint8Array(ev.data);
+        if (bytes[0] === 3) this.audio.receive(bytes);
+        else this.player.onBinary(ev.data);
+      }
     };
     conn.ws.onclose = (ev) => this.onClose(conn, ev.code, ev.reason);
     conn.ws.onerror = () => {};
@@ -234,6 +274,7 @@ class App {
     this.player.reset();
     this.layout.reset();
     this.clock.reset();
+    this.statsPrev = { t: conn.openedAt, drawn: this.player.stats.drawn, bytes: this.player.stats.bytes };
     this.rectSig = '';
     this.measure();
     this.send(msg.hello({ codec: this.player.codec, role: this.role, dpr: win.devicePixelRatio || 1, vw: this.layout.vw, vh: this.layout.vh }));
@@ -341,6 +382,7 @@ class App {
     win.clearInterval(this.pingTimer);
     this.input.connectionLost();
     this.transfer.connectionLost();
+    this.audio.stop();
     this.player.reset();
     this.state = null;
     this.isController = false;
@@ -423,11 +465,28 @@ class App {
     this.input.setEnabled(allowed);
     this.transfer.setControl({ controller: live && isController && !viewOnly, allowed });
     ui.setRole(!live ? null : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
+    ui.setQuality(live && isController && !viewOnly ? state.quality : null);
+    ui.setWindowSize(allowed && state.target === 'visible' ? state.windowMatched : null, this.player.currentGeomId !== null);
     ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
     const caps = (hello && hello.caps) || {};
+    if (this.audio.context && !this.audioAvailable()) this.muteAudio();
+    ui.setAudioButton(this.audioAvailable(), !!this.audio.context);
     ui.setPasteButton(live && caps.paste && isController ? this.pasteMode : null);
     ui.setModeButton(live && caps.takeover && isController ? (state.mode === 'takeover' ? 'takeover' : 'background') : null);
     ui.setBanners(bannersFor(hello, state, { isController, masked: this.masked && live, jpegFallback: this.jpegFallback }));
+  }
+
+  audioAvailable() {
+    return !!(this.win.AudioContext && this.hello?.caps?.audio && this.conn?.authenticated && !this.conn.closed &&
+      !this.win.document.hidden && this.state?.session === 'ok' && this.state.target === 'visible' &&
+      this.state.capture === 'running');
+  }
+
+  muteAudio() {
+    if (!this.audio.context) return;
+    this.audio.stop();
+    this.send(msg.set({ audio: false }));
+    this.ui.setAudioButton(this.audioAvailable(), false);
   }
 
   onCodec(codec, why) {
@@ -457,7 +516,7 @@ class App {
   onDraw(d) {
     if (d.geom) this.applyLayout(this.layout.update(d.geom));
     this.ui.setPlaceholder(false);
-    if (d.masked !== this.masked) {
+    if (d.newEpoch || d.masked !== this.masked) {
       this.masked = d.masked;
       this.refreshUi();
     }
@@ -472,10 +531,12 @@ class App {
   onVisibility() {
     const hidden = this.win.document.hidden;
     if (hidden) {
+      this.muteAudio();
       this.input.releaseAll(true);
       this.send(msg.set({ paused: true }));
       this.player.setVisible(false);
     } else {
+      this.refreshUi();
       this.send(msg.set({ paused: false }));
       this.player.setVisible(true);
     }
@@ -492,6 +553,7 @@ class App {
       this.ui.setStats({
         fps: (s.drawn - p.drawn) / dt,
         kbps: ((s.bytes - p.bytes) * 8) / 1000 / dt,
+        rttMs: this.clock.rtt,
         latencyMs: this.player.latencyMs(),
       });
     }

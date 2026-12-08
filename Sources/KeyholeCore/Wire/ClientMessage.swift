@@ -18,6 +18,20 @@ public enum InputMode: String, Sendable, Equatable, CaseIterable {
     case takeover
 }
 
+/// The controller can request a named quality preset. A host may also report "custom" for raw settings.
+public enum QualityPreset: String, Sendable, Equatable, CaseIterable {
+    case host
+    case saver
+    case detail
+}
+
+/// Sizes are Mac points, independent of the viewer's device-pixel ratio.
+public enum WindowResizeRequest: Sendable, Equatable {
+    case match(g: UInt32, width: Int, height: Int)
+    case restore
+    case windows
+}
+
 /// `act.a`
 public enum ActAction: String, Sendable, Equatable, CaseIterable {
     /// Release every held key and button.
@@ -76,6 +90,7 @@ public enum ClientMessage: Sendable, Equatable {
     /// `paste`: paste these uploads into the target (docs/transfer.md T4.2). `ids` holds 1 to 16
     /// distinct upload ids.
     case paste(n: UInt32, ids: [String])
+    case resize(WindowResizeRequest)
 
     public struct Hello: Sendable, Equatable {
         /// Protocol version the client speaks. Anything but 1 is answered with close code 4004.
@@ -87,6 +102,7 @@ public enum ClientMessage: Sendable, Equatable {
         /// Viewport in CSS px.
         public var vw: Int
         public var vh: Int
+        public var windowToken: String? = nil
 
         public init(v: Int, codec: VideoCodec, role: ClientRole, dpr: Double, vw: Int, vh: Int) {
             self.v = v; self.codec = codec; self.role = role; self.dpr = dpr; self.vw = vw; self.vh = vh
@@ -100,22 +116,27 @@ public enum ClientMessage: Sendable, Equatable {
         public var vh: Int?
         public var dpr: Double?
         public var paused: Bool?
+        public var audio: Bool? = nil
+        /// Echoed on each audio packet, so delayed packets cannot cross a mute/unmute boundary.
+        public var audioID: UInt32? = nil
         public var fps: Int?
         /// 0 auto, 1, 2.
         public var scale: Int?
         public var kbps: Int?
         public var mode: InputMode?
+        public var quality: QualityPreset?
 
         public init(codec: VideoCodec? = nil, vw: Int? = nil, vh: Int? = nil, dpr: Double? = nil,
                     paused: Bool? = nil, fps: Int? = nil, scale: Int? = nil, kbps: Int? = nil,
-                    mode: InputMode? = nil) {
+                    mode: InputMode? = nil, quality: QualityPreset? = nil) {
             self.codec = codec; self.vw = vw; self.vh = vh; self.dpr = dpr; self.paused = paused
             self.fps = fps; self.scale = scale; self.kbps = kbps; self.mode = mode
+            self.quality = quality
         }
 
         /// `true` when the message touches a controller-only setting.
         public var hasControllerFields: Bool {
-            fps != nil || scale != nil || kbps != nil || mode != nil
+            fps != nil || scale != nil || kbps != nil || mode != nil || quality != nil
         }
     }
 
@@ -196,6 +217,7 @@ public enum ClientMessage: Sendable, Equatable {
         case .act: return "act"
         case .ctl: return "ctl"
         case .paste: return "paste"
+        case .resize: return "resize"
         }
     }
 
@@ -203,7 +225,7 @@ public enum ClientMessage: Sendable, Equatable {
     /// `m`, `b`, `w`, `k`, `text`, `ctl`, `act`, `ua`. Not `ping`, `ack`, `set`, `idr`, `hello`.
     public var isUserActivity: Bool {
         switch self {
-        case .m, .b, .w, .k, .text, .ctl, .act, .ua, .paste: return true
+        case .m, .b, .w, .k, .text, .ctl, .act, .ua, .paste, .resize: return true
         case .hello, .set, .idr, .ack, .ping: return false
         }
     }
@@ -241,10 +263,18 @@ extension ClientMessage {
             let v = try f.int("v", in: 0...1_000_000)
             let codec: VideoCodec = try f.choice("codec")
             let role: ClientRole = try f.choice("role")
-            return .hello(Hello(v: v, codec: codec, role: role,
+            var hello = Hello(v: v, codec: codec, role: role,
                                 dpr: try f.number("dpr", in: WireLimits.dprRange),
                                 vw: try f.roundedInt("vw", in: WireLimits.viewportRange),
-                                vh: try f.roundedInt("vh", in: WireLimits.viewportRange)))
+                                vh: try f.roundedInt("vh", in: WireLimits.viewportRange))
+            if dict["windowToken"] != nil {
+                guard let token = dict["windowToken"] as? String, token.utf8.count == 32,
+                      token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                    throw .badField("windowToken")
+                }
+                hello.windowToken = token
+            }
+            return .hello(hello)
         case "set":
             var p = SetParams()
             if f.has("codec") { p.codec = try f.choice("codec") as VideoCodec }
@@ -252,10 +282,18 @@ extension ClientMessage {
             if f.has("vh") { p.vh = try f.roundedInt("vh", in: WireLimits.viewportRange) }
             if f.has("dpr") { p.dpr = try f.number("dpr", in: WireLimits.dprRange) }
             if f.has("paused") { p.paused = try f.bool("paused") }
+            if f.has("audio") {
+                p.audio = try f.bool("audio")
+                if p.audio == true { p.audioID = UInt32(try f.int("audioId", in: 1...Int(UInt32.max))) }
+            }
             if f.has("fps") { p.fps = try f.int("fps", in: WireLimits.fpsRange) }
             if f.has("scale") { p.scale = try f.int("scale", in: 0...2) }
             if f.has("kbps") { p.kbps = try f.int("kbps", in: WireLimits.kbpsRange) }
             if f.has("mode") { p.mode = try f.choice("mode") as InputMode }
+            if f.has("quality") {
+                guard p.fps == nil, p.kbps == nil, p.scale == nil else { throw .badField("quality") }
+                p.quality = try f.choice("quality") as QualityPreset
+            }
             return .set(p)
         case "idr":
             return .idr
@@ -293,6 +331,11 @@ extension ClientMessage {
             return .text(s)
         case "act":
             return .act(try f.choice("a"))
+        case "resize":
+            if dict["a"] as? String == "restore" { return .resize(.restore) }
+            guard dict["a"] as? String == "match" else { throw .badField("a") }
+            return .resize(.match(g: try f.geomId(), width: try f.int("w", in: 320...3840),
+                                  height: try f.int("h", in: 180...2160)))
         case "ctl":
             return .ctl(try f.choice("a"))
         case "paste":

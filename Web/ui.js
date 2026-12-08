@@ -21,7 +21,20 @@ export const STRINGS = {
     'badge.viewer': 'Watching',
 
     'btn.fit': 'Fit',
+    'btn.match_window': 'Match Mac window',
+    'btn.restore_size': 'Restore Mac size',
+    'tip.window_size': 'Resize the Mac app’s main window once to fit this view, or restore its previous size.',
+    'note.window_size_unavailable': 'The Mac window could not be resized. It may have changed or may have a fixed size.',
+    'btn.audio_on': 'Play app sound',
+    'btn.audio_off': 'Mute app sound',
+    'audio.failed': 'Could not start audio playback.',
     'btn.actual': '1:1',
+    'quality.label': 'Quality',
+    'quality.tip': 'Changes the shared stream for all viewers. The Mac controls the maximum resolution and frame rate.',
+    'quality.host': 'Host default',
+    'quality.saver': 'Save bandwidth',
+    'quality.detail': 'Prefer detail',
+    'quality.custom': 'Custom',
     'btn.logout': 'Sign out',
     'btn.take': 'Take control',
     'btn.release': 'Release control',
@@ -68,7 +81,8 @@ export const STRINGS = {
     'stats.fps': '{n} fps',
     'stats.kbps': '{n} kbit/s',
     'stats.mbps': '{n} Mbit/s',
-    'stats.latency': '{n} ms',
+    'stats.rtt': 'Round trip {n} ms',
+    'stats.latency': 'Capture to draw ≈{n} ms',
 
     'note.policy_chord': 'That shortcut is not allowed.',
     'note.policy_key': 'That key is not allowed.',
@@ -157,6 +171,13 @@ export const STRINGS = {
     'badge.viewer': '观看中',
 
     'btn.fit': '适应窗口',
+    'btn.match_window': '匹配 Mac 窗口',
+    'btn.restore_size': '还原 Mac 窗口尺寸',
+    'tip.window_size': '将 Mac 应用主窗口调整到当前视图大小一次，或还原之前的尺寸。',
+    'note.window_size_unavailable': '无法调整 Mac 窗口。窗口可能已变化或尺寸固定。',
+    'btn.audio_on': '播放应用声音',
+    'btn.audio_off': '静音',
+    'audio.failed': '无法开始播放应用声音。',
     'btn.actual': '1:1',
     'btn.logout': '退出登录',
     'btn.take': '接管控制',
@@ -171,6 +192,12 @@ export const STRINGS = {
 
     'tip.fit': '缩放画面以适应此窗口',
     'tip.actual': '每个 Mac 点对应一个 CSS 像素',
+    'quality.label': '画质',
+    'quality.tip': '调整所有观看者共享的画面。最高分辨率和帧率由 Mac 决定。',
+    'quality.host': '主机默认',
+    'quality.saver': '节省流量',
+    'quality.detail': '优先细节',
+    'quality.custom': '自定义',
     'tip.paste': '选择 Ctrl/Cmd+V 粘贴哪一方的剪贴板',
     'tip.mode': '后台模式不移动 Mac 光标；接管模式会移动真实光标',
 
@@ -204,7 +231,8 @@ export const STRINGS = {
     'stats.fps': '{n} 帧/秒',
     'stats.kbps': '{n} kbit/s',
     'stats.mbps': '{n} Mbit/s',
-    'stats.latency': '{n} 毫秒',
+    'stats.rtt': '连接往返 {n} 毫秒',
+    'stats.latency': '采集到绘制 ≈{n} 毫秒',
 
     'note.policy_chord': '不允许使用该快捷键。',
     'note.policy_key': '不允许使用该按键。',
@@ -349,12 +377,13 @@ export function bannersFor(hello, state, ctx = {}) {
   return out;
 }
 
-export function formatStats(t, { fps, kbps, latencyMs }) {
+export function formatStats(t, { fps, kbps, rttMs, latencyMs }) {
   const parts = [];
   if (Number.isFinite(fps)) parts.push(t('stats.fps', { n: Math.round(fps) }));
   if (Number.isFinite(kbps)) {
     parts.push(kbps >= 1000 ? t('stats.mbps', { n: (kbps / 1000).toFixed(1) }) : t('stats.kbps', { n: Math.round(kbps) }));
   }
+  if (Number.isFinite(rttMs) && rttMs >= 0) parts.push(t('stats.rtt', { n: Math.round(rttMs) }));
   if (Number.isFinite(latencyMs) && latencyMs >= 0) parts.push(t('stats.latency', { n: Math.round(latencyMs) }));
   return parts.join(' · ');
 }
@@ -437,10 +466,30 @@ export class UI {
     el.hidden = !mode;
     if (mode) el.textContent = this.t(mode === 'mac' ? 'btn.paste_mac' : 'btn.paste_local');
   }
+  setAudioButton(available, enabled) {
+    const el = this.$('btn-audio');
+    if (!el) return;
+    el.hidden = !available;
+    el.setAttribute('aria-pressed', String(enabled));
+    el.textContent = this.t(enabled ? 'btn.audio_off' : 'btn.audio_on');
+  }
   setModeButton(mode) {
     const el = this.$('btn-mode');
     el.hidden = !mode;
     if (mode) el.textContent = this.t(mode === 'takeover' ? 'btn.mode_takeover' : 'btn.mode_background');
+  }
+
+  setQuality(preset) {
+    const control = this.$('quality-control');
+    control.hidden = !['host', 'saver', 'detail', 'custom'].includes(preset);
+    if (!control.hidden) this.$('quality').value = preset;
+  }
+
+  setWindowSize(matched, drawable) {
+    const el = this.$('btn-window-size');
+    el.hidden = typeof matched !== 'boolean';
+    el.disabled = !matched && !drawable;
+    if (!el.hidden) el.textContent = this.t(matched ? 'btn.restore_size' : 'btn.match_window');
   }
 
   setStats(values) {

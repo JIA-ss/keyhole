@@ -58,10 +58,13 @@ public struct Config: Sendable, Equatable {
     public var allowCopy = false
     public var allowChords: [Chord] = []
     public var allowTakeover = false
+    public var allowWindowResize = false
     public var takeoverIdleSec = 3.0
     public var unsafeTakeoverHIDKeys = false
     public var unsafeNoPanelGuard = false
     public var allowPasteboardText = false
+
+    public var allowAudio = false
 
     // Transfer (docs/transfer.md)
     /// `--allow-clipboard-out`: offer what the target copies to the controller.
@@ -177,6 +180,7 @@ public struct Config: Sendable, Equatable {
         if allowCopy { out.append("allow-copy") }
         if !allowChords.isEmpty { out.append("allow-chord") }
         if allowTakeover { out.append("allow-takeover") }
+        if allowWindowResize { out.append("allow-window-resize") }
         if unsafeTakeoverHIDKeys { out.append("unsafe-takeover-hid-keys") }
         if unsafeNoPanelGuard { out.append("unsafe-no-panel-guard") }
         if iUnderstandFullAccess { out.append("i-understand-full-access") }
@@ -435,6 +439,7 @@ extension Config {
             if !c.allowChords.contains(chord) { c.allowChords.append(chord) }
         }
         c.allowTakeover = flag("allow-takeover")
+        c.allowWindowResize = flag("allow-window-resize")
         if let v = try double("takeover-idle-sec", 0...3600) { c.takeoverIdleSec = v }
         c.unsafeTakeoverHIDKeys = flag("unsafe-takeover-hid-keys")
         c.unsafeNoPanelGuard = flag("unsafe-no-panel-guard")
@@ -460,6 +465,7 @@ extension Config {
 
         // Presence, sessions
         c.hidePresence = flag("hide-presence")
+        c.allowAudio = flag("allow-audio")
         c.notifyBadges = flag("notify-badges")
         c.wakeDisplayOnConnect = flag("wake-display-on-connect")
         if let v = try int("idle-timeout-min", 1...1440) { c.idleTimeoutMin = v }
@@ -513,7 +519,7 @@ extension Config {
         }
         if c.viewOnly {
             let ignored = ["lan-allow-input", "allow-right-click", "allow-pointer-mods", "allow-paste", "allow-copy",
-                           "allow-takeover", "unsafe-takeover-hid-keys", "unsafe-no-panel-guard", "allow-pasteboard-text",
+                           "allow-takeover", "allow-window-resize", "unsafe-takeover-hid-keys", "unsafe-no-panel-guard", "allow-pasteboard-text",
                            "allow-clipboard-out", "allow-upload"]
                 .filter { flag($0) }
             if !ignored.isEmpty || !c.allowChords.isEmpty {

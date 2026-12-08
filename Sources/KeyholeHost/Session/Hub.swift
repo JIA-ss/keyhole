@@ -49,6 +49,8 @@ public final class Hub: FrameSourceDelegate {
         return client.session.id == session && client.isActive
     }
     private var lastDemand: FrameDemand?
+    /// Bounds capture-to-network handoff independently of the transport's pending-byte cap.
+    private let audioSlots = DispatchSemaphore(value: 4)
     private var aggregator = AuditAggregator()
     private var lastKeyRequest: [VideoCodec: TimeInterval] = [:]
     private var shuttingDown = false
@@ -63,6 +65,7 @@ public final class Hub: FrameSourceDelegate {
     private var fps: Int
     private var kbps: Int?
     private var scale: ScaleMode
+    private var quality: QualityPreset? = .host
 
     public init(config: Config, queue: DispatchQueue, clock: any KeyholeClock, auth: AuthState, source: FrameSource,
                 sink: InputSink?, log: Log, audit: AuditLog, target: ServerMessage.Target) {
@@ -157,7 +160,8 @@ public final class Hub: FrameSourceDelegate {
             mode: sinkStatus?.mode ?? .background,
             controller: status,
             viewers: max(0, active - controlling),
-            hover: input == .on && (sinkStatus?.hover ?? false))
+            hover: input == .on && (sinkStatus?.hover ?? false), quality: quality,
+            windowMatched: config.allowWindowResize && input == .on ? sinkStatus?.windowMatched : nil)
     }
 
     private func controllerStatus(for client: ClientSession) -> ControllerStatus {
@@ -402,6 +406,8 @@ public final class Hub: FrameSourceDelegate {
             if let event = InputEvent(message) { handleInput(event, from: client, now: now) }
         case .act(let action):
             handleAct(action, from: client, now: now)
+        case .resize(let request):
+            handleResize(request, from: client, now: now)
         case .ctl(let action):
             handleControl(action, from: client, now: now)
         case .paste(let n, let ids):
@@ -517,7 +523,8 @@ public final class Hub: FrameSourceDelegate {
             paste: refused == nil && config.allowPaste,
             copy: refused == nil && config.allowCopy,
             clipOut: refused == nil && config.allowClipboardOut && transfer != nil,
-            upload: refused == nil && config.allowUpload && transfer != nil)
+            upload: refused == nil && config.allowUpload && transfer != nil,
+            audio: config.allowAudio && source.audioGeneration != nil)
         client.send(.hello(ServerMessage.Hello(
             role: role, target: target, conn: client.requestClass.connectionKind, caps: caps,
             limits: ServerMessage.Limits(maxFps: config.maxFps, maxKbps: config.maxKbps, maxScale: config.maxScale,
@@ -545,8 +552,13 @@ public final class Hub: FrameSourceDelegate {
         if let vw = params.vw { client.vw = vw }
         if let vh = params.vh { client.vh = vh }
         if let dpr = params.dpr { client.dpr = dpr }
+        if let audio = params.audio {
+            client.audioSince = audio && config.allowAudio && source.audioGeneration != nil && !client.paused ? now : nil
+            client.audioID = params.audioID ?? 0
+        }
         if let paused = params.paused, paused != client.paused {
             client.paused = paused
+            if paused { client.audioSince = nil }
             if !paused {
                 // Resume sends a keyframe of the newest content.
                 client.h264.requireKey()
@@ -560,11 +572,31 @@ public final class Hub: FrameSourceDelegate {
             } else if controller != client.id {
                 note(client, kind: .control, why: .notController, now: now)
             } else {
+                let previousQuality = quality
+                if let preset = params.quality {
+                    quality = preset
+                    fps = config.effectiveFps
+                    kbps = config.kbps.map { min($0, config.maxKbps) }
+                    scale = config.scale
+                    switch preset {
+                    case .host:
+                        break
+                    case .saver:
+                        fps = max(WireLimits.fpsRange.lowerBound, fps / 2)
+                        kbps = kbps.map { max(WireLimits.kbpsRange.lowerBound, $0 / 2) }
+                        scale = .fixed(1)
+                    case .detail:
+                        scale = .fixed(config.maxScale)
+                    }
+                } else if params.fps != nil || params.kbps != nil || params.scale != nil {
+                    quality = nil
+                }
                 if let value = params.fps { fps = min(value, config.maxFps) }
                 if let value = params.kbps { kbps = min(value, config.maxKbps) }
                 if let value = params.scale {
                     scale = value == 0 ? .auto : .fixed(min(value, config.maxScale))
                 }
+                if quality != previousQuality { broadcastState() }
                 if let mode = params.mode {
                     if mode == .takeover, !config.allowTakeover {
                         note(client, kind: .mode, why: .noPermission, now: now)
@@ -688,6 +720,31 @@ public final class Hub: FrameSourceDelegate {
         }
     }
 
+    private func handleResize(_ request: WindowResizeRequest, from client: ClientSession, now: TimeInterval) {
+        guard let sink, config.allowWindowResize, !config.unsafeNoPanelGuard, inputRefused(for: client.requestClass) == nil else {
+            note(client, kind: .control, why: .viewOnly, now: now)
+            return
+        }
+        guard controller == client.id else { note(client, kind: .control, why: .notController, now: now); return }
+        guard source.status.session == .ok else { note(client, kind: .control, why: .locked, now: now); return }
+        guard source.status.target == .visible, sink.status.state == .on else {
+            note(client, kind: .control, why: .windowSizeUnavailable, now: now)
+            return
+        }
+        if let last = client.lastWindowResizeAt, now - last < 1 {
+            note(client, kind: .control, why: .rate, now: now)
+            return
+        }
+        client.lastWindowResizeAt = now
+        sink.resizeWindow(request) { [weak self, weak client] why in
+            guard let self, let why else { return }
+            self.queue.async {
+                guard let client, self.controller == client.id else { return }
+                self.note(client, kind: .control, why: why, now: self.clock.monotonic())
+            }
+        }
+    }
+
     private func handleAct(_ action: ActAction, from client: ClientSession, now: TimeInterval) {
         switch action {
         case .release:
@@ -764,6 +821,7 @@ public final class Hub: FrameSourceDelegate {
         var demand = FrameDemand(fps: fps, kbps: kbps, scale: scale)
         var caps = Set<Int>()
         for client in clients.values where client.isActive && !client.paused {
+            if client.audioSince != nil { demand.audioRequested = true }
             switch client.codec {
             case .jpeg:
                 demand.jpegClients += 1
@@ -790,6 +848,25 @@ public final class Hub: FrameSourceDelegate {
 
     public func frameSource(_ source: FrameSource, didProduce frame: EncodedFrame) {
         queue.async { self.deliver(frame) }
+    }
+
+    public func frameSource(_ sender: FrameSource, audio pcm: Data, capturedAt: TimeInterval, generation: Int) {
+        guard audioSlots.wait(timeout: .now()) == .success else { return }
+        queue.async {
+            defer { self.audioSlots.signal() }
+            let now = self.clock.monotonic()
+            let status = sender.status
+            guard !self.shuttingDown, self.config.allowAudio, self.source === sender,
+                  sender.canDeliverAudio(generation: generation), status.session == .ok, status.capture == .running,
+                  status.capturePermitted, status.target == .visible, now - capturedAt <= 0.25 else { return }
+            for client in self.clients.values where client.isActive && !client.paused {
+                guard let since = client.audioSince, since <= capturedAt,
+                      self.auth.sessions.isLive(id: client.session.id, now: now),
+                      let transport = client.transport, transport.pendingBytes < 24_000,
+                      let packet = AppAudioPacket.encode(pcm: pcm, subscription: client.audioID) else { continue }
+                transport.sendBinary(packet)
+            }
+        }
     }
 
     public func frameSourceStatusDidChange(_ source: FrameSource) {

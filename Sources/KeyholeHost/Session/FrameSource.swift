@@ -96,6 +96,7 @@ public struct FrameDemand: Sendable, Equatable {
     /// Unpaused clients per codec.
     public var jpegClients = 0
     public var h264Clients = 0
+    public var audioRequested = false
     /// Distinct longest-edge caps of the unpaused JPEG clients, ascending.
     public var jpegSizeCaps: [Int] = []
     /// Controller settings, already clamped to the owner's ceilings.
@@ -116,7 +117,7 @@ public struct FrameDemand: Sendable, Equatable {
 
     public static func == (lhs: FrameDemand, rhs: FrameDemand) -> Bool {
         lhs.jpegClients == rhs.jpegClients && lhs.h264Clients == rhs.h264Clients && lhs.jpegSizeCaps == rhs.jpegSizeCaps
-            && lhs.fps == rhs.fps && lhs.kbps == rhs.kbps && lhs.scale == rhs.scale
+            && lhs.fps == rhs.fps && lhs.kbps == rhs.kbps && lhs.scale == rhs.scale && lhs.audioRequested == rhs.audioRequested
             && lhs.viewport?.vw == rhs.viewport?.vw && lhs.viewport?.vh == rhs.viewport?.vh
             && lhs.viewport?.dpr == rhs.viewport?.dpr
     }
@@ -125,8 +126,13 @@ public struct FrameDemand: Sendable, Equatable {
 /// Receives what a `FrameSource` produces. Both methods may be called on any queue.
 public protocol FrameSourceDelegate: AnyObject {
     func frameSource(_ source: FrameSource, didProduce frame: EncodedFrame)
+    func frameSource(_ source: FrameSource, audio packet: Data, capturedAt: TimeInterval, generation: Int)
     /// `status` changed; the Hub re-reads it and broadcasts `state`.
     func frameSourceStatusDidChange(_ source: FrameSource)
+}
+
+public extension FrameSourceDelegate {
+    func frameSource(_ source: FrameSource, audio packet: Data, capturedAt: TimeInterval, generation: Int) {}
 }
 
 /// Where encoded pictures come from: `CaptureSource` (the real capture pipeline), the built-in
@@ -135,6 +141,9 @@ public protocol FrameSourceDelegate: AnyObject {
 /// Every method is called on the `net` queue and must return quickly; the source does its work on its
 /// own queue and reports back through the delegate.
 public protocol FrameSource: AnyObject {
+    /// Only a target-filtered source may offer audio. A replaced capture has a new generation.
+    var audioGeneration: Int? { get }
+    func canDeliverAudio(generation: Int) -> Bool
     /// The codecs this source can produce. A client asking for another one is served the first entry.
     var codecs: [VideoCodec] { get }
     /// Thread-safe.
@@ -158,6 +167,8 @@ public protocol FrameSource: AnyObject {
 }
 
 extension FrameSource {
+    public var audioGeneration: Int? { nil }
+    public func canDeliverAudio(generation: Int) -> Bool { audioGeneration == generation }
     public func flowFeedback(ewmaMs: Double?, unacked: Int) {}
     public var debugStats: JSONValue? { nil }
     public func testCommand(_ name: String) -> Bool { false }

@@ -102,6 +102,7 @@ final class FakeTransport: ClientTransport {
 
 /// A frame source that produces what the test tells it to.
 final class FakeSource: FrameSource {
+    var audioGeneration: Int?
     var codecs: [VideoCodec] = [.jpeg]
     var currentStatus = SourceStatus(target: .visible, session: .ok, capturePermitted: true, capture: .running)
     var demands: [FrameDemand] = []

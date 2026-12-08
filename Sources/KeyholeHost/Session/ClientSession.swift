@@ -36,6 +36,9 @@ public final class ClientSession {
     var vh = 1
     var dpr = 1.0
     var paused = false
+    /// Monotonic start time of this socket's explicit subscription. Never inherited on reconnect.
+    var audioSince: TimeInterval?
+    var audioID: UInt32 = 0
 
     // Rates and notes.
     var validator = InputValidator()
@@ -45,6 +48,7 @@ public final class ClientSession {
     var lastUserActivityMark: TimeInterval?
     /// The last `paste` that passed the controller check (one per second, docs/transfer.md T4.2).
     var lastPasteAt: TimeInterval?
+    var lastWindowResizeAt: TimeInterval?
 
     // Video delivery.
     /// Seq of the last binary message; the first frame is 1.
