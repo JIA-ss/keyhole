@@ -824,7 +824,11 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         log.write("command", ["cmd": parts.joined(separator: " "), "ok": error == nil])
         var reply = state()
-        if name == "preview-status" { reply["ownerAtSecondCenter"] = secondPointOwner() }
+        if name == "preview-status" {
+            reply["ownerAtSecondCenter"] = secondPointOwner()
+            if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { reply["systemFrontPID"] = Int(pid) }
+            if let point = CGEvent(source: nil)?.location { reply["physicalCursor"] = [Double(point.x), Double(point.y)] }
+        }
         reply["cmd"] = name
         reply["id"] = commandCount
         reply["ok"] = error == nil

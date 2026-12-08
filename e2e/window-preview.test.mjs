@@ -86,6 +86,8 @@ test('an obscured standard window has independent pixels and only receives an ex
     assert.equal((await fixtureEvents()).slice(beforeCovered).filter(e => e.type === 'leftMouseDown').length, 0);
     const front = await fixture.cmd('second front');
     assert.equal(front.second.window, secondary);
+    let baseline;
+    const systemState = state => ({ front: state.systemFrontPID, cursor: state.physicalCursor });
     const diagnostic = async () => {
       const state = await fixture.cmd('preview-status');
       const after = (await fixtureEvents()).slice(beforeCovered);
@@ -93,6 +95,7 @@ test('an obscured standard window has independent pixels and only receives an ex
       const logs = (await Promise.all((await readdir(server.logDir)).map(f => readFile(path.join(server.logDir, f), 'utf8')))).join('\n');
       return JSON.stringify({
         main: state.window, secondary, ownerAtCenter: state.ownerAtSecondCenter, active: state.active, key: state.key,
+        beforeGesture: baseline, afterGesture: systemState(state),
         remoteState: text.filter(m => m.t === 'state').map(m => [m.session, m.mode, m.previewPointer]),
         notes: text.filter(m => m.t === 'note').map(m => [m.kind, m.why]),
         geometries: text.filter(m => m.t === 'geom').map(m => [m.g, m.w, m.h]), drawnGeometry: latestGeometry(),
@@ -108,6 +111,9 @@ test('an obscured standard window has independent pixels and only receives an ex
       await sleep(100);
     }
     if (ownerAtCenter !== 'secondary') assert.fail('secondary window never became topmost at the click point: ' + await diagnostic());
+    baseline = systemState(await fixture.cmd('preview-status'));
+    assert.ok(Number.isInteger(baseline.front) && baseline.cursor?.length === 2, 'fixture did not observe system input state');
+    assert.notEqual(baseline.front, fixture.pid, 'the fixture must be in the background for this comparison');
     click();
     const received = async type => {
       for (let tries = 0; tries < 40; tries++) {
@@ -118,8 +124,10 @@ test('an obscured standard window has independent pixels and only receives an ex
     };
     await received('leftMouseDown');
     await received('leftMouseUp');
+    assert.deepEqual(systemState(await fixture.cmd('preview-status')), baseline, 'click changed physical cursor or system front PID');
     child.send({ t: 'w', g: latestGeometry(), x: 0.5, y: 0.5, dx: 0, dy: 30, mods: 0 });
     await received('scrollWheel');
+    assert.deepEqual(systemState(await fixture.cmd('preview-status')), baseline, 'scroll changed physical cursor or system front PID');
     await fixture.cmd('second off');
     await child.next(m => m.close, 5000);
   } finally {
