@@ -102,9 +102,7 @@ public final class SideEffectMonitor {
     }
 
     public func sample() -> SideEffectSample {
-        // A local event during either state read must count as activity in the observation.
-        let start = clock.monotonic()
-        return SideEffectSample(cursor: probe.cursorPosition(), frontPid: probe.frontPid(), at: start)
+        SideEffectSample(cursor: probe.cursorPosition(), frontPid: probe.frontPid(), at: clock.monotonic())
     }
 
     /// What changed between two samples and can be attributed to Keyhole: only when the local
@@ -123,18 +121,8 @@ public final class SideEffectMonitor {
         return out
     }
 
-    func reading() -> (sample: SideEffectSample, hidIdle: TimeInterval) {
-        let cursor = probe.cursorPosition()
-        let front = probe.frontPid()
-        let idle = probe.hidIdleSeconds()
-        // Idle is measured at the time of its read. Include that read in the required idle interval.
-        let after = SideEffectSample(cursor: cursor, frontPid: front, at: clock.monotonic())
-        return (after, idle)
-    }
-
     /// Compares now with `before`.
     public func check(since before: SideEffectSample) -> [SideEffect] {
-        let now = reading()
-        return Self.evaluate(before: before, after: now.sample, hidIdleSeconds: now.hidIdle)
+        SideEffectMonitor.evaluate(before: before, after: sample(), hidIdleSeconds: probe.hidIdleSeconds())
     }
 }

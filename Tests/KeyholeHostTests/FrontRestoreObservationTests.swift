@@ -13,11 +13,9 @@ final class FrontRestoreObservationTests: XCTestCase {
         let probe = FakeProbe()
         let h = RouterHarness(monitor: SideEffectMonitor(probe: probe, clock: SystemClock()))
         var attempts: [pid_t] = []
-        h.router.reactions.revertFront = { pid, observed in
-            guard probe.front == observed else { return .failed }
+        h.router.reactions.revertFront = { pid in
             attempts.append(pid)
             if case .activated = restoreOutcome { probe.front = pid }
-            return restoreOutcome
         }
         h.backend.before = { onDelivery(probe, $0) }
         if let onFirstQuarantine {

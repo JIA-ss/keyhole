@@ -117,7 +117,6 @@ export const STRINGS = {
     'note.takeover_not_front': 'The target app was not confirmed in front. This takeover action was refused.',
     'note.takeover_restore_failed': 'Keyhole could not restore the previous Mac app. Takeover is disabled for this service run.',
     'input.limits': 'Input status',
-    'input.recovery': 'Recovery options',
     'input.close': 'Close',
     'input.pointer': 'mouse clicks and dragging',
     'input.wheel': 'scrolling',
@@ -131,7 +130,7 @@ export const STRINGS = {
     'input.alternative': 'For mouse clicks or scrolling, the controller can explicitly select Takeover while the Mac is idle.',
     'input.takeover_off': 'Takeover is disabled because restoring the previous Mac app failed. Restart the app’s Keyhole service on the Mac to reset it.',
     'input.legacy': 'The Mac service previously reported a restriction for {types}. This server did not provide the cause or say whether it is still active.',
-    'input.notice_focus': 'The foreground app changed on the Mac. Background delivery for {types} is paused.',
+    'input.notice_focus': 'The foreground app changed on the Mac. Background delivery for {types} is paused. See Input status.',
     'input.notice_profile': 'The Mac configuration for this app disables background delivery for {types}.',
     'note.rate': 'Too fast: some input was dropped.',
     'note.input_overflow': 'Input queue is full: some input was dropped.',
@@ -300,7 +299,6 @@ export const STRINGS = {
     'note.takeover_not_front': '未能确认目标应用在 Mac 前台，这一次接管操作未送出。',
     'note.takeover_restore_failed': '未能还原 Mac 原先的前台应用，本次服务运行已停用接管。',
     'input.limits': '输入状态',
-    'input.recovery': '查看恢复方法',
     'input.close': '关闭',
     'input.pointer': '鼠标点击和拖动',
     'input.wheel': '滚动',
@@ -314,7 +312,7 @@ export const STRINGS = {
     'input.alternative': '需要点击或滚动时，控制者也可以在 Mac 空闲时主动切到接管模式。',
     'input.takeover_off': '服务此前未能还原 Mac 原先的前台应用，本次运行已停用接管。重启 Mac 上这个应用对应的 Keyhole 服务可恢复。',
     'input.legacy': 'Mac 服务此前报告过输入限制，涉及{types}。这个服务版本没有提供原因，也没有说明限制是否仍在生效。',
-    'input.notice_focus': 'Mac 前台应用发生了变化，已暂停{types}的后台投递。',
+    'input.notice_focus': 'Mac 前台应用发生了变化，已暂停{types}的后台投递。可在「输入状态」查看恢复方法。',
     'input.notice_profile': 'Mac 上这个应用的配置未启用{types}的后台投递。',
     'note.rate': '操作过快，部分输入已丢弃。',
     'note.input_overflow': '输入队列已满，部分输入已丢弃。',
@@ -640,7 +638,7 @@ export class UI {
     }
   }
 
-  toast(text, offerInputStatus = false) {
+  toast(text) {
     const host = this.$('toasts');
     const old = this.toasts.get(text);
     if (old) {
@@ -653,17 +651,6 @@ export class UI {
     el.className = 'toast';
     el.setAttribute('role', 'status');
     el.textContent = text;
-    if (offerInputStatus && !this.$('btn-input-limits').hidden) {
-      const button = this.doc.createElement('button');
-      button.type = 'button';
-      button.textContent = this.t('input.recovery');
-      button.addEventListener('click', () => {
-        this.dropToast(text);
-        const status = this.$('btn-input-limits');
-        if (!status.hidden) status.click();
-      });
-      el.append(' ', button);
-    }
     host.appendChild(el);
     this.toasts.set(text, { el, timer: setTimeout(() => this.dropToast(text), TOAST_MS) });
   }
@@ -840,7 +827,7 @@ export class UI {
     if (['pointer', 'wheel', 'key', 'text'].includes(m.kind) &&
         (m.why === 'background_focus_changed' || m.why === 'background_profile_off')) {
       this.toast(this.t(m.why === 'background_focus_changed' ? 'input.notice_focus' : 'input.notice_profile',
-        { types: this.t('input.' + m.kind) }), true);
+        { types: this.t('input.' + m.kind) }));
       return;
     }
     const own = `note.${m.kind}_${m.why}`; // a reason that reads differently for this kind (clip + rate)
