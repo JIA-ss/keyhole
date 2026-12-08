@@ -82,7 +82,7 @@ public struct ResolvedKey: Sendable, Equatable {
 /// and gate D (the backend, watched by the side-effect monitor).
 ///
 /// With `--view-only` no router is constructed at all.
-public final class InputRouter: InputSink, @unchecked Sendable {
+public final class InputRouter: InputSink, WindowGestureSink, @unchecked Sendable {
     public struct Options: Sendable {
         public var keyPolicy: KeyPolicyOptions
         public var pointer: PointerOptions
@@ -586,11 +586,12 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         guard let display = WindowTracker.display(holding: [live.rect], displays: snapshot.displays),
               let requested = MatchedWindow.size(width: width, height: height, from: live.rect, on: display)
         else { return .windowSizeUnavailable }
-        guard let applied = panelGuard.resizeMainWindow(pid: pid, id: id, expected: live.rect.size, requested: requested,
+        guard let applied = panelGuard.resizeWindow(pid: pid, id: id, lookup: .focusedMain, expected: live.rect, requested: requested,
             authorized: { self.jobs.epoch == epoch && InputGate.refusal(self.gateState) == nil &&
                 environment.targetGroup?.mainPid == pid && ProcessStamp.of(pid) == stamp }) else { return .windowSizeUnavailable }
         if applied != live.rect.size {
-            matchedWindow = MatchedWindow(pid: pid, process: stamp, id: id, original: live.rect.size, applied: applied)
+            matchedWindow = MatchedWindow(pid: pid, process: stamp, id: id, origin: live.rect.origin,
+                                          original: live.rect.size, applied: applied)
             environment.forceRefresh()
         }
         return nil
@@ -606,7 +607,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         guard let receipt = matchedWindow else { return nil }
         defer { matchedWindow = nil }
         guard stillMatches(receipt), let panelGuard,
-              panelGuard.resizeMainWindow(pid: receipt.pid, id: receipt.id, expected: receipt.applied,
+              panelGuard.resizeWindow(pid: receipt.pid, id: receipt.id, lookup: .recordedWindow,
+                expected: CGRect(origin: receipt.origin, size: receipt.applied),
                 requested: receipt.original, authorized: { InputGate.refusal(self.gateState) == nil &&
                     self.environment?.targetGroup?.mainPid == receipt.pid && ProcessStamp.of(receipt.pid) == receipt.process }) == receipt.original
         else { return .windowSizeUnavailable }
@@ -849,6 +851,53 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     // MARK: Pointer
+
+    // Preview geometry belongs to the one captured window. Never look up a child g in the
+    // main pipeline (the two picture histories have independent geometry IDs).
+    func performPreviewGesture(_ gesture: PreviewGesture, in window: PreviewWindow, picture: CGRect,
+        x: Double, y: Double, authorized: @escaping () -> Bool, completion: @escaping (NoteReason?) -> Void) {
+        let epoch = jobs.epoch
+        let submitted = clock.monotonic()
+        queue.async {
+            func admission() -> NoteReason? {
+                guard authorized(), self.jobs.epoch == epoch else { return .notController }
+                if let why = InputGate.refusal(self.gateState) { return why }
+                guard self.clock.monotonic() - submitted < 1 else { return .staleGeom }
+                guard self.shared.value.mode == .background, !self.grab.isActive, self.keys.isEmpty else { return .busy }
+                return nil
+            }
+            if let why = admission() { completion(why); return }
+            guard let backend = self.background as? PreviewGesturePosting,
+                  let environment = self.environment, let guarder = self.panelGuard, guarder.isAvailable,
+                  !self.options.unsafeNoPanelGuard, environment.targetGroup?.mainPid == window.pid,
+                  x.isFinite, y.isFinite, (0..<1).contains(x), (0..<1).contains(y) else {
+                completion(.blockedWindow); return
+            }
+            let local = CGPoint(x: x * picture.width, y: y * picture.height)
+            let point = CGPoint(x: picture.minX + local.x, y: picture.minY + local.y)
+            func topWindow() -> WindowRect? {
+                guard let top = environment.snapshotNow().all.first(where: {
+                    $0.layer >= 0 && WindowRules.isEligible(rect: $0.rect, alpha: $0.alpha) && $0.contains(point)
+                }), top.id == window.id, top.pid == window.pid, top.rect == picture,
+                   top.layer == 0, top.cls == .standard else { return nil }
+                return top
+            }
+            let pointer = ResolvedPointer(pid: window.pid, windowId: window.id, windowRect: picture,
+                                          global: point, local: local, windowClass: .standard)
+            let kind: ActionKind
+            switch gesture {
+            case .wheel: kind = .wheel
+            case .click: kind = .pointer
+            }
+            completion(self.attempt(kind) {
+                try backend.postPreview(gesture, at: pointer, check: {
+                    guard let top = topWindow(), guarder.classifyPointer(top, at: point) == .standard,
+                          topWindow() != nil else { return .blockedWindow }
+                    return admission()
+                })
+            })
+        }
+    }
 
     /// Server-side mapping of design 6.5 for a button down: the geometry the user saw, a fresh
     /// window list, a live classification of the window, then the re-anchoring rule.

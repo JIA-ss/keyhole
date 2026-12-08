@@ -143,7 +143,8 @@ class App {
       return;
     }
     this.measure();
-    this.input.attach();
+    this.input.attach({ pointerOnly: this.preview });
+    if (this.preview) this.ime.readOnly = true;
     this.transfer.attach();
     this.wireUi();
     win.addEventListener('resize', () => {
@@ -169,6 +170,7 @@ class App {
     const ui = this.ui;
     ui.on('btn-fit', () => this.applyLayout(this.layout.fit()));
     ui.on('btn-windows', () => this.send(msg.act('windows')));
+    ui.on('btn-preview-pointer', () => this.send(msg.act('windowPointer')));
     ui.on('btn-window-size', () => {
       if (!inputAllowed(this.hello, this.state, this.isController) || this.state.target !== 'visible' ||
           typeof this.state.windowMatched !== 'boolean') return;
@@ -467,19 +469,27 @@ class App {
     if (this.pip && (state?.session !== 'ok' || state.target !== 'visible' || state.capture !== 'running')) this.pip.window.close();
     const allowed = inputAllowed(hello, state, isController);
     this.canvas.style.cursor = targetCursor(state, allowed && !this.win.document.hidden);
-    this.input.setEnabled(allowed);
+    this.input.setEnabled(allowed || (this.preview && state?.previewPointer === true));
     this.transfer.setControl({ controller: live && isController && !viewOnly, allowed });
-    ui.setRole(!live ? null : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
+    const previewPointer = this.preview && state?.previewPointer === true;
+    ui.setRole(!live ? null : previewPointer ? 'pointer' : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
     ui.setQuality(live && isController && !viewOnly ? state.quality : null);
     ui.setWindowSize(allowed && state.target === 'visible' ? state.windowMatched : null, this.player.currentGeomId !== null);
     ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
     const caps = (hello && hello.caps) || {};
     const windowButton = ui.$('btn-windows');
+    const pointerButton = ui.$('btn-preview-pointer');
+    if (pointerButton) {
+      pointerButton.hidden = !(this.preview && caps.previewPointer && typeof state?.previewPointer === 'boolean');
+      pointerButton.textContent = ui.t(state?.previewPointer ? 'preview.pointerOff' : 'preview.pointerOn');
+      pointerButton.setAttribute('aria-pressed', String(state?.previewPointer === true));
+    }
     if (windowButton) windowButton.hidden = !(live && isController && caps.windows && this.win.location.protocol === 'https:');
     if (!isController && ui.$('dlg-windows')?.open) ui.$('dlg-windows').close();
     ui.setPasteButton(live && caps.paste && isController ? this.pasteMode : null);
     ui.setModeButton(live && caps.takeover && isController ? (state.mode === 'takeover' ? 'takeover' : 'background') : null);
-    ui.setBanners(bannersFor(hello, state, { isController, masked: this.masked && live, jpegFallback: this.jpegFallback }));
+    const banners = bannersFor(hello, state, { isController, masked: this.masked && live, jpegFallback: this.jpegFallback });
+    ui.setBanners(previewPointer ? banners.filter(b => b.id !== 'input') : banners);
   }
 
   offerWindows(items) {

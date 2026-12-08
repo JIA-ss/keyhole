@@ -292,7 +292,8 @@ export class InputController {
     this.dirty = false;
   }
 
-  attach() {
+  attach({ pointerOnly = false } = {}) {
+    this.pointerOnly = pointerOnly;
     const c = this.canvas;
     const i = this.ime;
     const w = this.win;
@@ -312,13 +313,15 @@ export class InputController {
     on(c, 'wheel', (e) => this.onWheel(e), { passive: false });
     on(this.surface, 'scroll', () => this.positionIme(), { passive: true });
 
-    on(i, 'keydown', (e) => this.onKeyDown(e));
-    on(i, 'keyup', (e) => this.onKeyUp(e));
-    on(i, 'compositionstart', () => this.onCompositionStart());
-    on(i, 'compositionupdate', () => this.sizeIme());
-    on(i, 'compositionend', (e) => this.onCompositionEnd(e));
-    on(i, 'input', (e) => this.onInput(e));
-    on(i, 'paste', (e) => this.onPaste(e));
+    if (!pointerOnly) {
+      on(i, 'keydown', (e) => this.onKeyDown(e));
+      on(i, 'keyup', (e) => this.onKeyUp(e));
+      on(i, 'compositionstart', () => this.onCompositionStart());
+      on(i, 'compositionupdate', () => this.sizeIme());
+      on(i, 'compositionend', (e) => this.onCompositionEnd(e));
+      on(i, 'input', (e) => this.onInput(e));
+      on(i, 'paste', (e) => this.onPaste(e));
+    }
     on(i, 'blur', () => this.releaseAll());
     on(w, 'blur', () => this.releaseAll());
     on(w, 'pagehide', () => this.releaseAll());
@@ -371,7 +374,7 @@ export class InputController {
   // Blur, hidden page, unload: finish a held button, forget held keys, ask the server to release.
   // Without `force`, nothing is sent when no input went out since the previous release.
   releaseAll(force = false) {
-    if (this.grab) this.endGrab(null);
+    if (this.grab && !this.pointerOnly) this.endGrab(null);
     this.dropLocalState();
     if (this.enabled && (force || this.dirty)) this.send(msg.act('release'));
     this.dirty = false;
@@ -441,6 +444,7 @@ export class InputController {
     const point = samePoint ? previous : { g, x: nx, y: ny, screenX, screenY };
     this.lastDownPoint = point;
     this.grab = { pointerId: ev.pointerId, button: ev.button, mask: ev.button === 0 ? 1 : 2, point, n, mods };
+    if (this.pointerOnly) this.grab.start = { screenX, screenY };
     this.pendingMove = null;
     const stage = this.stage;
     if (!samePoint) this.imeAnchor = { x: stage.ox + nx * stage.w, y: stage.oy + ny * stage.h };
@@ -469,6 +473,11 @@ export class InputController {
     const grab = this.grab;
     if (grab) {
       if (ev.pointerId !== grab.pointerId) return;
+      if (grab.start && (Math.abs((ev.screenX ?? ev.clientX) - grab.start.screenX) > 4 ||
+                         Math.abs((ev.screenY ?? ev.clientY) - grab.start.screenY) > 4)) {
+        this.releaseAll(true);
+        return;
+      }
       if ((ev.buttons & grab.mask) === 0) {
         this.endGrab(ev); // released while another button stayed down: no pointerup arrives
         return;
@@ -499,6 +508,7 @@ export class InputController {
 
   onPointerLost(ev) {
     if (!this.grab || ev.pointerId !== this.grab.pointerId) return;
+    if (this.pointerOnly) { this.releaseAll(true); return; }
     this.endGrab(null); // synthetic up at the last known position
   }
 

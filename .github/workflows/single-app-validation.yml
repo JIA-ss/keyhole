@@ -15,6 +15,8 @@ jobs:
       - run: swift --version
       - run: bash scripts/gen-web-assets.sh --check
       - run: swift test --jobs 3
+      - run: node --test e2e/server.test.mjs
+      - run: KEYHOLE_INPUT=1 node --test e2e/window-preview.test.mjs
   release:
     runs-on: macos-26
     timeout-minutes: 30

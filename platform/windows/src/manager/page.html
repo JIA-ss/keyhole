@@ -14,7 +14,10 @@
       <div class="heading"><h1>应用连接</h1><button class="primary" id="add" disabled>＋ 添加应用</button></div>
     </header>
     <div id="notice" role="alert" hidden></div>
+    <input id="connection-filter" type="search" aria-label="按名称或域名筛选连接"
+           placeholder="按名称或域名筛选连接" autocomplete="off" spellcheck="false" hidden>
     <div id="list" role="list" aria-label="应用连接"></div>
+    <p class="empty" id="no-matches" role="status" hidden>没有匹配的连接。试试其他名称或域名。</p>
     <div class="empty" id="empty" hidden><h2>添加第一个应用</h2><p>填写 Mac 上的 Keyhole 服务地址，即可从这里打开远端应用。</p></div>
   </main>
   <dialog id="editor" aria-labelledby="editor-title">

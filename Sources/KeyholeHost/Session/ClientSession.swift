@@ -70,8 +70,20 @@ public final class ClientSession {
     var previewOwner: ControllerRef?
     var previewPending = false
     var previewRevision: UInt64 = 0
+    var lastPreviewDigest: Data?
+    var previewNextPoll: TimeInterval = 0
+    var previewPollInterval: TimeInterval = 0.25
+
+    func wakePreview() {
+        previewPollInterval = 0.25
+        previewNextPoll = 0
+    }
     var previewGeom: UInt32 = 0
     var lastPreviewSize: CGSize?
+    var previewRect: CGRect?
+    var previewPermit: Locked<Bool>?
+    var previewDown: (button: ClientMessage.Button, at: TimeInterval)?
+    var previewGesturePending = false
     var listingPreviews = false
     var lastPreviewList = -Double.infinity
     /// `ackDelay.samples` at the last rate-adaptation step this client led.

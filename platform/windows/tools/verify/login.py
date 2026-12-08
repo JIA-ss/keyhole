@@ -138,13 +138,14 @@ class Endpoint(ThreadingHTTPServer):
 
 
 class Page:
-    def __init__(self, data):
+    def __init__(self, data, url=None):
         port_file = wait(lambda: next(data.rglob("DevToolsActivePort"), None), "isolated debugger")
         port = wait(lambda: int(port_file.read_text().splitlines()[0]), "debugger port")
 
         def target():
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
-                return next((p["webSocketDebuggerUrl"] for p in json.load(response) if p["type"] == "page"), None)
+                return next((p["webSocketDebuggerUrl"] for p in json.load(response)
+                             if p["type"] == "page" and (url is None or p["url"] == url)), None)
 
         self.socket = websocket.create_connection(wait(target, "fixture target"), suppress_origin=True, timeout=2)
         self.serial = 0
@@ -209,6 +210,22 @@ def test_session(exe, case, base, endpoint, other, trusted, pin):
         assert endpoint.gets.count("/login") == 1 and len(endpoint.posts) == 1, "Repeated automatic sign-in"
         assert "/other" not in endpoint.gets and not other.gets and not other.posts, "Unapproved redirect reached server"
         if case == "success":
+            from borderless import window
+            import win32gui
+            ticket = uuid.uuid4().hex
+            page.send("Runtime.evaluate", {"expression":
+                "dispatchEvent(new CustomEvent('keyhole-open-window',{cancelable:true,detail:{token:"
+                + json.dumps(ticket) + "}}))"})
+            child = wait(lambda: window(process.pid, profile["name"] + " · 独立预览"), "separate preview HWND")
+            preview = Page(local / "Profiles" / browser_id, origin + "/#window=" + ticket)
+            try:
+                wait(lambda: preview.title() == "welcome", "preview using the authenticated parent cookie")
+                assert len(endpoint.posts) == 1 and all(ticket not in path for path in endpoint.gets)
+                page.send("Runtime.evaluate", {"expression": "dispatchEvent(new Event('keyhole-close-windows'))"})
+                wait(lambda: not win32gui.IsWindow(child), "preview closed with its owner scope")
+                assert page.title() == "welcome"
+            finally:
+                preview.socket.close()
             # The browser reconnect tests check which close/status pairs emit the renewal event.
             # Exercise its WebView2 consumer and inspect every real HTTPS form submission.
             renew = {"expression": "dispatchEvent(new Event('keyhole-session-renew', {cancelable:true}))"}

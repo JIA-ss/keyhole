@@ -677,7 +677,9 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         case "step":
             canvas?.tick += max(1, Int(number(parts, 1) ?? 1))
         case "second":
-            if parts.count > 1, parts[1] == "on" || parts[1] == "covered" {
+            if parts.count > 1, parts[1] == "front" {
+                second?.orderFrontRegardless()
+            } else if parts.count > 1, parts[1] == "on" || parts[1] == "covered" {
                 let base = cgRect(window.frame)
                 let frame = CGRect(x: number(parts, 2) ?? base.maxX + 40, y: number(parts, 3) ?? base.minY + 40,
                                    width: number(parts, 4) ?? 240, height: number(parts, 5) ?? 160)

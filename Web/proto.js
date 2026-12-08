@@ -281,7 +281,7 @@ export const msg = Object.freeze({
     return { t: 'text', s };
   },
   act(a) {
-    if (a !== 'release' && a !== 'restore' && a !== 'windows') throw new ProtoError('bad_field', 'a');
+    if (!['release', 'restore', 'windows', 'windowPointer'].includes(a)) throw new ProtoError('bad_field', 'a');
     return { t: 'act', a };
   },
   ctl(a) {

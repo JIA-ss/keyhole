@@ -1,0 +1,103 @@
+// The secondary window is fully behind the same app's main window. Its purple pixels are
+// absent from the ordinary stream and must still be present in the independent preview.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { countColour, decodeJpeg, findTool, sleep } from './lib/capture.mjs';
+import { findFixture, startFixture } from './lib/fixture.mjs';
+import { inputGate } from './lib/inputgate.mjs';
+import { startProxy } from './lib/proxy.mjs';
+import { frameHeader, freePort, PASSWORD, startServer } from './lib/server.mjs';
+import { wsConnect } from './lib/wsclient.mjs';
+
+const skip = await inputGate() || (!findTool('ffmpeg') && 'requires ffmpeg');
+test('an obscured standard window has independent pixels and only receives an explicitly enabled visible gesture', { skip, timeout: 55000 }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'keyhole-preview-'));
+  const cleanup = [() => rm(dir, { recursive: true, force: true })];
+  try {
+    const contents = path.join(dir, 'Fixture.app', 'Contents');
+    const executable = path.join(contents, 'MacOS', 'KeyholeFixture');
+    await mkdir(path.dirname(executable), { recursive: true });
+    await copyFile(findFixture(), executable);
+    await writeFile(path.join(contents, 'Info.plist'), '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>KeyholeFixture</string>' +
+      '<key>CFBundleIdentifier</key><string>dev.keyhole.window-preview-fixture</string>' +
+      '<key>CFBundleName</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', path.dirname(contents)], { stdio: 'ignore' });
+    const eventLog = path.join(dir, 'events.jsonl');
+    const fixture = await startFixture({ executable, frame: [100, 100, 640, 480], lifetime: 70, log: eventLog });
+    cleanup.push(() => fixture.stop());
+    const secondary = (await fixture.cmd('second covered 200 200 240 120')).second.window;
+    const port = await freePort();
+    const proxy = await startProxy({ targetPort: port, proto: 'https' });
+    cleanup.push(() => proxy.close());
+    const server = await startServer({ port, testHooks: false, testPattern: false, target: `pid:${fixture.pid}`,
+      args: ['--behind-proxy', '--allowed-host', `127.0.0.1:${proxy.port}`] });
+    cleanup.push(() => server.stop());
+    const origin = `https://127.0.0.1:${proxy.port}`;
+    const login = await fetch(proxy.origin + '/login', { method: 'POST', redirect: 'manual',
+      headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'password=' + encodeURIComponent(PASSWORD) });
+    const cookie = login.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
+    const connect = async token => {
+      const ws = await wsConnect({ port: proxy.port, origin, cookie });
+      cleanup.push(() => ws.destroy());
+      assert.equal(ws.status, 101);
+      ws.send({ t: 'hello', v: 1, role: token ? 'view' : 'control', codec: 'jpeg', vw: 960, vh: 640, dpr: 1,
+        ...(token ? { windowToken: token } : {}) });
+      return ws;
+    };
+    const picture = async ws => {
+      const config = await ws.nextJson('config', 10000);
+      const frame = frameHeader((await ws.next(m => m.binary, 10000)).binary);
+      ws.send({ t: 'ack', seq: frame.seq });
+      return decodeJpeg(frame.payload, config.w, config.h);
+    };
+    const parent = await connect();
+    assert.equal((await parent.nextJson('hello')).role, 'control');
+    const main = await picture(parent);
+    const purple = [128, 0, 255];
+    assert.ok(countColour(main, purple) < main.width * main.height * 0.01, 'secondary window must actually be covered');
+    let offer;
+    for (let attempt = 0; attempt < 5 && !offer; attempt++) {
+      parent.send({ t: 'act', a: 'windows' });
+      offer = (await parent.nextJson('windows')).items.find(i => i.w === 240);
+      if (!offer) await sleep(1100);
+    }
+    assert.ok(offer, 'macOS must identify the covered 240 pt standard window');
+    const child = await connect(offer.token);
+    assert.equal((await child.nextJson('hello')).caps.windowPreview, true);
+    const independent = await picture(child);
+    assert.ok(countColour(independent, purple) > independent.width * independent.height * 0.65);
+    const g = (await child.nextJson('geom')).g;
+    child.send({ t: 'act', a: 'windowPointer' });
+    await child.next(m => m.text && JSON.parse(m.text).t === 'state' && JSON.parse(m.text).previewPointer === true);
+    const click = () => {
+      for (const down of [true, false]) child.send({ t: 'b', btn: 0, n: 1, down, g, x: 0.5, y: 0.5, mods: 0 });
+    };
+    const fixtureEvents = async () => (await readFile(eventLog, 'utf8')).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    const beforeCovered = (await fixtureEvents()).length;
+    click();
+    assert.equal((await child.nextJson('note')).why, 'blocked_window');
+    assert.equal((await fixtureEvents()).slice(beforeCovered).filter(e => e.type === 'leftMouseDown').length, 0);
+    await fixture.cmd('second front');
+    click();
+    const received = async type => {
+      for (let tries = 0; tries < 40; tries++) {
+        if ((await fixtureEvents()).slice(beforeCovered).some(e => e.type === type && e.window === secondary)) return;
+        await sleep(100);
+      }
+      assert.fail('fixture secondary window did not receive ' + type);
+    };
+    await received('leftMouseDown');
+    await received('leftMouseUp');
+    child.send({ t: 'w', g, x: 0.5, y: 0.5, dx: 0, dy: 30, mods: 0 });
+    await received('scrollWheel');
+    await fixture.cmd('second off');
+    await child.next(m => m.close, 5000);
+  } finally {
+    for (const release of cleanup.reverse()) await release();
+  }
+});

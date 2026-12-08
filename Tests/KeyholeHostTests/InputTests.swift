@@ -86,7 +86,7 @@ final class FakeGuard: PanelGuarding {
     var focus: (cls: WindowClass, windowId: UInt32?) = (.standard, 7)
     var classified: [UInt32] = []
     var onPointerClassification: ((WindowRect, CGPoint) -> Void)?
-    var onResize: ((pid_t, UInt32, CGSize, CGSize) -> CGSize?)?
+    var onResize: ((pid_t, UInt32, CGRect, CGSize) -> CGSize?)?
     var unminimized: [pid_t] = []
 
     func classifyNow(windowId: UInt32, pid: pid_t) -> WindowClass {
@@ -99,9 +99,11 @@ final class FakeGuard: PanelGuarding {
     }
     func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?) { focus }
     func unminimize(pid: pid_t) { unminimized.append(pid) }
-    func resizeMainWindow(pid: pid_t, id: UInt32, expected: CGSize, requested: CGSize,
-                          authorized: () -> Bool) -> CGSize? {
-        authorized() ? onResize?(pid, id, expected, requested) : nil
+    func resizeWindow(pid: pid_t, id: UInt32, lookup: WindowResizeLookup, expected: CGRect, requested: CGSize,
+                      authorized: () -> Bool) -> CGSize? {
+        guard authorized(), (classes[id] ?? .standard) == .standard else { return nil }
+        if lookup == .focusedMain, focus.cls != .standard || focus.windowId != id { return nil }
+        return onResize?(pid, id, expected, requested)
     }
 }
 
@@ -409,6 +411,17 @@ final class BackgroundBackendTests: XCTestCase {
         // 15 ms after the primer, and the up at least 28 ms after the down.
         XCTAssertEqual(sleeps(), [0.015, 0.028])
         XCTAssertEqual(backend.id, .bgSkyLight)
+    }
+
+    func testScopedChromiumClickNeverPrimesOutsideTheWindowOrChangesFocus() throws {
+        let (backend, poster, _, sleeps) = make(.init(recipe: .chromium, primer: true))
+        XCTAssertThrowsError(try backend.postPreview(.click(count: 1), at: pointer, check: { .notController }))
+        XCTAssertTrue(poster.entries.isEmpty)
+        try backend.postPreview(.click(count: 1), at: pointer, check: { nil })
+        XCTAssertEqual(poster.entries.count, 2)
+        XCTAssertEqual(poster.events.map(\.kind), [.mouseDown, .mouseUp])
+        XCTAssertTrue(poster.events.allSatisfy { $0.pid == 500 && $0.windowId == 7 && $0.local == pointer.local })
+        XCTAssertEqual(sleeps(), [BackgroundBackend.clickGap])
     }
 
     func testAnUpThatComesLateIsNotDelayed() throws {

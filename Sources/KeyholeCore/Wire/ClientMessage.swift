@@ -38,6 +38,7 @@ public enum ActAction: String, Sendable, Equatable, CaseIterable {
     /// Unhide / un-minimise the target.
     case restore
     case windows
+    case windowPointer
 }
 
 /// `ctl.a`

@@ -202,6 +202,7 @@ public final class Hub: FrameSourceDelegate {
     public func detached(_ client: ClientSession, code: UInt16) {
         guard clients[client.id] === client else { return }
         clients[client.id] = nil
+        client.previewPermit?.set(false)
         client.closing = true
         if client.hello != nil {
             audit.record(.wsClose(logId: client.session.logId, code: code))
@@ -553,7 +554,12 @@ public final class Hub: FrameSourceDelegate {
             upload: refused == nil && config.allowUpload && transfer != nil)
         caps.windows = client.preview == nil && client.requestClass == .proxiedHTTPS &&
             (source as? WindowPreviewProviding)?.supportsWindowPreviews == true
-        if client.preview != nil { caps = ServerMessage.Caps(); caps.windowPreview = true; client.codec = .jpeg }
+        if client.preview != nil {
+            caps = ServerMessage.Caps()
+            caps.windowPreview = true
+            caps.previewPointer = sink is WindowGestureSink && inputRefused(for: client.requestClass) == nil
+            client.codec = .jpeg
+        }
         client.send(.hello(ServerMessage.Hello(
             role: role, target: target, conn: client.requestClass.connectionKind, caps: caps,
             limits: ServerMessage.Limits(maxFps: config.maxFps, maxKbps: config.maxKbps, maxScale: config.maxScale,
@@ -778,6 +784,8 @@ public final class Hub: FrameSourceDelegate {
         switch action {
         case .windows:
             listPreviewWindows(for: client, now: now)
+        case .windowPointer:
+            note(client, kind: .control, why: .viewOnly, now: now)
         case .release:
             // Sent by every page on blur and when hidden; only the controller's has an effect.
             if controller == client.id { sink?.flush(.released) }
@@ -870,7 +878,17 @@ public final class Hub: FrameSourceDelegate {
         for client in clients.values where client.isActive {
             var state = stateMessage(requestClass: client.requestClass, controller: controllerStatus(for: client))
             if cursorShape != nil && cursorAllowed(client) { state.cursor = cursorShape }
-            if client.preview != nil { state.input = .viewOnly; state.hover = false; state.capture = .running }
+            if client.preview != nil {
+                let canOperate = state.session == .ok && state.target == .visible && state.input == .on &&
+                    state.mode == .background && !client.paused && sink is WindowGestureSink
+                if !canOperate { revokePreviewPointer(client) }
+                state.previewPointer = canOperate ? client.previewPermit?.value ?? false : nil
+                state.input = .viewOnly
+                state.cursor = nil
+                state.windowMatched = nil
+                state.hover = false
+                state.capture = client.paused ? .paused : .running
+            }
             if client.lastState != state {
                 client.lastState = state
                 client.send(.state(state))
@@ -972,12 +990,67 @@ public final class Hub: FrameSourceDelegate {
             if let paused = params.paused, client.paused != paused {
                 client.paused = paused
                 client.previewRevision &+= 1
+                client.lastPreviewDigest = nil
+                client.wakePreview()
+                if paused { revokePreviewPointer(client) }
+                broadcastState()
             }
+        case .act(.windowPointer):
+            guard let provider = source as? WindowPreviewProviding, let w = client.preview, provider.previewStillAllowed(w),
+                  client.previewOwner == controllerRef, sink is WindowGestureSink, sink?.status.state == .on,
+                  sink?.status.mode == .background, !client.paused, client.previewRect != nil else {
+                note(client, kind: .control, why: .viewOnly, now: now); return
+            }
+            if client.previewPermit != nil { revokePreviewPointer(client) } else { client.previewPermit = Locked(true) }
+            broadcastState()
+        case .b(let b):
+            guard client.previewPermit?.value == true, !client.paused, b.btn == 0, b.mods.isEmpty,
+                  b.g == client.previewGeom, let rect = client.previewRect else {
+                client.previewDown = nil; return
+            }
+            if b.down { client.previewDown = (b, now); return }
+            let down = client.previewDown
+            client.previewDown = nil
+            guard let down, down.button.g == b.g, now - down.at <= 1,
+                  abs(b.x - down.button.x) * rect.width <= 4, abs(b.y - down.button.y) * rect.height <= 4 else { return }
+            submitPreview(.click(count: min(3, max(1, down.button.n))), x: down.button.x, y: down.button.y, from: client, now: now)
+        case .w(let w):
+            guard w.g == client.previewGeom, w.mods.isEmpty, client.previewDown == nil else { return }
+            submitPreview(.wheel(dx: InputRouter.cgWheel(w.dx), dy: InputRouter.cgWheel(w.dy)),
+                          x: w.x, y: w.y, from: client, now: now)
         case .ping(let c): client.send(.pong(c: c, s: clock.monotonicMs()))
         case .ack(let seq):
             if case .failure = client.acks.ack(seq) { handleUnparsed(.badField("seq"), from: client, now: now) }
-        case .idr, .ua, .act(.release): break
+        case .act(.release): client.previewDown = nil
+        case .idr, .ua, .m: break
         default: note(client, kind: Hub.noteKind(of: message), why: .viewOnly, now: now)
+        }
+    }
+
+    private func revokePreviewPointer(_ client: ClientSession) {
+        client.previewPermit?.set(false)
+        client.previewPermit = nil
+        client.previewDown = nil
+    }
+
+    private func submitPreview(_ gesture: PreviewGesture, x: Double, y: Double, from client: ClientSession, now: TimeInterval) {
+        guard let permit = client.previewPermit, permit.value, !client.paused, client.previewOwner == controllerRef,
+              let window = client.preview, let picture = client.previewRect, let router = sink as? WindowGestureSink,
+              let provider = source as? WindowPreviewProviding, provider.previewStillAllowed(window),
+              auth.sessions.isLive(id: client.session.id, now: now) else {
+            note(client, kind: .pointer, why: .viewOnly, now: now); return
+        }
+        guard !client.previewGesturePending else { note(client, kind: .pointer, why: .busy, now: now); return }
+        client.previewGesturePending = true
+        auth.sessions.userActivity(id: client.session.id, now: now)
+        router.performPreviewGesture(gesture, in: window, picture: picture, x: x, y: y,
+            authorized: { permit.value && provider.previewStillAllowed(window) }) { [weak self, weak client] why in
+            self?.queue.async { [weak self, weak client] in
+                guard let self, let client, client.isActive else { return }
+                client.previewGesturePending = false
+                if let why { self.note(client, kind: .pointer, why: why, now: self.clock.monotonic()) }
+                else { client.wakePreview() }
+            }
         }
     }
 
@@ -987,25 +1060,48 @@ public final class Hub: FrameSourceDelegate {
             close(client, code: WSCloseCode.policyViolation, reason: "preview ended")
             return
         }
-        guard !client.paused, !client.previewPending, client.acks.unacked < WireLimits.jpegAckWindow,
+        guard !client.paused, !client.previewPending, now >= client.previewNextPoll, client.acks.unacked < WireLimits.jpegAckWindow,
               (client.transport?.pendingBytes ?? Int.max) <= WireLimits.h264MaxPendingBytes else { return }
         client.previewPending = true
         let revision = client.previewRevision
-        provider.previewPicture(window, maxEdge: client.jpegSizeCap(maxEdge: config.jpegMaxEdge)) { [weak self, weak client] picture in
+        provider.previewPicture(window, maxEdge: client.jpegSizeCap(maxEdge: config.jpegMaxEdge)) { [weak self, weak client] result in
             self?.queue.async { [weak self, weak client] in
                 guard let self, let client, client.isActive, self.clients[client.id] === client else { return }
                 client.previewPending = false
                 guard client.previewRevision == revision, !client.paused else { return }
-                guard let picture, client.previewOwner == self.controllerRef, provider.previewStillAllowed(window),
+                guard client.previewOwner == self.controllerRef, provider.previewStillAllowed(window),
                       self.auth.sessions.isLive(id: client.session.id, now: self.clock.monotonic()) else {
                     self.close(client, code: WSCloseCode.policyViolation, reason: "preview ended")
                     return
                 }
-                let size = CGSize(width: picture.width, height: picture.height)
-                if client.lastPreviewSize != size { client.previewGeom &+= 1; client.lastPreviewSize = size }
-                self.deliver(EncodedFrame(format: .jpeg(width: picture.width, height: picture.height), flags: .key,
+                let picture: PreviewPicture
+                switch result {
+                case .picture(let captured):
+                    picture = captured
+                case .retryGeometry:
+                    // Keep the window open during a resize; clicks need a new, stable picture.
+                    client.previewRect = nil
+                    client.previewDown = nil
+                    client.previewNextPoll = self.clock.monotonic() + 0.25
+                    return
+                case .ended:
+                    self.close(client, code: WSCloseCode.policyViolation, reason: "preview ended")
+                    return
+                }
+                let size = CGSize(width: picture.jpeg.width, height: picture.jpeg.height)
+                let moved = client.lastPreviewSize != size || client.previewRect != picture.rect
+                let unchanged = !moved && picture.digest == client.lastPreviewDigest
+                client.previewPollInterval = unchanged ? min(1, client.previewPollInterval * 2) : 0.25
+                client.previewNextPoll = self.clock.monotonic() + client.previewPollInterval
+                guard !unchanged else { return }
+                if moved {
+                    client.previewGeom &+= 1; client.lastPreviewSize = size; client.previewRect = picture.rect
+                }
+                let before = client.seq
+                self.deliver(EncodedFrame(format: .jpeg(width: picture.jpeg.width, height: picture.jpeg.height), flags: .key,
                     captureTsMs: now * 1000, geometry: FrameGeometry(id: client.previewGeom, stageOrigin: .zero,
-                    stageSize: size, k: 1), payload: picture.data), to: client)
+                    stageSize: picture.rect.size, k: size.width / picture.rect.width), payload: picture.jpeg.data), to: client)
+                client.lastPreviewDigest = client.seq == before ? nil : picture.digest
             }
         }
     }

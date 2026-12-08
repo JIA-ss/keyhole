@@ -6,12 +6,13 @@ struct MatchedWindow: Equatable {
     let pid: pid_t
     let process: ProcessStamp
     let id: UInt32
+    let origin: CGPoint
     let original: CGSize
     let applied: CGSize
 
     func stillMatches(_ window: WindowRect?, pid currentPID: pid_t?, process currentStamp: ProcessStamp?) -> Bool {
         currentPID == pid && currentStamp == process && window?.pid == pid && window?.id == id
-            && window?.cls == .standard && window?.rect.size == applied
+            && window?.cls == .standard && window?.rect.origin == origin && window?.rect.size == applied
     }
 
     /// Keep the window on its current display without moving its top-left corner.
