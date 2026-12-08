@@ -12,13 +12,20 @@ public struct InputSinkStatus: Sendable, Equatable {
     /// `caps.hover` and `caps.drag`.
     public var hover: Bool
     public var drag: Bool
+    public var windowMatched: Bool?
+    public var windowFollowing: Bool
+    public var backgroundInputOff: [String: NoteReason] = [:]
+    public var takeoverOff: NoteReason?
 
-    public init(permitted: Bool, state: InputState, mode: InputMode = .background, hover: Bool = false, drag: Bool = false) {
+    public init(permitted: Bool, state: InputState, mode: InputMode = .background, hover: Bool = false, drag: Bool = false,
+                windowMatched: Bool? = nil, windowFollowing: Bool = false) {
         self.permitted = permitted
         self.state = state
         self.mode = mode
         self.hover = hover
         self.drag = drag
+        self.windowMatched = windowMatched
+        self.windowFollowing = windowFollowing
     }
 }
 
@@ -59,13 +66,26 @@ public protocol InputSink: AnyObject {
     func restore() -> NoteReason?
     /// `set.mode`. Returns the reason when the mode is refused.
     func setMode(_ mode: InputMode) -> NoteReason?
+    func resizeWindow(_ request: WindowResizeRequest, completion: @escaping (NoteReason?) -> Void)
+    func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void)
     /// A `paste` message that passed gate A (docs/transfer.md T6.2). `completion` is called exactly
     /// once, on any queue: `nil` when the uploads were on the pasteboard and both events of the
     /// Cmd+V were delivered, the reason otherwise.
     func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void)
 }
 
+/// Notes emitted after dispatch carry the originating input generation across the input and net queues.
+public protocol ScopedInputNotes: AnyObject {
+    var inputEpoch: UInt64 { get }
+    var onScopedNote: ((UInt64, NoteKind, NoteReason) -> Void)? { get set }
+}
+
 extension InputSink {
+    public func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void) { completion(nil) }
+    public func resizeWindow(_ request: WindowResizeRequest, completion: @escaping (NoteReason?) -> Void) {
+        completion(.windowSizeUnavailable)
+    }
+
     public func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void) {
         completion(.noPermission)
     }

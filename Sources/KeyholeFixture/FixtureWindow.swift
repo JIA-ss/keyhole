@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 /// Colours and layout of the fixture's main window. Everything is in points relative to the top-left
 /// corner of the window content, so a test can compute where each colour must appear in the stream.
@@ -540,6 +541,103 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         return ["window": w.windowNumber, "frame": list(cgRect(w.frame)), "level": w.level.rawValue] as [String: Any]
     }
 
+    private struct VisibleWindow {
+        let id: Int, pid: pid_t, layer: Int
+        let rect: CGRect
+    }
+
+    private func visibleWindows() -> [VisibleWindow] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+        return rows.compactMap { row in
+            guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.width >= 2, rect.height >= 2,
+                  let id = row[kCGWindowNumber as String] as? Int, let pid = row[kCGWindowOwnerPID as String] as? Int32,
+                  let layer = row[kCGWindowLayer as String] as? Int, layer >= 0,
+                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
+            return VisibleWindow(id: id, pid: pid, layer: layer, rect: rect)
+        }
+    }
+
+    private func previewPlacement() -> CGRect? {
+        let foreign = visibleWindows().filter { $0.pid != getpid() }
+        var best: CGRect?, bestOverlap = CGFloat.infinity
+        for size in [CGSize(width: 640, height: 480), CGSize(width: 420, height: 300), CGSize(width: 320, height: 220)] {
+            for screen in NSScreen.screens {
+                let area = cgRect(screen.visibleFrame).insetBy(dx: 4, dy: 4)
+                guard area.width >= size.width, area.height >= size.height else { continue }
+                let blockers = foreign.map(\.rect).filter { $0.intersects(area) }
+                let xs = [area.minX, area.maxX - size.width] + blockers.flatMap { [$0.minX - size.width - 1, $0.maxX + 1] }
+                let ys = [area.minY, area.maxY - size.height] + blockers.flatMap { [$0.minY - size.height - 1, $0.maxY + 1] }
+                for x in xs where x >= area.minX && x + size.width <= area.maxX {
+                    for y in ys where y >= area.minY && y + size.height <= area.maxY {
+                        let box = CGRect(origin: CGPoint(x: x, y: y), size: size)
+                        var overlap: CGFloat = 0
+                        for blocker in blockers {
+                            let hit = blocker.intersection(box)
+                            if !hit.isNull { overlap += hit.width * hit.height }
+                        }
+                        if overlap == 0 { return box }
+                        let fraction = overlap / (size.width * size.height)
+                        if fraction < bestOverlap { best = box; bestOverlap = fraction }
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    private func secondPointStatus() -> (String, [String: Any]) {
+        guard let second, second.isVisible else { return ("missing", [:]) }
+        let frame = cgRect(second.frame)
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        guard let top = visibleWindows().first(where: { $0.rect.contains(center) }) else { return ("none", [:]) }
+        if top.id == second.windowNumber { return ("secondary", [:]) }
+        if top.id == window.windowNumber { return ("main", [:]) }
+        let owner = NSRunningApplication(processIdentifier: top.pid)
+        let bundle = owner?.bundleIdentifier
+        let ownerClass: String
+        if let bundle, bundle.hasPrefix("com.apple.") { ownerClass = bundle }
+        else if bundle != nil { ownerClass = "third-party-app" }
+        else { ownerClass = "unbundled-or-system" }
+        var cover: [String: Any] = ["layer": top.layer, "bounds": list(top.rect), "ownerClass": ownerClass]
+        if bundle == "com.apple.dock" {
+            cover["ownerPID"] = Int(top.pid)
+            cover["systemDockExecutable"] = owner?.executableURL?.standardizedFileURL.path ==
+                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+        }
+        return ("other", cover)
+    }
+
+    private func nativeHitAtSecondCenter() -> [String: Any] {
+        guard let second, second.isVisible else { return [:] }
+        let appKitPoint = NSPoint(x: second.frame.midX, y: second.frame.midY)
+        let id = NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0)
+        var out: [String: Any] = ["mouseWindow": id]
+        if let row = visibleWindows().first(where: { $0.id == id }) { out["mousePID"] = Int(row.pid) }
+        guard AXIsProcessTrusted() else { out["axStatus"] = "notTrusted"; return out }
+        let point = cgRect(second.frame)
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.2)
+        var hit: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(system, Float(point.midX), Float(point.midY), &hit)
+        out["axStatus"] = status.rawValue
+        guard status == .success, let hit else { return out }
+        var pid: pid_t = 0
+        if AXUIElementGetPid(hit, &pid) == .success { out["axPID"] = Int(pid) }
+        AXUIElementSetMessagingTimeout(hit, 0.2)
+        typealias WindowLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return out }
+        var holder: CFTypeRef?
+        var idAX = CGWindowID(0)
+        let lookup = unsafeBitCast(symbol, to: WindowLookup.self)
+        if AXUIElementCopyAttributeValue(hit, kAXWindowAttribute as CFString, &holder) == .success,
+           let holder, CFGetTypeID(holder) == AXUIElementGetTypeID(),
+           lookup(holder as! AXUIElement, &idAX) == 0 { out["axWindow"] = Int(idAX) }
+        else if lookup(hit, &idAX) == 0 { out["axWindow"] = Int(idAX) }
+        return out
+    }
+
     /// A control's frame in points from the top-left corner of the window frame.
     private func controlFrame(_ view: NSView?) -> [Double]? {
         guard let view else { return nil }
@@ -605,8 +703,9 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         index < parts.count ? Double(parts[index]).map { CGFloat($0) } : nil
     }
 
-    private func solidWindow(frame: CGRect, color: FixtureLayout.RGB, level: NSWindow.Level) -> NSWindow {
-        let w = NSWindow(contentRect: appKitRect(frame), styleMask: [.borderless], backing: .buffered, defer: false)
+    private func solidWindow(frame: CGRect, color: FixtureLayout.RGB, level: NSWindow.Level, titled: Bool = false) -> NSWindow {
+        let w = NSWindow(contentRect: appKitRect(frame), styleMask: titled ? [.titled, .closable] : [.borderless],
+                         backing: .buffered, defer: false)
         w.isOpaque = true
         w.hasShadow = false
         w.isReleasedWhenClosed = false
@@ -625,8 +724,11 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         var redraw = true
 
         switch name {
-        case "ping", "state":
+        case "ping", "state", "preview-status":
             redraw = false
+        case "preview-place":
+            if let chosen = previewPlacement() { window.setFrame(appKitRect(chosen), display: true) }
+            else { error = "no usable display area for fixture" }
         case "move":
             if let x = number(parts, 1), let y = number(parts, 2) {
                 let size = window.frame.size
@@ -676,14 +778,21 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         case "step":
             canvas?.tick += max(1, Int(number(parts, 1) ?? 1))
         case "second":
-            if parts.count > 1, parts[1] == "on" {
+            if parts.count > 1, parts[1] == "front" {
+                second?.orderFrontRegardless()
+            } else if parts.count > 1, parts[1] == "activate" {
+                NSApp.activate(ignoringOtherApps: true)
+                second?.makeKeyAndOrderFront(nil)
+            } else if parts.count > 1, parts[1] == "on" || parts[1] == "covered" {
                 let base = cgRect(window.frame)
                 let frame = CGRect(x: number(parts, 2) ?? base.maxX + 40, y: number(parts, 3) ?? base.minY + 40,
                                    width: number(parts, 4) ?? 240, height: number(parts, 5) ?? 160)
                 second?.orderOut(nil)
-                let w = solidWindow(frame: frame, color: FixtureLayout.second, level: .normal)
+                let covered = parts[1] == "covered"
+                let w = solidWindow(frame: frame, color: FixtureLayout.second, level: .normal, titled: covered)
                 w.orderFrontRegardless()
                 second = w
+                if covered { window.orderFrontRegardless() }
             } else {
                 second?.orderOut(nil)
                 second = nil
@@ -801,6 +910,16 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         log.write("command", ["cmd": parts.joined(separator: " "), "ok": error == nil])
         var reply = state()
+        if name == "preview-status" {
+            let (owner, cover) = secondPointStatus()
+            reply["ownerAtSecondCenter"] = owner
+            reply["cover"] = cover
+            reply["inputHit"] = nativeHitAtSecondCenter()
+            reply["secondaryKey"] = second?.isKeyWindow ?? false
+            if let screen = window.screen { reply["visibleArea"] = list(cgRect(screen.visibleFrame)) }
+            if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { reply["systemFrontPID"] = Int(pid) }
+            if let point = CGEvent(source: nil)?.location { reply["physicalCursor"] = [Double(point.x), Double(point.y)] }
+        }
         reply["cmd"] = name
         reply["id"] = commandCount
         reply["ok"] = error == nil

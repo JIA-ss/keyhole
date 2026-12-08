@@ -176,6 +176,7 @@ export class VideoPlayer {
     this.onDraw = opts.onDraw || (() => {});
     this.onCodec = opts.onCodec || (() => {});
     this.env = opts.env || globalThis;
+    this.refreshWindow = this.env;
     this.ctx = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
 
     this.h264Ack = new H264Acker({ send: (seq) => this.sendAck(seq) });
@@ -186,11 +187,11 @@ export class VideoPlayer {
     this.visible = true;
     this.generation = 0;
     this.stats = { frames: 0, bytes: 0, keys: 0, decoded: 0, drawn: 0, skipped: 0, errors: 0, configs: 0, maxQueue: 0, lastError: '' };
-    this.latency = [];
     this.clearState();
   }
 
   clearState() {
+    this.latency = [];
     this.configs = new Map(); // epoch -> config
     this.geoms = new Map(); // g -> geom
     this.latestEpoch = null;
@@ -473,13 +474,24 @@ export class VideoPlayer {
 
   waitForRefresh() {
     const gen = this.generation;
-    this.raf = this.env.requestAnimationFrame(() => {
-      if (gen !== this.generation) return;
+    const target = this.refreshWindow;
+    this.raf = target.requestAnimationFrame(() => {
+      if (gen !== this.generation || target !== this.refreshWindow) return;
       this.raf = 0;
       if (!this.visible || !this.pending) return;
       this.drawNow();
       this.waitForRefresh();
     });
+  }
+
+  // A hidden opener's animation frames can stop while its picture-in-picture window is visible.
+  useRefreshWindow(target) {
+    target ||= this.env;
+    if (target === this.refreshWindow) return;
+    if (this.raf) this.refreshWindow.cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.refreshWindow = target;
+    if (this.visible && this.pending) this.waitForRefresh();
   }
 
   drawNow() {

@@ -55,8 +55,10 @@ body {
 .badge[data-role="controller"] { color: var(--ok); border-color: var(--ok); }
 .badge[data-role="view_only"] { color: var(--warn); border-color: var(--warn); }
 .stats { color: var(--dim); font-variant-numeric: tabular-nums; }
+.pip-preview { width: 100vw; height: 100dvh; object-fit: contain; }
+#input-limits-description { white-space: pre-line; max-width: 42ch; }
 
-button {
+button, #quality {
   font: inherit;
   color: var(--text);
   background: #3a3a3d;
@@ -65,8 +67,8 @@ button {
   padding: 3px 10px;
   cursor: pointer;
 }
-button:hover { background: #46464a; }
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:hover, #quality:hover { background: #46464a; }
+button:focus-visible, #quality:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: 600; }
 
 #viewport {
@@ -121,6 +123,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
   caret-color: auto;
 }
 .placeholder {
+  background: var(--bg);
   position: absolute;
   inset: 0;
   margin: 0;

@@ -7,7 +7,11 @@ import KeyholeCore
 /// is what `keyhole selftest --input` measures.
 ///
 /// Queue-confined: every method runs on the `input` queue.
-public final class BackgroundBackend: InputBackend {
+protocol PreviewGesturePosting {
+    func postPreview(_ gesture: PreviewGesture, at point: ResolvedPointer, check: () -> NoteReason?) throws
+}
+
+public final class BackgroundBackend: InputBackend, PreviewGesturePosting {
     public struct Options: Sendable, Equatable {
         public var recipe: TargetProfile.Recipe
         /// Send the stamped `mouseMoved` before a button down. Switched off when the self-test or
@@ -110,6 +114,27 @@ public final class BackgroundBackend: InputBackend {
 
     public func scroll(_ p: ResolvedPointer, dx: Int32, dy: Int32, flags: CGEventFlags) throws {
         try post(factory.scroll(at: p, dx: dx, dy: dy, flags: flags), pid: p.pid)
+    }
+
+    // A preview already identifies one exact, visible window. Some apps ignore stamped
+    // clicks when unfocused. Never try to activate them with a primer or an off-window click.
+    func postPreview(_ gesture: PreviewGesture, at point: ResolvedPointer, check: () -> NoteReason?) throws {
+        switch gesture {
+        case .wheel(let dx, let dy):
+            guard let wheel = factory.scroll(at: point, dx: dx, dy: dy, flags: []) else { throw BackendRefusal(.noPermission) }
+            if let why = check() { throw BackendRefusal(why) }
+            poster.post(wheel, toPid: point.pid, authEnvelope: false)
+        case .click(let count):
+            if count == 1 { clickGroup = EventFactory.newClickGroup() }
+            guard let down = factory.mouse(.mouseDown, at: point, button: .left, clickState: count, flags: [],
+                                           clickGroup: clickGroup, subtype: subtype),
+                  let up = factory.mouse(.mouseUp, at: point, button: .left, clickState: count, flags: [],
+                                         clickGroup: clickGroup, subtype: subtype) else { throw BackendRefusal(.noPermission) }
+            if let why = check() { throw BackendRefusal(why) }
+            poster.post(down, toPid: point.pid, authEnvelope: false)
+            sleeper(BackgroundBackend.clickGap)
+            poster.post(up, toPid: point.pid, authEnvelope: false)
+        }
     }
 
     public func key(vk: UInt16, down: Bool, flags: CGEventFlags, route: KeyRoute, repeat isRepeat: Bool) throws {

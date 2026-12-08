@@ -72,6 +72,14 @@ public final class CaptureSource: FrameSource {
     private let engine: CaptureEngine
     private let probe: StallProbe
     private let sessionMonitor = SessionMonitor()
+    let previewGuard: PanelGuard?
+    let previewQueue = DispatchQueue(label: "dev.keyhole.window-preview")
+    var previewShim: SCKShim { shim }
+    var previewJPEGQuality: Double { config.jpegQuality }
+    var previewLockGeneration: UInt64 { sessionMonitor.lockGeneration }
+    func previewSessionIsCurrent(_ generation: UInt64) -> Bool {
+        sessionMonitor.poll() == .ok && sessionMonitor.lockGeneration == generation
+    }
     private lazy var badgeMonitor = DockBadgeMonitor(owner: tracker)
     private let stageController = StageController()
 
@@ -168,6 +176,7 @@ public final class CaptureSource: FrameSource {
         self.clock = clock
         self.log = log
         self.audit = audit
+        self.previewGuard = classifier as? PanelGuard
         windowTracker = WindowTracker(clock: clock, classifier: classifier)
         resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind,
                                   fullAccessAcknowledged: config.iUnderstandFullAccess)
@@ -187,7 +196,6 @@ public final class CaptureSource: FrameSource {
     /// H.264 is left out while its encoder keeps failing; the Hub then serves those clients JPEG.
     public var codecs: [VideoCodec] { h264Suspended.value ? [.jpeg] : [.h264, .jpeg] }
     public var status: SourceStatus { statusBox.value }
-
     public func start(delegate: FrameSourceDelegate) {
         tracker.async { self.startOnTracker(delegate) }
     }

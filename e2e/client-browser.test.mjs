@@ -8,7 +8,7 @@
 // Chrome runs headless with a throwaway profile and is driven through the DevTools protocol.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startFakeServer } from './lib/fakeserver.mjs';
+import { DEFAULT_STATE, startFakeServer } from './lib/fakeserver.mjs';
 import { launchChrome, findChrome } from './lib/cdp.mjs';
 import { FrameType, FrameFlag } from '../Web/proto.js';
 
@@ -57,6 +57,113 @@ async function open(page, { query = '?codec=jpeg', hello = {}, state = {}, serve
   await page.waitFor(`document.getElementById('badge-role').hidden === false`);
   return c;
 }
+
+test('quality control uses host state and writes only when the controller chooses', opts, async () => {
+  const page = await newPage();
+  const hidden = "document.getElementById('quality-control').hidden";
+  const value = "document.getElementById('quality').value";
+  try {
+    const client = await open(page);
+    assert.equal(await page.eval(hidden), true); // an older host has no quality field
+    client.sendJSON({ ...DEFAULT_STATE, quality: 'custom' });
+    await page.waitFor(`!${hidden} && ${value} === 'custom'`);
+    assert.deepEqual(client.of('set').filter((m) => m.quality), []);
+    const selecting = client.waitFor((m) => m.t === 'set' && m.quality === 'saver');
+    await page.eval("const el = document.getElementById('quality'); el.value = 'saver'; el.dispatchEvent(new Event('change'))");
+    assert.equal((await selecting).quality, 'saver');
+    assert.equal(await page.eval(value), 'custom'); // confirmed value until the host responds
+    client.sendJSON({ ...DEFAULT_STATE, quality: 'saver' });
+    await page.waitFor(`${value} === 'saver'`);
+    client.sendJSON({ ...DEFAULT_STATE, quality: 'saver', controller: false });
+    await page.waitFor(hidden);
+    client.sendJSON({ ...DEFAULT_STATE, quality: 'saver', input: 'view_only' });
+    await page.waitFor("window.__keyhole.app.state.input === 'view_only'");
+    assert.equal(await page.eval(hidden), true);
+    client.sendJSON({ ...DEFAULT_STATE, quality: 'detail' });
+    await page.waitFor(`!${hidden} && ${value} === 'detail'`);
+    assert.deepEqual(client.of('set').filter((m) => m.quality).map((m) => m.quality), ['saver']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('Mac window sizing is a controller gesture on a drawn frame, independent of local fit or viewport changes', opts, async () => {
+  const page = await newPage({ dsf: 2 });
+  try {
+    const c = await open(page);
+    const button = "document.getElementById('btn-window-size')";
+    assert.equal(await page.eval(`${button}.hidden`), true);
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: false });
+    await page.waitFor(`!${button}.hidden && ${button}.disabled`);
+    await showJpeg(page, c);
+    await page.waitFor(`!${button}.disabled`);
+    await page.eval("document.getElementById('btn-fit').click(); window.dispatchEvent(new Event('resize'))");
+    await c.waitFor((m) => m.t === 'set' && m.vw > 0, { includePast: true });
+    assert.equal(c.of('resize').length, 0);
+    const size = await page.eval("[document.getElementById('viewport').offsetWidth, document.getElementById('viewport').offsetHeight]");
+    const match = c.waitFor('resize');
+    await page.eval(`${button}.click()`);
+    assert.deepEqual(await match, { t: 'resize', a: 'match', g: 1, w: size[0], h: size[1] });
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: true });
+    await page.waitFor(`${button}.textContent === 'Restore Mac size'`);
+    const restore = c.waitFor('resize');
+    await page.eval(`${button}.click()`);
+    assert.deepEqual(await restore, { t: 'resize', a: 'restore' });
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: false, controller: false });
+    await page.waitFor(`${button}.hidden`);
+  } finally {
+    await page.close();
+  }
+});
+
+test('follow coalesces viewer edge changes, retries the final size and stops when the Mac owner edits', opts, async () => {
+  const page = await newPage();
+  try {
+    const c = await open(page, { state: { windowMatched: false, windowFollowing: false } });
+    await showJpeg(page, c);
+    const button = "document.getElementById('btn-window-follow')";
+    const start = c.waitFor((m) => m.t === 'resize' && m.a === 'follow');
+    await page.eval(`${button}.click()`);
+    assert.equal((await start).g, 1);
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: true, windowFollowing: true });
+    c.sendJSON({ t: 'resizeResult', a: 'follow' });
+    const viewport = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    const first = c.waitFor((m) => m.t === 'resize' && m.a === 'update');
+    await viewport(900, 650);
+    await viewport(830, 600);
+    assert.equal((await first).w, 830);
+    await viewport(760, 510);
+    const retry = c.waitFor((m) => m.t === 'resize' && m.a === 'update');
+    c.sendJSON({ t: 'resizeResult', a: 'update', why: 'rate' });
+    assert.equal((await retry).w, 760);
+    const fresh = c.waitFor((m) => m.t === 'resize' && m.a === 'update');
+    c.sendJSON({ t: 'resizeResult', a: 'update', why: 'stale_geom' });
+    await showJpeg(page, c, { g: 3, epoch: 2, w: 400 });
+    assert.equal((await fresh).g, 3);
+    c.sendJSON({ t: 'resizeResult', a: 'update' });
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: false, windowFollowing: false });
+    await page.waitFor("window.__keyhole.app.windowFollow === null");
+    await viewport(880, 590);
+    await sleep(1250);
+    assert.deepEqual(c.of('resize').map((m) => m.a), ['follow', 'update', 'update', 'update']);
+  } finally { await page.close(); }
+});
+
+test('the real canvas follows takeover cursor changes and resets when control is lost', opts, async () => {
+  const page = await newPage();
+  try {
+    const client = await open(page);
+    const style = "getComputedStyle(document.getElementById('screen')).cursor";
+    for (const [state, expected] of [[{ mode: 'takeover', cursor: 'text' }, 'text'],
+      [{ mode: 'takeover', cursor: 'pointer' }, 'pointer'], [{ mode: 'takeover' }, 'default'],
+      [{ mode: 'takeover', cursor: 'crosshair' }, 'crosshair'], [{ mode: 'takeover', cursor: 'pointer', controller: false }, 'default']]) {
+      client.sendJSON({ ...DEFAULT_STATE, ...state });
+      await page.waitFor(`${style} === '${expected}'`);
+    }
+  } finally {
+    await page.close();
+  }
+});
 
 test('attention reaches the viewer as an event with no message content', opts, async () => {
   const page = await newPage();
@@ -118,7 +225,7 @@ test('page boots under the CSP, says hello and shows the connection state', opts
   const env = await page.eval('({ secure: isSecureContext, vd: typeof VideoDecoder })');
   assert.equal(env.secure, true);
   assert.equal(c.hello.codec, env.vd === 'function' ? 'h264' : 'jpeg');
-  assert.equal(await text(page, 'status-text'), 'Connected');
+  assert.equal(await text(page, 'status-text'), 'Connected · waiting for video');
   assert.equal(await text(page, 'badge-role'), 'In control');
   assert.equal(await text(page, 'target-name'), 'Fixture');
   assert.equal(await page.eval('document.title'), 'Fixture · Keyhole');
@@ -148,6 +255,7 @@ test('JPEG path: picture, backing store, layout, ack and latency', opts, async (
   assert.equal(r.left - v.left, Math.floor((v.width - 320) / 2));
   assert.equal(r.top - v.top, Math.floor((v.height - 200) / 2));
   assert.equal(await page.eval(`document.getElementById('placeholder').hidden`), true);
+  assert.equal(await text(page, 'status-text'), 'Connected');
   assert.equal(await text(page, 'badge-codec'), 'JPEG');
   assert.deepEqual(c.of('ack').map((m) => m.seq), [1]);
 
@@ -168,7 +276,7 @@ test('JPEG path: picture, backing store, layout, ack and latency', opts, async (
   await page.waitFor(`window.__keyhole.stats.drawn >= 3`);
   const lat = await page.eval('window.__keyhole.app.player.latencyMs()');
   assert.ok(lat !== null && lat > -5 && lat < 500, `latency ${lat}`);
-  await page.waitFor(`/\\d+ ms/.test(document.getElementById('stats').textContent)`, { ms: 4000 });
+  await page.waitFor(`/Round trip \\d+ ms.*Capture to draw ≈\\d+ ms/.test(document.getElementById('stats').textContent)`, { ms: 4000 });
   assert.deepEqual(await page.eval('window.__csp'), []);
   await page.close();
 });
@@ -195,6 +303,34 @@ test('MASKED frames show the blocked-window notice; state banners follow the ser
   await page.waitFor(`document.querySelector('#toasts .toast') !== null`);
   assert.equal(await page.eval(`document.querySelector('#toasts .toast').textContent`), 'That shortcut is not allowed.');
   await page.close();
+});
+
+test('browser picture-in-picture mirrors decoded frames and releases the hidden stream when closed', opts, async t => {
+  const page = await newPage({ lang: 'en-US' });
+  try {
+    const client = await open(page);
+    if (!await page.eval('!!window.documentPictureInPicture')) {
+      t.skip('Document Picture-in-Picture unavailable in this browser');
+      return;
+    }
+    await showJpeg(page, client, { w: 240, h: 160, k: 1, color: '#cc0000' });
+    await page.clickOn('#btn-pip');
+    await page.waitFor('!!window.__keyhole.app.pip');
+    const pixels = 'window.__keyhole.app.pip.context.getImageData(120,80,1,1).data';
+    assert.ok(await page.eval(pixels + '[0] > 170'));
+    await page.eval("Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'))");
+    await settle(page);
+    assert.equal(client.of('set').at(-1).paused, false);
+    await showJpeg(page, client, { w: 240, h: 160, k: 1, color: '#0000cc', config: false });
+    assert.ok(await page.eval(pixels + '[2] > 170'));
+    const paused = client.waitFor(m => m.t === 'set' && m.paused === true);
+    await page.eval('window.__keyhole.app.pip.window.close()');
+    await paused;
+    await page.waitFor('window.__keyhole.app.pip === null');
+    assert.deepEqual(page.exceptions, []);
+  } finally {
+    await page.close();
+  }
 });
 
 for (const dsf of [1, 1.25, 2]) {
@@ -868,6 +1004,8 @@ test('zh-CN strings are selected by navigator.language', opts, async () => {
   const c = await open(page);
   assert.equal(await page.eval('navigator.language'), 'zh-CN');
   assert.equal(await page.eval('document.documentElement.lang'), 'zh-CN');
+  assert.equal(await text(page, 'status-text'), '已连接，等待画面');
+  await showJpeg(page, c, { w: 320, h: 200, k: 1 });
   assert.equal(await text(page, 'status-text'), '已连接');
   assert.equal(await text(page, 'badge-role'), '控制中');
   assert.equal(await text(page, 'btn-fit'), '适应窗口');
@@ -875,6 +1013,42 @@ test('zh-CN strings are selected by navigator.language', opts, async () => {
   await page.waitFor(`document.querySelector('#toasts .toast') !== null`);
   assert.equal(await page.eval(`document.querySelector('#toasts .toast').textContent`), '此窗口已禁止输入，按 Esc 关闭它。');
   await page.close();
+});
+
+test('opening or restoring the viewer never presents an old input warning as a new gesture', opts, async () => {
+  const page = await newPage({ lang: 'zh-CN' });
+  try {
+    const c = await open(page);
+    const warning = { t: 'note', kind: 'pointer', why: 'side_effect', n: 1 };
+    c.sendJSON(warning);
+    await page.waitFor("!document.querySelector('#btn-input-limits').hidden");
+    assert.equal(await page.eval("document.querySelectorAll('#toasts .toast').length"), 0);
+    await page.clickOn('#btn-input-limits');
+    assert.match(await text(page, 'input-limits-description'), /此前报告.*鼠标操作.*没有提供原因/);
+    assert.deepEqual(c.of('b'), []);
+    await page.clickOn('#dlg-input-limits button');
+    await showJpeg(page, c, { w: 320, h: 200, k: 1 });
+    const rect = await rectOf(page);
+    await page.click(rect.left + 80, rect.top + 80);
+    await c.waitFor('b', { includePast: true });
+    c.sendJSON(warning);
+    await page.waitFor("!!document.querySelector('#toasts .toast')");
+    await page.eval("Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'))");
+    c.sendJSON(warning);
+    await settle(page);
+    await page.eval("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))");
+    assert.equal(await page.eval("document.querySelectorAll('#toasts .toast').length"), 0);
+    c.sendJSON({ t: 'state', target: 'visible', session: 'ok', perm: { capture: true, input: true }, capture: 'running',
+      input: 'on', mode: 'background', controller: true, viewers: 0,
+      backgroundInputOff: { wheel: 'background_focus_changed', text: 'background_profile_off' } });
+    await page.waitFor("document.querySelector('#input-limits-description').textContent.includes('重启 Mac')");
+    const status = await text(page, 'input-limits-description');
+    assert.match(status, /前台应用切换.*滚动/);
+    assert.match(status, /应用的配置未启用文字输入/);
+    assert.doesNotMatch(status, /没有提供原因/);
+  } finally {
+    await page.close();
+  }
 });
 
 test('unencrypted connection: permanent banner, and view-only state', opts, async () => {

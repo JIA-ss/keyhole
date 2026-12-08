@@ -65,6 +65,37 @@ public struct WindowSnapshot: Sendable, Equatable {
     }
 }
 
+/// Callers may fetch and classify concurrently. Publish by the order in which the reads began.
+struct WindowSnapshotPublication: Sendable {
+    private(set) var latest = WindowSnapshot.empty
+    private var group = Set<pid_t>()
+    private var sequence: UInt64 = 0
+    private var publishedThrough: UInt64 = 0
+    private var groupChangedAt: UInt64 = 0
+
+    mutating func setGroup(_ next: Set<pid_t>) {
+        guard next != group else { return }
+        group = next
+        sequence += 1
+        groupChangedAt = sequence
+        publishedThrough = sequence
+        latest = .empty
+    }
+
+    mutating func begin() -> (id: UInt64, group: Set<pid_t>) {
+        sequence += 1
+        return (sequence, group)
+    }
+
+    mutating func finish(_ id: UInt64, _ sample: WindowSnapshot, requiringOwnSample: Bool) -> WindowSnapshot {
+        guard id > groupChangedAt else { return .empty }
+        guard id > publishedThrough else { return requiringOwnSample ? sample : latest }
+        publishedThrough = id
+        latest = sample
+        return sample
+    }
+}
+
 /// `snapshotNow()` reads the window list synchronously (design section 8): per forwarded frame, per
 /// button down and from a tracker timer. No permission is needed for pid, layer, bounds and alpha.
 public final class WindowTracker {
@@ -75,8 +106,7 @@ public final class WindowTracker {
 
     private let clock: any KeyholeClock
     private let classifier: WindowClassifying
-    private let group = Locked<Set<pid_t>>([])
-    private let published = Locked<WindowSnapshot>(.empty)
+    private let publication = Locked(WindowSnapshotPublication())
     private var timer: DispatchSourceTimer?
 
     public init(clock: any KeyholeClock, classifier: WindowClassifying) {
@@ -86,20 +116,20 @@ public final class WindowTracker {
 
     /// The pids whose windows are target windows.
     public func setGroup(_ pids: [pid_t]) {
-        group.set(Set(pids))
+        publication.withLock { $0.setGroup(Set(pids)) }
     }
 
     /// The newest snapshot taken by anyone.
-    public var latest: WindowSnapshot { published.value }
+    public var latest: WindowSnapshot { publication.withLock { $0.latest } }
 
     /// A fresh window list, classified and published.
     @discardableResult
-    public func snapshotNow() -> WindowSnapshot {
-        let snapshot = WindowTracker.build(raw: WindowTracker.readWindowList(), group: group.value,
+    public func snapshotNow(requiringOwnSample: Bool = false) -> WindowSnapshot {
+        let (request, takenAt) = publication.withLock { ($0.begin(), clock.monotonic()) }
+        let snapshot = WindowTracker.build(raw: WindowTracker.readWindowList(), group: request.group,
                                            displays: WindowTracker.activeDisplays(), classifier: classifier,
-                                           now: clock.monotonic())
-        published.set(snapshot)
-        return snapshot
+                                           now: takenAt)
+        return publication.withLock { $0.finish(request.id, snapshot, requiringOwnSample: requiringOwnSample) }
     }
 
     /// Calls `handler` with a fresh snapshot at the specified interval on `queue`.

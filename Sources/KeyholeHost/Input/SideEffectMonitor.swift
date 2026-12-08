@@ -33,20 +33,26 @@ public final class LiveSystemProbe: SystemProbe {
         CGEvent(source: nil)?.location
     }
 
-    /// The front process as WindowServer sees it (design 9.5): `_SLPSGetFrontProcess` matched against
-    /// the owners of on-screen windows; else the owner of the first layer-0 window; `NSWorkspace`
-    /// only as the last resort.
+    /// Window ordering supplies candidates for a PSN match, never evidence of application focus.
     public func frontPid() -> pid_t? {
-        let windows = WindowTracker.readWindowList()
-        var owners: [pid_t] = candidates()
-        for window in windows where window.layer == 0 && !owners.contains(window.pid) { owners.append(window.pid) }
-        if skylight.capabilities.has(.frontRead), let front = skylight.frontPSN() {
-            for pid in owners.prefix(64) where skylight.psn(ofPid: pid) == front { return pid }
-            // The front process owns no on-screen window: fall through to the workspace.
-            if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, skylight.psn(ofPid: pid) == front { return pid }
-        }
-        if let first = windows.first(where: { $0.layer == 0 }) { return first.pid }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier
+        Self.resolveFront(workspace: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                          front: skylight.capabilities.has(.frontRead) ? skylight.frontPSN() : nil,
+                          owners: {
+                              var list = self.candidates()
+                              for w in WindowTracker.readWindowList() where w.layer == 0 && !list.contains(w.pid) {
+                                  list.append(w.pid)
+                              }
+                              return list
+                          }, psn: skylight.psn(ofPid:))
+    }
+
+    static func resolveFront(workspace: pid_t?, front: PSN?, owners: () -> [pid_t], psn: (pid_t) -> PSN?) -> pid_t? {
+        guard let front else { return workspace }
+        let workspacePSN = workspace.flatMap(psn)
+        if workspacePSN == front { return workspace }
+        if let matched = owners().prefix(64).first(where: { psn($0) == front }) { return matched }
+        // A known mismatch between APIs is ambiguous. Refuse to use it to activate, restore or blame an app.
+        return workspacePSN == nil ? workspace : nil
     }
 
     public func hidIdleSeconds() -> TimeInterval {

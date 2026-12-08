@@ -208,6 +208,12 @@ export const msg = Object.freeze({
       m.scale = o.scale;
     }
     if (o.kbps !== undefined) m.kbps = clamp(Math.round(num(o.kbps, 'kbps')), Limits.kbpsMin, Limits.kbpsMax);
+    if (o.quality !== undefined) {
+      if (!['host', 'saver', 'detail'].includes(o.quality) || o.fps !== undefined || o.kbps !== undefined || o.scale !== undefined) {
+        throw new ProtoError('bad_field', 'quality');
+      }
+      m.quality = o.quality;
+    }
     if (o.mode !== undefined) {
       if (o.mode !== 'background' && o.mode !== 'takeover') throw new ProtoError('bad_field', 'mode');
       m.mode = o.mode;
@@ -216,6 +222,12 @@ export const msg = Object.freeze({
   },
   idr() {
     return { t: 'idr' };
+  },
+  resizeWindow(a, g, w, h) {
+    if (a === 'restore') return { t: 'resize', a };
+    if (!['match', 'follow', 'update'].includes(a)) throw new ProtoError('bad_field', 'a');
+    return { t: 'resize', a, g: u32(g, 'g'), w: clamp(Math.round(num(w, 'w')), 320, 3840),
+             h: clamp(Math.round(num(h, 'h')), 180, 2160) };
   },
   ack(seq) {
     return { t: 'ack', seq: u32(seq, 'seq') };
@@ -269,7 +281,7 @@ export const msg = Object.freeze({
     return { t: 'text', s };
   },
   act(a) {
-    if (a !== 'release' && a !== 'restore') throw new ProtoError('bad_field', 'a');
+    if (!['release', 'restore', 'windows', 'windowPointer'].includes(a)) throw new ProtoError('bad_field', 'a');
     return { t: 'act', a };
   },
   ctl(a) {
@@ -333,6 +345,10 @@ const SERVER_CHECKS = {
   pong: (m) => isNum(m.c) && isNum(m.s),
   note: (m) => isStr(m.kind) && isStr(m.why),
   attention: () => true,
+  resizeResult: (m) => ['match', 'follow', 'update', 'restore'].includes(m.a) && (m.why === undefined || isStr(m.why)),
+  windows: (m) => Array.isArray(m.items) && m.items.length <= 8 && m.items.every(i =>
+    i && typeof i.token === 'string' && /^[a-f0-9]{32}$/.test(i.token) &&
+    Number.isSafeInteger(i.w) && i.w > 0 && Number.isSafeInteger(i.h) && i.h > 0),
   bye: (m) => isStr(m.why),
   err: (m) => isStr(m.code),
   paste: (m) => isNum(m.n) && typeof m.ok === 'boolean',

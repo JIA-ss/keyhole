@@ -125,6 +125,7 @@ public enum ArgParser {
         OptionSpec(name: "allow-copy", kind: .flag, help: "Cmd+C / Cmd+X: the remote user overwrites the Mac's clipboard"),
         OptionSpec(name: "allow-chord", kind: .list(splitCommas: false), help: "extra allowed chord such as Cmd+K (repeatable)"),
         OptionSpec(name: "allow-takeover", kind: .flag, help: "let the controller move the real cursor while the Mac is idle"),
+        OptionSpec(name: "allow-window-resize", kind: .flag, help: "let the controller match the target's main window size to the viewer"),
         OptionSpec(name: "takeover-idle-sec", kind: .double, help: "local idle time required for takeover (default 3)"),
         OptionSpec(name: "unsafe-takeover-hid-keys", kind: .flag, help: "takeover keys through the HID tap; a focus change types into another app"),
         OptionSpec(name: "unsafe-no-panel-guard", kind: .flag, help: "accept input without file-panel detection; open/save panels become operable"),

@@ -162,6 +162,11 @@ public struct AdmissionTable: Sendable, Equatable {
     }
 }
 
+public enum WindowResizeLookup: Sendable, Equatable {
+    case focusedMain
+    case recordedWindow
+}
+
 /// What the input router needs from the guard. `PanelGuard` is the real one.
 public protocol PanelGuarding: AnyObject {
     /// `false` while the guard cannot give verdicts: `state.input` is then `no_panel_guard` and all
@@ -177,9 +182,14 @@ public protocol PanelGuarding: AnyObject {
     func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?)
     /// `act restore`: un-minimise the first minimised window of the target. No activation.
     func unminimize(pid: pid_t)
+    /// Check the identified window's live bounds, change only its size, then read the size back.
+    func resizeWindow(pid: pid_t, id: UInt32, lookup: WindowResizeLookup, expected: CGRect, requested: CGSize,
+                      authorized: () -> Bool) -> CGSize?
 }
 
 public extension PanelGuarding {
+    func resizeWindow(pid: pid_t, id: UInt32, lookup: WindowResizeLookup, expected: CGRect, requested: CGSize,
+                      authorized: () -> Bool) -> CGSize? { nil }
     func classifyPointer(_ window: WindowRect, at point: CGPoint) -> WindowClass {
         classifyNow(windowId: window.id, pid: window.pid)
     }
@@ -312,6 +322,55 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
     public func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?) {
         guard isAvailable else { return (.unknown, nil) }
         return ax.sync { focusOnQueue(pid: pid) }
+    }
+
+    public func resizeWindow(pid: pid_t, id: UInt32, lookup: WindowResizeLookup, expected: CGRect, requested: CGSize,
+                             authorized: () -> Bool) -> CGSize? {
+        ax.sync {
+            guard isAvailable, state.value.group.contains(pid), authorized(), let app = application(pid) else { return nil }
+            let window: AXUIElement
+            switch lookup {
+            case .focusedMain:
+                guard let main = attribute(app, kAXMainWindowAttribute as String),
+                      CFGetTypeID(main) == AXUIElementGetTypeID() else { return nil }
+                window = main as! AXUIElement
+                let focus = focusOnQueue(pid: pid)
+                guard focus.cls == .standard, focus.windowId == id else { return nil }
+            case .recordedWindow:
+                refreshPanelService()
+                guard let found = windows(of: app).first(where: { skylight.windowId(of: $0) == id }) else { return nil }
+                window = found
+            }
+            var owner: pid_t = 0
+            let admission = state.value
+            guard AXUIElementGetPid(window, &owner) == .success, owner == pid, skylight.windowId(of: window) == id,
+                  admission.table.verdict(id, panelServiceSince: admission.panelServiceSince) == .standard,
+                  classifyElement(window, windowId: id).verdict == .standard,
+                  string(window, kAXSubroleAttribute as String) == kAXStandardWindowSubrole as String,
+                  (attribute(window, "AXFullScreen") as? Bool) != true,
+                  (attribute(window, kAXMinimizedAttribute as String) as? Bool) == false,
+                  let children = attribute(window, kAXChildrenAttribute as String) as? [AXUIElement],
+                  !children.contains(where: { string($0, kAXRoleAttribute as String) == "AXSheet" }),
+                  elements(window, "AXSheets").isEmpty else { return nil }
+            func readSize() -> CGSize? {
+                guard let value = attribute(window, kAXSizeAttribute as String),
+                      CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+                var size = CGSize.zero
+                return AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+            }
+            var settable = DarwinBoolean(false)
+            var size = requested
+            var origin = CGPoint.zero
+            guard AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &settable) == .success,
+                  settable.boolValue, let pos = attribute(window, kAXPositionAttribute as String),
+                  CFGetTypeID(pos) == AXValueGetTypeID(), AXValueGetValue(pos as! AXValue, .cgPoint, &origin),
+                  origin == expected.origin, readSize() == expected.size, !unresponsive, authorized(),
+                  let value = AXValueCreate(.cgSize, &size) else { return nil }
+            let error = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+            noteResult(error)
+            guard error == .success else { return nil }
+            return readSize()
+        }
     }
 
     public func unminimize(pid: pid_t) {

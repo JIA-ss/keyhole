@@ -73,7 +73,7 @@ public enum MessageKind: Sendable, Equatable, Hashable, CaseIterable {
         case .text: self = .text
         case .ack: self = .ack
         case .idr: self = .idr
-        case .hello, .set, .ping, .ua, .act, .ctl, .paste: self = .other
+        case .hello, .set, .ping, .ua, .act, .ctl, .paste, .resize: self = .other
         }
     }
 

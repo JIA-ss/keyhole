@@ -65,7 +65,7 @@ public struct AckDelayEstimator: Sendable, Equatable {
 /// (design 7.3). The delay it is given is `AckDelayEstimator.queueMs`: the ack delay above the
 /// path's own round trip, so the thresholds mean "queued", not "far away".
 ///
-/// - delay > 300 ms or more than 20 unacked frames: bitrate x 0.7 (floor 300 kbps); at the floor,
+/// - delay > 300 ms or more than 20 unacked frames: bitrate x 0.7 (floor 300 kbps, or the lower owner ceiling); at the floor,
 ///   halve the delivered fps (minimum 5).
 /// - delay < 150 ms for 3 s: restore fps first (doubling), then add 5% of the ceiling per step up to
 ///   the configured bitrate.
@@ -89,14 +89,14 @@ public struct RateAdapt: Sendable, Equatable {
     private var clearSince: TimeInterval?
 
     public init(ceilingKbps: Int, fps: Int) {
-        let c = Target(kbps: max(RateAdapt.floorKbps, ceilingKbps), fps: max(RateAdapt.minFps, fps))
+        let c = Target(kbps: max(WireLimits.kbpsRange.lowerBound, ceilingKbps), fps: max(RateAdapt.minFps, fps))
         ceiling = c
         current = c
     }
 
     /// Changes the ceiling (owner limits or a controller `set`). The current target is clamped to it.
     public mutating func setCeiling(kbps: Int, fps: Int) {
-        ceiling = Target(kbps: max(RateAdapt.floorKbps, kbps), fps: max(RateAdapt.minFps, fps))
+        ceiling = Target(kbps: max(WireLimits.kbpsRange.lowerBound, kbps), fps: max(RateAdapt.minFps, fps))
         current.kbps = min(current.kbps, ceiling.kbps)
         current.fps = min(current.fps, ceiling.fps)
     }
@@ -111,8 +111,9 @@ public struct RateAdapt: Sendable, Equatable {
         let congested = (ewmaMs ?? 0) > RateAdapt.congestedDelayMs || unacked > RateAdapt.congestedUnacked
         if congested {
             clearSince = nil
-            if current.kbps > RateAdapt.floorKbps {
-                current.kbps = max(RateAdapt.floorKbps, Int((Double(current.kbps) * 0.7).rounded()))
+            let floor = min(RateAdapt.floorKbps, ceiling.kbps)
+            if current.kbps > floor {
+                current.kbps = max(floor, Int((Double(current.kbps) * 0.7).rounded()))
             } else if current.fps > RateAdapt.minFps {
                 current.fps = max(RateAdapt.minFps, current.fps / 2)
             }
@@ -139,6 +140,6 @@ public struct RateAdapt: Sendable, Equatable {
     public static func defaultKbps(width: Int, height: Int, fps: Int, maxKbps: Int) -> Int {
         let raw = (Double(width) * Double(height) * Double(fps) * 0.045 / 1000).rounded()
         let clamped = min(max(raw, 800), 12000)
-        return min(Int(clamped), max(RateAdapt.floorKbps, maxKbps))
+        return min(Int(clamped), max(WireLimits.kbpsRange.lowerBound, maxKbps))
     }
 }

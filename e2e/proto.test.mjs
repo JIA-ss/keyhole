@@ -117,6 +117,9 @@ test('client messages: exact wire strings', () => {
   assert.equal(encode(msg.hello({ codec: 'jpeg', role: 'view', dpr: 1.25, vw: 1024.4, vh: 767.6 })),
     '{"t":"hello","v":1,"codec":"jpeg","role":"view","dpr":1.25,"vw":1024,"vh":768}');
   assert.equal(encode(msg.set({ paused: true })), '{"t":"set","paused":true}');
+  for (const quality of ['host', 'saver', 'detail']) assert.deepEqual(msg.set({ quality }), { t: 'set', quality });
+  assert.throws(() => msg.set({ quality: 'custom' }), ProtoError);
+  assert.throws(() => msg.set({ quality: 'detail', fps: 60 }), ProtoError);
   assert.equal(encode(msg.set({ codec: 'jpeg' })), '{"t":"set","codec":"jpeg"}');
   assert.equal(encode(msg.set({ vw: 800, vh: 600, dpr: 1 })), '{"t":"set","vw":800,"vh":600,"dpr":1}');
   assert.equal(encode(msg.set({ fps: 30, scale: 0, kbps: 4000, mode: 'takeover' })), '{"t":"set","fps":30,"scale":0,"kbps":4000,"mode":"takeover"}');

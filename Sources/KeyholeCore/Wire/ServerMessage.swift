@@ -66,6 +66,7 @@ public enum ControllerStatus: String, Sendable, Equatable, CaseIterable {
 public enum NoteKind: String, Sendable, Equatable, CaseIterable {
     case key
     case pointer
+    case wheel
     case text
     case mode
     case control
@@ -87,11 +88,16 @@ public enum NoteReason: String, Sendable, Equatable, Hashable, CaseIterable {
     case locked
     case noPermission = "no_permission"
     case staleGeom = "stale_geom"
+    case windowSizeUnavailable = "window_size_unavailable"
     case localUserActive = "local_user_active"
     case newlineRemoved = "newline_removed"
     case textRejected = "text_rejected"
     case dragUnsupported = "drag_unsupported"
     case sideEffect = "side_effect"
+    case backgroundProfileOff = "background_profile_off"
+    case backgroundFocusChanged = "background_focus_changed"
+    case takeoverNotFront = "takeover_not_front"
+    case takeoverRestoreFailed = "takeover_restore_failed"
     case rate
     case inputOverflow = "input_overflow"
     case secureInput = "secure_input"
@@ -136,6 +142,17 @@ public enum ServerMessage: Sendable, Equatable {
     case pong(c: Double, s: Double)
     case note(Note)
     case attention
+    case resizeResult(action: String, why: NoteReason?)
+    case windows([WindowOffer])
+
+    public struct WindowOffer: Sendable, Equatable {
+        public var token: String
+        public var w: Int
+        public var h: Int
+        public init(token: String, w: Int, h: Int) {
+            self.token = token; self.w = w; self.h = h
+        }
+    }
     case bye(ByeReason)
     case err(code: String, msg: String)
     /// The answer to a client `paste` (docs/transfer.md T4.3). `why` is sent only when `ok` is false.
@@ -193,6 +210,9 @@ public enum ServerMessage: Sendable, Equatable {
         public var clipOut: Bool
         /// `--allow-upload` and the session may send input.
         public var upload: Bool
+        public var windows = false
+        public var windowPreview = false
+        public var previewPointer = false
 
         public init(input: Bool = false, rightClick: Bool = false, hover: Bool = false, takeover: Bool = false,
                     drag: Bool = false, pointerMods: Bool = false, paste: Bool = false, copy: Bool = false,
@@ -289,12 +309,25 @@ public enum ServerMessage: Sendable, Equatable {
         public var controller: ControllerStatus
         /// Connected clients that are not the controller.
         public var viewers: Int
+        /// A nil preset represents controller-supplied fps, kbps or scale on the wire as "custom".
+        public var quality: QualityPreset?
+        /// Absent unless the owner enabled matching and an AX window backend is available.
+        public var windowMatched: Bool?
+        public var windowFollowing: Bool?
+        public var backgroundInputOff: [String: NoteReason] = [:]
+        public var takeoverOff: NoteReason?
+        public var cursor: TargetCursor? = nil
+        public var previewPointer: Bool?
 
         public init(target: TargetState, session: HostSessionState, perm: Permissions, capture: CaptureState,
-                    input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int, hover: Bool = false) {
+                    input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int, hover: Bool = false,
+                    quality: QualityPreset? = .host, windowMatched: Bool? = nil, windowFollowing: Bool? = nil) {
             self.target = target; self.session = session; self.perm = perm; self.capture = capture
             self.input = input; self.mode = mode; self.controller = controller; self.viewers = viewers
             self.hover = hover
+            self.quality = quality
+            self.windowMatched = windowMatched
+            self.windowFollowing = windowFollowing
         }
     }
 
@@ -321,6 +354,8 @@ public enum ServerMessage: Sendable, Equatable {
         case .pong: return "pong"
         case .note: return "note"
         case .attention: return "attention"
+        case .resizeResult: return "resizeResult"
+        case .windows: return "windows"
         case .bye: return "bye"
         case .err: return "err"
         case .paste: return "paste"
@@ -349,7 +384,10 @@ public enum ServerMessage: Sendable, Equatable {
                     ("paste", .bool(h.caps.paste)),
                     ("copy", .bool(h.caps.copy)),
                     ("clipOut", .bool(h.caps.clipOut)),
-                    ("upload", .bool(h.caps.upload)))),
+                    ("upload", .bool(h.caps.upload)),
+                    ("windows", h.caps.windows ? .bool(true) : nil),
+                    ("windowPreview", h.caps.windowPreview ? .bool(true) : nil),
+                    ("previewPointer", h.caps.previewPointer ? .bool(true) : nil))),
                 ("limits", .obj(
                     ("maxText", .int(h.limits.maxText)),
                     ("maxFps", .int(h.limits.maxFps)),
@@ -375,6 +413,7 @@ public enum ServerMessage: Sendable, Equatable {
                 ("ox", .double(g.ox)),
                 ("oy", .double(g.oy)))
         case .state(let s):
+            let backgroundOff = s.backgroundInputOff.sorted { $0.key < $1.key }.map { JSONMember($0.key, .string($0.value.rawValue)) }
             return .obj(
                 ("t", .string("state")),
                 ("target", .string(s.target.rawValue)),
@@ -385,7 +424,14 @@ public enum ServerMessage: Sendable, Equatable {
                 ("mode", .string(s.mode.rawValue)),
                 ("hover", .bool(s.hover)),
                 ("controller", .bool(s.controller == .you)),
-                ("viewers", .int(s.viewers)))
+                ("viewers", .int(s.viewers)),
+                ("quality", .string(s.quality?.rawValue ?? "custom")),
+                ("windowMatched", s.windowMatched.map { .bool($0) }),
+                ("windowFollowing", s.windowFollowing.map { .bool($0) }),
+                ("backgroundInputOff", backgroundOff.isEmpty ? nil : .object(backgroundOff)),
+                ("takeoverOff", s.takeoverOff.map { .string($0.rawValue) }),
+                ("cursor", s.cursor.map { .string($0.rawValue) }),
+                ("previewPointer", s.previewPointer.map { .bool($0) }))
         case .pong(let c, let s):
             return .obj(("t", .string("pong")), ("c", .double(c)), ("s", .double(s)))
         case .note(let n):
@@ -399,6 +445,12 @@ public enum ServerMessage: Sendable, Equatable {
             return .obj(("t", .string("bye")), ("why", .string(why.rawValue)))
         case .attention:
             return .obj(("t", .string("attention")))
+        case .resizeResult(let action, let why):
+            return .obj(("t", .string("resizeResult")), ("a", .string(action)), ("why", why.map { .string($0.rawValue) }))
+        case .windows(let offers):
+            return .obj(("t", .string("windows")), ("items", .array(offers.map {
+                .obj(("token", .string($0.token)), ("w", .int($0.w)), ("h", .int($0.h)))
+            })))
         case .err(let code, let msg):
             return .obj(("t", .string("err")), ("code", .string(code)), ("msg", .string(msg)))
         case .paste(let n, let ok, let why):

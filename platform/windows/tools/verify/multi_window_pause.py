@@ -25,7 +25,7 @@ import win32con
 import win32file
 import win32gui
 
-from borderless import Page, REPO, available_port_pair, stop, target_socket, until, window
+from borderless import Page, REPO, available_port_pair, click_control, stop, target_socket, until, window
 
 
 def fixture(root, name, resources, icon_color=None):
@@ -228,7 +228,66 @@ def verify_preferences(manager, config_file, profile, hwnd, page, reopen):
     assert saved["url"].endswith("/login") and not win32gui.IsWindow(hwnd)
 
 
-def run(executable, root, attention=False, preferences=False):
+def topmost(hwnd):
+    return bool(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST)
+
+
+def verify_pin(hwnd_a, page_a, hwnd_b, page_b, config, id_a, id_b, origin_a):
+    def button_state(page):
+        return page.evaluate("document.querySelector('[data-action=pin]')?.getAttribute('aria-pressed')")
+
+    def check(pinned):
+        expected = str(pinned).lower()
+        until(lambda: topmost(hwnd_a) == pinned and button_state(page_a) == expected, "A pin state " + expected)
+        assert not topmost(hwnd_b) and button_state(page_b) == "false", "B inherited A's pin"
+        saved = {p["id"]: p.get("always_on_top", False) for p in json.loads(config.read_text("utf-8"))["profiles"]}
+        assert saved[id_a] is pinned and not saved[id_b], saved
+
+    check(False)  # existing profiles without the field
+    offset = len(report(origin_a)["events"])
+    click_control(page_a, "pin")
+    check(True)
+    assert not any(e["t"] == "b" for e in report(origin_a)["events"][offset:]), "local pin sent a remote click"
+    page_a.call("Page.reload")
+    until(lambda: drawn(page_a) > 0 and button_state(page_a) == "true", "reloaded document reads native preference")
+    normal = win32gui.GetWindowRect(hwnd_a)
+    page_a.key("F11", win32con.VK_F11)
+    until(lambda: win32gui.GetWindowRect(hwnd_a) != normal, "A enters fullscreen")
+    check(True)
+    click_control(page_a, "pin")
+    check(False)
+    page_a.key("F11", win32con.VK_F11)
+    until(lambda: win32gui.GetWindowRect(hwnd_a) == normal, "A exits fullscreen")
+    check(False)
+    click_control(page_a, "pin")
+    check(True)
+
+
+def verify_follow(hwnd, page, origin):
+    page.evaluate("if (document.getElementById('toolbar').hidden) window.keyholeToggleToolbar()")
+    until(lambda: page.evaluate("(() => { const b = document.getElementById('btn-window-follow'); return !b.hidden && !b.disabled; })()"),
+          "follow is advertised by both the WebView and the host")
+    page.evaluate("document.getElementById('btn-window-follow').click()")
+    until(lambda: page.evaluate("window.__keyhole.app.state.windowFollowing === true"), "follow confirmed")
+    flags = win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER | win32con.SWP_NOMOVE
+    win32gui.SetWindowPos(hwnd, 0, 0, 0, 560, 460, flags)
+    win32gui.SetWindowPos(hwnd, 0, 0, 0, 620, 560, flags)
+
+    def matched():
+        target = page.evaluate("[document.getElementById('viewport').offsetWidth, document.getElementById('viewport').offsetHeight]")
+        changes = [e for e in report(origin)["events"] if e.get("t") == "resize" and e.get("a") == "update"]
+        return changes and [changes[-1]["w"], changes[-1]["h"]] == target
+
+    until(matched, "the final native window size reaching the stream host")
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    assert (right - left, bottom - top) == (620, 560), "automatic fit overwrote the dragged native size"
+    page.evaluate("document.getElementById('btn-window-follow').click()")
+    until(lambda: page.evaluate("window.__keyhole.app.state.windowFollowing === false"), "follow restored")
+    assert sum(e.get("a") == "restore" and e.get("t") == "resize" for e in report(origin)["events"]) == 1
+    print("follow: native HWND resize reached the host; aspect fit did not overwrite it; restored once")
+
+
+def run(executable, root, attention=False, preferences=False, pin=False, follow_size=False):
     exe = shutil.copy(executable, root)
     local, roaming = root / "Local", root / "Roaming"
     env = dict(os.environ, APPDATA=str(roaming), LOCALAPPDATA=str(local),
@@ -239,6 +298,8 @@ def run(executable, root, attention=False, preferences=False):
         b, origin_b, pass_b = fixture(root, "B", resources, color_b)
         if attention:
             b["close_to_tray"] = False
+        if follow_size:
+            a["fit_window"] = True
         config = roaming / "KeyholeClient"
         config.mkdir(parents=True)
         (config / "profiles.json").write_text(json.dumps(dict(version=1, profiles=[a, b])), encoding="utf-8")
@@ -258,6 +319,21 @@ def run(executable, root, attention=False, preferences=False):
         page_b = login(local, b, origin_b, pass_b, resources)
         verify_window_icons(hwnd_a, a["name"], color_a)
         verify_window_icons(hwnd_b, b["name"], color_b)
+        if follow_size:
+            verify_follow(hwnd_a, page_a, origin_a)
+            return
+        if pin:
+            verify_pin(hwnd_a, page_a, hwnd_b, page_b, config / "profiles.json", a["id"], b["id"], origin_a)
+            page_a.connection.close()
+            page_b.connection.close()
+            stop(app)
+            reopened = subprocess.Popen([exe, "--profile", a["id"]], env=env)
+            resources.callback(stop, reopened)
+            until(lambda: (h := window(reopened.pid, a["name"])) and topmost(h), "pin restored after process restart")
+            open_profile(exe, b, env)
+            until(lambda: (h := window(reopened.pid, b["name"])) and not topmost(h), "B restores at normal level")
+            print("pin: independent native HWND styles, mouse toggle, reload, F11 and process restart verified")
+            return
         if preferences:
             b_frames = drawn(page_b)
             socket = until(lambda: target_socket(local / "KeyholeClient/ManagerWebView2",
@@ -316,9 +392,11 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("--attention", action="store_true", help="exercise real per-app shell notifications")
     parser.add_argument("--preferences", action="store_true", help="exercise live edits and disk failure")
+    parser.add_argument("--pin", action="store_true", help="verify per-window always-on-top and its persisted state")
+    parser.add_argument("--follow-size", action="store_true", help="resize a native HWND and verify the latest shared size and restore")
     args = parser.parse_args()
     test_root = Path(tempfile.mkdtemp(prefix="keyhole-multi-pause-"))
     try:
-        run(args.executable.resolve(strict=True), test_root, args.attention, args.preferences)
+        run(args.executable.resolve(strict=True), test_root, args.attention, args.preferences, args.pin, args.follow_size)
     finally:
         until(lambda: shutil.rmtree(test_root) is None, "WebView2 releasing the temporary test directory")

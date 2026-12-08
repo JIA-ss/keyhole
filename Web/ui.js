@@ -6,7 +6,15 @@ export const STRINGS = {
   en: {
     'title': 'Keyhole',
     'status.connecting': 'Connecting…',
+    'btn.windows': 'Preview windows',
+    'preview.pointerOn': 'Enable clicks and scrolling',
+    'preview.pointerOff': 'Disable clicks and scrolling',
+    'badge.pointer': 'Clicks and scrolling',
+    'preview.item': 'Window {n} · {w} × {h}',
+    'preview.empty': 'No eligible application windows are available.',
+    'preview.ended': 'Preview ended. Open it again from the main window.',
     'status.live': 'Connected',
+    'status.waiting': 'Connected · waiting for video',
     'status.reconnecting': 'Connection lost. Reconnecting…',
     'status.retry_in': 'Connection lost. Retrying in {s} s…',
     'status.too_many': 'Too many browsers are connected. Retrying in {s} s…',
@@ -21,7 +29,23 @@ export const STRINGS = {
     'badge.viewer': 'Watching',
 
     'btn.fit': 'Fit',
+    'btn.match_window': 'Match Mac window',
+    'btn.restore_size': 'Restore Mac size',
+    'btn.window_follow': 'Follow local size',
+    'btn.window_unfollow': 'Stop following and restore',
+    'tip.window_follow': 'Resize this Mac window when you resize the viewer. A local edit on the Mac stops following.',
+    'tip.window_size': 'Resize the Mac app’s main window once to fit this view, or restore its previous size.',
+    'note.window_size_unavailable': 'The Mac window could not be resized. It may have changed or may have a fixed size.',
     'btn.actual': '1:1',
+    'btn.pip': 'Picture-in-picture',
+    'tip.pip': 'Watch this app in a floating window',
+    'hint.pip_failed': 'The browser could not open picture-in-picture.',
+    'quality.label': 'Quality',
+    'quality.tip': 'Changes the shared stream for all viewers. The Mac controls the maximum resolution and frame rate.',
+    'quality.host': 'Host default',
+    'quality.saver': 'Save bandwidth',
+    'quality.detail': 'Prefer detail',
+    'quality.custom': 'Custom',
     'btn.logout': 'Sign out',
     'btn.take': 'Take control',
     'btn.release': 'Release control',
@@ -39,6 +63,7 @@ export const STRINGS = {
     'tip.mode': 'Background keeps the Mac cursor still; takeover moves the real cursor',
 
     'placeholder.waiting': 'Waiting for the first picture…',
+    'placeholder.disconnected': 'Video disconnected',
     'placeholder.noscript': 'Keyhole needs JavaScript to show the app.',
 
     'banner.cleartext': 'Unencrypted connection: anyone on this network path can watch and modify this session.',
@@ -68,7 +93,8 @@ export const STRINGS = {
     'stats.fps': '{n} fps',
     'stats.kbps': '{n} kbit/s',
     'stats.mbps': '{n} Mbit/s',
-    'stats.latency': '{n} ms',
+    'stats.rtt': 'Round trip {n} ms',
+    'stats.latency': 'Capture to draw ≈{n} ms',
 
     'note.policy_chord': 'That shortcut is not allowed.',
     'note.policy_key': 'That key is not allowed.',
@@ -85,7 +111,27 @@ export const STRINGS = {
     'note.newline_removed': 'Line breaks and tabs were removed from the text.',
     'note.text_rejected': 'That text cannot be sent.',
     'note.drag_unsupported': 'Dragging is not supported for this app.',
-    'note.side_effect': 'An input method was turned off because it disturbed the Mac.',
+    'note.side_effect': 'The Mac reported an input restriction. See Input status for details.',
+    'note.background_profile_off': 'The target app’s Mac input configuration disables this background action.',
+    'note.background_focus_changed': 'The foreground app changed on the Mac. This background input is paused. See Input status.',
+    'note.takeover_not_front': 'The target app was not confirmed in front. This takeover action was refused.',
+    'note.takeover_restore_failed': 'Keyhole could not restore the previous Mac app. Takeover is disabled for this service run.',
+    'input.limits': 'Input status',
+    'input.close': 'Close',
+    'input.pointer': 'mouse clicks and dragging',
+    'input.wheel': 'scrolling',
+    'input.key': 'keys and shortcuts',
+    'input.text': 'text entry',
+    'input.mode': 'takeover',
+    'input.legacy_pointer': 'mouse input, including scrolling',
+    'input.separator': ', ',
+    'input.profile': 'This app’s Mac configuration disables background delivery for {types}.',
+    'input.quarantine': 'The Mac service previously paused background delivery for {types} after a foreground change. Restart this app’s Keyhole service on the Mac to reset the protection.',
+    'input.alternative': 'For mouse clicks or scrolling, the controller can explicitly select Takeover while the Mac is idle.',
+    'input.takeover_off': 'Takeover is disabled because restoring the previous Mac app failed. Restart the app’s Keyhole service on the Mac to reset it.',
+    'input.legacy': 'The Mac service previously reported a restriction for {types}. This server did not provide the cause or say whether it is still active.',
+    'input.notice_focus': 'The foreground app changed on the Mac. Background delivery for {types} is paused. See Input status.',
+    'input.notice_profile': 'The Mac configuration for this app disables background delivery for {types}.',
     'note.rate': 'Too fast: some input was dropped.',
     'note.input_overflow': 'Input queue is full: some input was dropped.',
     'note.secure_input': 'A password field on the Mac is blocking this.',
@@ -142,7 +188,15 @@ export const STRINGS = {
   'zh-CN': {
     'title': 'Keyhole',
     'status.connecting': '正在连接…',
+    'btn.windows': '独立窗口预览',
+    'preview.pointerOn': '启用点击和滚动',
+    'preview.pointerOff': '关闭点击和滚动',
+    'badge.pointer': '点击和滚动',
+    'preview.item': '窗口 {n} · {w} × {h}',
+    'preview.empty': '当前没有可独立预览的应用窗口。',
+    'preview.ended': '预览已结束，可从主窗口重新打开。',
     'status.live': '已连接',
+    'status.waiting': '已连接，等待画面',
     'status.reconnecting': '连接已断开，正在重连…',
     'status.retry_in': '连接已断开，{s} 秒后重试…',
     'status.too_many': '连接的浏览器过多，{s} 秒后重试…',
@@ -157,7 +211,17 @@ export const STRINGS = {
     'badge.viewer': '观看中',
 
     'btn.fit': '适应窗口',
+    'btn.match_window': '匹配 Mac 窗口',
+    'btn.restore_size': '还原 Mac 窗口尺寸',
+    'btn.window_follow': '跟随本地大小',
+    'btn.window_unfollow': '停止跟随并还原',
+    'tip.window_follow': '拖动本地窗口边缘时同步调整 Mac 原窗口。在 Mac 手动调整原窗口会停止跟随。',
+    'tip.window_size': '将 Mac 应用主窗口调整到当前视图大小一次，或还原之前的尺寸。',
+    'note.window_size_unavailable': '无法调整 Mac 窗口。窗口可能已变化或尺寸固定。',
     'btn.actual': '1:1',
+    'btn.pip': '画中画',
+    'tip.pip': '在悬浮小窗中观看这个应用',
+    'hint.pip_failed': '浏览器未能打开画中画。',
     'btn.logout': '退出登录',
     'btn.take': '接管控制',
     'btn.release': '放弃控制',
@@ -171,10 +235,17 @@ export const STRINGS = {
 
     'tip.fit': '缩放画面以适应此窗口',
     'tip.actual': '每个 Mac 点对应一个 CSS 像素',
+    'quality.label': '画质',
+    'quality.tip': '调整所有观看者共享的画面。最高分辨率和帧率由 Mac 决定。',
+    'quality.host': '主机默认',
+    'quality.saver': '节省流量',
+    'quality.detail': '优先细节',
+    'quality.custom': '自定义',
     'tip.paste': '选择 Ctrl/Cmd+V 粘贴哪一方的剪贴板',
     'tip.mode': '后台模式不移动 Mac 光标；接管模式会移动真实光标',
 
     'placeholder.waiting': '正在等待第一帧画面…',
+    'placeholder.disconnected': '画面已断开',
     'placeholder.noscript': 'Keyhole 需要 JavaScript 才能显示应用。',
 
     'banner.cleartext': '连接未加密：此网络路径上的任何人都可以查看并篡改本次会话。',
@@ -204,7 +275,8 @@ export const STRINGS = {
     'stats.fps': '{n} 帧/秒',
     'stats.kbps': '{n} kbit/s',
     'stats.mbps': '{n} Mbit/s',
-    'stats.latency': '{n} 毫秒',
+    'stats.rtt': '连接往返 {n} 毫秒',
+    'stats.latency': '采集到绘制 ≈{n} 毫秒',
 
     'note.policy_chord': '不允许使用该快捷键。',
     'note.policy_key': '不允许使用该按键。',
@@ -221,7 +293,27 @@ export const STRINGS = {
     'note.newline_removed': '文本中的换行和制表符已被移除。',
     'note.text_rejected': '该文本无法发送。',
     'note.drag_unsupported': '此应用不支持拖动。',
-    'note.side_effect': '一种输入方式因干扰了 Mac 已被关闭。',
+    'note.side_effect': 'Mac 服务报告了一项输入限制。可在工具栏的「输入状态」查看。',
+    'note.background_profile_off': 'Mac 上这个应用的配置未启用这类后台输入。',
+    'note.background_focus_changed': 'Mac 前台应用发生了变化，服务已暂停这类后台输入。可在「输入状态」查看。',
+    'note.takeover_not_front': '未能确认目标应用在 Mac 前台，这一次接管操作未送出。',
+    'note.takeover_restore_failed': '未能还原 Mac 原先的前台应用，本次服务运行已停用接管。',
+    'input.limits': '输入状态',
+    'input.close': '关闭',
+    'input.pointer': '鼠标点击和拖动',
+    'input.wheel': '滚动',
+    'input.key': '按键和快捷键',
+    'input.text': '文字输入',
+    'input.mode': '接管',
+    'input.legacy_pointer': '鼠标操作（包括滚动）',
+    'input.separator': '、',
+    'input.profile': 'Mac 上这个应用的配置未启用{types}的后台投递。',
+    'input.quarantine': 'Mac 服务此前检测到前台应用切换，已暂停{types}的后台投递。重启 Mac 上这个应用对应的 Keyhole 服务可清除这次暂停。',
+    'input.alternative': '需要点击或滚动时，控制者也可以在 Mac 空闲时主动切到接管模式。',
+    'input.takeover_off': '服务此前未能还原 Mac 原先的前台应用，本次运行已停用接管。重启 Mac 上这个应用对应的 Keyhole 服务可恢复。',
+    'input.legacy': 'Mac 服务此前报告过输入限制，涉及{types}。这个服务版本没有提供原因，也没有说明限制是否仍在生效。',
+    'input.notice_focus': 'Mac 前台应用发生了变化，已暂停{types}的后台投递。可在「输入状态」查看恢复方法。',
+    'input.notice_profile': 'Mac 上这个应用的配置未启用{types}的后台投递。',
     'note.rate': '操作过快，部分输入已丢弃。',
     'note.input_overflow': '输入队列已满，部分输入已丢弃。',
     'note.secure_input': 'Mac 上的密码输入框阻止了此操作。',
@@ -299,6 +391,13 @@ export function translator(locale) {
 }
 
 // Whether this client may send input right now.
+const TARGET_CURSORS = new Set(['text', 'pointer', 'crosshair', 'grab', 'grabbing', 'ew-resize', 'ns-resize', 'not-allowed']);
+
+export function targetCursor(state, controlling) {
+  return controlling && state?.session === 'ok' && state.capture === 'running' && state.mode === 'takeover' &&
+    state.input === 'on' && TARGET_CURSORS.has(state.cursor) ? state.cursor : '';
+}
+
 export function inputAllowed(hello, state, isController) {
   if (!hello || !state) return false;
   if (hello.caps && hello.caps.input === false) return false;
@@ -349,14 +448,32 @@ export function bannersFor(hello, state, ctx = {}) {
   return out;
 }
 
-export function formatStats(t, { fps, kbps, latencyMs }) {
+export function formatStats(t, { fps, kbps, rttMs, latencyMs }) {
   const parts = [];
   if (Number.isFinite(fps)) parts.push(t('stats.fps', { n: Math.round(fps) }));
   if (Number.isFinite(kbps)) {
     parts.push(kbps >= 1000 ? t('stats.mbps', { n: (kbps / 1000).toFixed(1) }) : t('stats.kbps', { n: Math.round(kbps) }));
   }
+  if (Number.isFinite(rttMs) && rttMs >= 0) parts.push(t('stats.rtt', { n: Math.round(rttMs) }));
   if (Number.isFinite(latencyMs) && latencyMs >= 0) parts.push(t('stats.latency', { n: Math.round(latencyMs) }));
   return parts.join(' · ');
+}
+
+export function describeInputLimits(t, state, legacyKinds, takeoverAvailable) {
+  const off = state?.backgroundInputOff || {};
+  const kinds = ['pointer', 'wheel', 'key', 'text'];
+  const lines = [];
+  for (const [reason, message] of [['background_focus_changed', 'input.quarantine'], ['background_profile_off', 'input.profile']]) {
+    const names = kinds.filter(k => off[k] === reason).map(k => t('input.' + k));
+    if (names.length) lines.push(t(message, { types: names.join(t('input.separator')) }));
+  }
+  if (state?.takeoverOff === 'takeover_restore_failed') lines.push(t('input.takeover_off'));
+  else if (takeoverAvailable && state?.mode === 'background' && (off.pointer || off.wheel)) lines.push(t('input.alternative'));
+  if (!lines.length && legacyKinds?.size) {
+    const names = [...legacyKinds].map(k => t(k === 'pointer' ? 'input.legacy_pointer' : 'input.' + k));
+    lines.push(t('input.legacy', { types: names.join(t('input.separator')) }));
+  }
+  return lines;
 }
 
 const TOAST_MS = 4000;
@@ -394,8 +511,8 @@ export class UI {
 
   setConnection(state, params) {
     const el = this.$('status');
-    el.dataset.state = state === 'live' ? 'live' : state === 'connecting' ? 'connecting' : 'down';
-    const key = { live: 'status.live', connecting: 'status.connecting', reconnecting: 'status.reconnecting',
+    el.dataset.state = state === 'live' ? 'live' : state === 'connecting' || state === 'waiting' ? 'connecting' : 'down';
+    const key = { live: 'status.live', waiting: 'status.waiting', connecting: 'status.connecting', reconnecting: 'status.reconnecting',
                   retry: 'status.retry_in', too_many: 'status.too_many', ended: 'status.ended',
                   version: 'status.version', shutdown: 'status.shutdown' }[state] || 'status.connecting';
     this.$('status-text').textContent = this.t(key, params);
@@ -443,12 +560,43 @@ export class UI {
     if (mode) el.textContent = this.t(mode === 'takeover' ? 'btn.mode_takeover' : 'btn.mode_background');
   }
 
+  setQuality(preset) {
+    const control = this.$('quality-control');
+    control.hidden = !['host', 'saver', 'detail', 'custom'].includes(preset);
+    if (!control.hidden) this.$('quality').value = preset;
+  }
+
+  setWindowSize(matched, drawable, followAvailable, following, stopping) {
+    const el = this.$('btn-window-size');
+    el.hidden = typeof matched !== 'boolean' || following;
+    el.disabled = !matched && !drawable;
+    if (!el.hidden) el.textContent = this.t(matched ? 'btn.restore_size' : 'btn.match_window');
+    const follow = this.$('btn-window-follow');
+    follow.hidden = !followAvailable || (matched && !following);
+    follow.disabled = stopping || (!following && !drawable);
+    follow.textContent = this.t(following ? 'btn.window_unfollow' : 'btn.window_follow');
+    follow.setAttribute('aria-pressed', String(following));
+  }
+
   setStats(values) {
     this.$('stats').textContent = values ? formatStats(this.t, values) : '';
   }
 
-  setPlaceholder(visible) {
-    this.$('placeholder').hidden = !visible;
+  setInputLimits(state, legacyKinds, takeoverAvailable) {
+    const lines = describeInputLimits(this.t, state, legacyKinds, takeoverAvailable);
+    this.$('btn-input-limits').hidden = !lines.length;
+    this.$('input-limits-description').textContent = lines.join('\n\n');
+    if (!lines.length && this.$('dlg-input-limits').open) this.$('dlg-input-limits').close();
+  }
+
+  clearTransientToasts() {
+    for (const text of this.toasts.keys()) this.dropToast(text);
+  }
+
+  setPlaceholder(visible, key = 'placeholder.waiting') {
+    const el = this.$('placeholder');
+    if (visible) el.textContent = this.t(key);
+    el.hidden = !visible;
   }
 
   // Replaces the visible banners with `list` (from bannersFor), keeping elements that stay.
@@ -676,6 +824,12 @@ export class UI {
 
   // A server `note`: why the last input was not delivered, or why a copy on the Mac is not offered.
   note(m) {
+    if (['pointer', 'wheel', 'key', 'text'].includes(m.kind) &&
+        (m.why === 'background_focus_changed' || m.why === 'background_profile_off')) {
+      this.toast(this.t(m.why === 'background_focus_changed' ? 'input.notice_focus' : 'input.notice_profile',
+        { types: this.t('input.' + m.kind) }));
+      return;
+    }
     const own = `note.${m.kind}_${m.why}`; // a reason that reads differently for this kind (clip + rate)
     if (Object.hasOwn(STRINGS.en, own)) {
       this.toast(this.t(own));

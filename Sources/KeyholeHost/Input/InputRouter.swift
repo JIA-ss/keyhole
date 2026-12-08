@@ -82,12 +82,13 @@ public struct ResolvedKey: Sendable, Equatable {
 /// and gate D (the backend, watched by the side-effect monitor).
 ///
 /// With `--view-only` no router is constructed at all.
-public final class InputRouter: InputSink, @unchecked Sendable {
+public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, @unchecked Sendable {
     public struct Options: Sendable {
         public var keyPolicy: KeyPolicyOptions
         public var pointer: PointerOptions
         /// `--unsafe-no-panel-guard`: classification is CG-only and file panels become operable.
         public var unsafeNoPanelGuard: Bool
+        public var allowWindowResize = false
 
         public init(keyPolicy: KeyPolicyOptions = KeyPolicyOptions(), pointer: PointerOptions = PointerOptions(),
                     unsafeNoPanelGuard: Bool = false) {
@@ -99,6 +100,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         public init(config: Config) {
             self.init(keyPolicy: config.keyPolicyOptions, pointer: config.pointerOptions,
                       unsafeNoPanelGuard: config.unsafeNoPanelGuard)
+            allowWindowResize = config.allowWindowResize && !config.unsafeNoPanelGuard && !config.testDryInput
         }
     }
 
@@ -122,8 +124,17 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         public var sideEffects = 0
     }
 
-    enum ActionKind: Hashable, Sendable {
+    enum ActionKind: String, Hashable, Sendable {
         case pointer, wheel, key, text
+
+        var noteKind: NoteKind {
+            switch self {
+            case .pointer: return .pointer
+            case .wheel: return .wheel
+            case .key: return .key
+            case .text: return .text
+            }
+        }
     }
 
     private struct Shared: Sendable {
@@ -136,6 +147,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         /// one of them is a release (`submitRelease`); an up for any other key has nothing to release.
         var keysWanted: Set<UInt16> = []
         var lastStatus: InputSinkStatus?
+        var windowMatched = false
+        var windowFollowing = false
         var stats = Stats()
         /// Paste jobs that are queued and not yet taken by the `input` queue.
         var pasteTickets: [UInt64: PasteWaiter] = [:]
@@ -148,6 +161,16 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     private let options: Options
+    /// Owned by the input queue. The shared boolean is the net queue's read-only status.
+    private var matchedWindow: MatchedWindow? {
+        didSet {
+            shared.withLock {
+                $0.windowMatched = matchedWindow != nil
+                $0.windowFollowing = matchedWindow?.following == true
+            }
+            if (oldValue == nil) != (matchedWindow == nil) { onStatusChange?() }
+        }
+    }
     private weak var environment: InputEnvironment?
     private let panelGuard: PanelGuarding?
     private let background: InputBackend
@@ -161,7 +184,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     private let policy: KeyPolicy
     private let jobs = InputQueue()
     private let shared = Locked(Shared())
-    private let disabledKinds = Locked<Set<ActionKind>>([])
+    private let backgroundOff = Locked<[ActionKind: NoteReason]>([:])
     private var timer: DispatchSourceTimer?
 
     // `input` queue only.
@@ -182,6 +205,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     public var onStatusChange: (() -> Void)?
     /// A refusal that was decided after `submit` returned, for the controller.
     public var onNote: ((NoteKind, NoteReason) -> Void)?
+    public var onScopedNote: ((UInt64, NoteKind, NoteReason) -> Void)?
+    public var inputEpoch: UInt64 { jobs.epoch }
 
     public init(options: Options, environment: InputEnvironment, panelGuard: PanelGuarding?, background: InputBackend,
                 takeover: TakeoverBackend? = nil, layout: LayoutMap, monitor: SideEffectMonitor? = nil,
@@ -199,6 +224,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         self.queue = queue
         self.log = log
         self.policy = KeyPolicy(options: options.keyPolicy)
+        takeover?.onRestoreFailure = { [weak self] in self?.onStatusChange?() }
     }
 
     deinit {
@@ -240,11 +266,31 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     public var status: InputSinkStatus {
         let gate = gateState
         let mode = shared.value.mode
-        let pointerEnabled = !disabledKinds.value.contains(.pointer)
+        let pointerEnabled = deliveryRefusal(.pointer, using: backendForRelease(mode: mode)) == nil
         let usingTakeover = mode == .takeover && takeover?.disabled == false
-        return InputSinkStatus(permitted: gate.permitted, state: InputGate.inputState(gate), mode: mode,
+        var result = InputSinkStatus(permitted: gate.permitted, state: InputGate.inputState(gate), mode: mode,
                                hover: pointerEnabled && usingTakeover,
-                               drag: pointerEnabled && (mode == .takeover ? usingTakeover : background.supportsDrag))
+                               drag: pointerEnabled && (mode == .takeover ? usingTakeover : background.supportsDrag),
+                               windowMatched: options.allowWindowResize && guardAvailable ? shared.value.windowMatched : nil,
+                               windowFollowing: shared.value.windowFollowing)
+        result.backgroundInputOff = Dictionary(uniqueKeysWithValues: backgroundOff.value.map { ($0.key.rawValue, $0.value) })
+        if takeover?.disabled == true { result.takeoverOff = .takeoverRestoreFailed }
+        return result
+    }
+
+    public func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void) {
+        queue.async {
+            let current = self.status
+            guard current.state == .on, current.hover, current.mode == .takeover, let takeover = self.takeover else {
+                completion(nil)
+                return
+            }
+            let epoch = self.jobs.epoch
+            takeover.readCursor(replyOn: self.queue) { shape in
+                let current = self.status
+                completion(self.jobs.epoch == epoch && current.state == .on && current.mode == .takeover && current.hover ? shape : nil)
+            }
+        }
     }
 
     public var stats: Stats { shared.value.stats }
@@ -261,24 +307,40 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     public func apply(profile: TargetProfile) {
         queue.async { [weak self] in
             guard let self else { return }
-            if profile.click != .l1 { self.disable(.pointer) }
-            if profile.scroll != .l1 { self.disable(.wheel) }
-            if profile.key != .l1 { self.disable(.key) }
-            if profile.text != .l1 { self.disable(.text) }
+            if profile.click != .l1 { self.disable(.pointer, reason: .backgroundProfileOff) }
+            if profile.scroll != .l1 { self.disable(.wheel, reason: .backgroundProfileOff) }
+            if profile.key != .l1 { self.disable(.key, reason: .backgroundProfileOff) }
+            if profile.text != .l1 { self.disable(.text, reason: .backgroundProfileOff) }
         }
     }
 
     /// Switches one kind of action off for the rest of the run. What that kind still holds in the
     /// target is released first: a button or key that went down before the switch must not stay down
-    /// (design 9.1), and the release path is not subject to `disabledKinds` anyway.
-    private func disable(_ kind: ActionKind) {
-        guard !disabledKinds.value.contains(kind) else { return }
+    /// (design 9.1), and the release path can still deliver the matching up.
+    private func disable(_ kind: ActionKind, reason: NoteReason) {
+        guard backgroundOff.value[kind] == nil else { return }
         switch kind {
         case .pointer: releaseButton(backend: backendForRelease())
         case .key: releaseKeys(backend: backendForRelease())
         case .wheel, .text: break
         }
-        disabledKinds.withLock { $0.insert(kind) }
+        backgroundOff.withLock { $0[kind] = reason }
+        onStatusChange?()
+    }
+
+    private func deliveryRefusal(_ kind: ActionKind, using backend: InputBackend) -> NoteReason? {
+        if let takeover, backend === takeover {
+            if takeover.disabled { return .takeoverRestoreFailed }
+            // Only the pointer and scroll have a separate guarded backend. Key/text/paste
+            // retain the background restrictions even when the optional HID key path is enabled.
+            if kind == .pointer || kind == .wheel { return nil }
+        }
+        return backgroundOff.value[kind]
+    }
+
+    private func report(_ kind: NoteKind, _ why: NoteReason, epoch: UInt64) {
+        if let onScopedNote { onScopedNote(epoch, kind, why) }
+        else { onNote?(kind, why) }
     }
 
     /// "Pause input" on the Mac: nothing more is delivered, held keys and buttons are released.
@@ -299,6 +361,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         if activePointerBackend !== background { background.idle() }
         // Permissions and the guard can change while the server runs.
         if tickCount % 8 == 0 {
+            if let receipt = matchedWindow, !stillMatches(receipt) { matchedWindow = nil }
             let now = status
             let changed = shared.withLock { s -> Bool in
                 defer { s.lastStatus = now }
@@ -359,7 +422,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             shared.withLock { $0.buttonWanted = down }
         case .move(let g, let x, let y, let buttons, let mods):
             let state = shared.value
-            let mayHover = buttons == 0 && state.mode == .takeover && takeover?.disabled == false && !disabledKinds.value.contains(.pointer)
+            let mayHover = buttons == 0 && state.mode == .takeover && takeover?.disabled == false && deliveryRefusal(.pointer, using: backendForRelease(mode: state.mode)) == nil
             guard state.grabActive || state.buttonWanted || mayHover else { return nil }
             let flags = EventFlags(mods: PointerPolicy.pointerFlags(wire: mods, options: options.pointer))
             job = .move(g: g, x: x, y: y, flags: flags, mayHover: mayHover)
@@ -494,6 +557,14 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.releaseAll()
+            switch reason {
+            case .hostLocked:
+                self.matchedWindow = nil
+            case .controllerChanged, .controllerDisconnected, .sessionEnded, .shutdown:
+                _ = self.restoreWindow()
+            case .released, .controllerSilent:
+                break
+            }
             if reason == .released || reason == .shutdown || reason == .controllerChanged || reason == .controllerDisconnected || reason == .sessionEnded {
                 self.takeover?.finish()
             }
@@ -522,10 +593,93 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         return nil
     }
 
+    public func resizeWindow(_ request: WindowResizeRequest, completion: @escaping (NoteReason?) -> Void) {
+        guard options.allowWindowResize, panelGuard?.isAvailable == true else { completion(.windowSizeUnavailable); return }
+        let epoch = jobs.epoch
+        queue.async { [weak self] in
+            guard let self, self.jobs.epoch == epoch else { completion(.notController); return }
+            if let why = InputGate.refusal(self.gateState) { completion(why); return }
+            switch request {
+            case .restore:
+                completion(self.restoreWindow())
+            case .match(let g, let width, let height):
+                completion(self.matchWindow(g: g, width: width, height: height, epoch: epoch, following: false, start: true))
+            case .follow(let g, let width, let height, let start):
+                let why = self.matchWindow(g: g, width: width, height: height, epoch: epoch, following: true, start: start)
+                if !start, let why, why != .staleGeom, self.matchedWindow?.following == true { _ = self.restoreWindow() }
+                completion(why)
+            }
+        }
+    }
+
+    private func matchWindow(g: UInt32, width: Int, height: Int, epoch: UInt64, following: Bool, start: Bool) -> NoteReason? {
+        let receipt = matchedWindow
+        guard start ? receipt == nil : receipt?.following == true, let environment, let panelGuard,
+              let pid = environment.targetGroup?.mainPid,
+              let stamp = ProcessStamp.of(pid) else { return .windowSizeUnavailable }
+        if let receipt, !stillMatches(receipt) {
+            matchedWindow = nil
+            return .windowSizeUnavailable
+        }
+        let focus = panelGuard.focusVerdict(pid: pid)
+        if let receipt, focus.cls != .standard || focus.windowId != receipt.id {
+            _ = restoreWindow()
+            return .blockedWindow
+        }
+        guard let geometry = environment.geometry(for: g) else {
+            if following { environment.forceRefresh(); return .staleGeom }
+            return .windowSizeUnavailable
+        }
+        guard focus.cls == .standard, let id = focus.windowId,
+              let pictured = geometry.windows.first(where: { $0.id == id && $0.pid == pid && $0.cls == .standard })
+        else { return .blockedWindow }
+        let snapshot = environment.snapshotNow()
+        guard let live = snapshot.target.first(where: { $0.id == id && $0.pid == pid && $0.cls == .standard && $0.layer == 0 }),
+              live.rect == pictured.rect else {
+            if following { environment.forceRefresh() }
+            return .staleGeom
+        }
+        guard let display = WindowTracker.display(holding: [live.rect], displays: snapshot.displays),
+              let requested = MatchedWindow.size(width: width, height: height, from: live.rect, on: display)
+        else { return .windowSizeUnavailable }
+        if let receipt, !receipt.stillMatches(live, pid: pid, process: stamp) {
+            matchedWindow = nil
+            return .windowSizeUnavailable
+        }
+        guard let applied = panelGuard.resizeWindow(pid: pid, id: id, lookup: .focusedMain, expected: live.rect, requested: requested,
+            authorized: { self.jobs.epoch == epoch && InputGate.refusal(self.gateState) == nil &&
+                environment.targetGroup?.mainPid == pid && ProcessStamp.of(pid) == stamp }) else { return .windowSizeUnavailable }
+        if following || applied != live.rect.size {
+            matchedWindow = MatchedWindow(pid: pid, process: stamp, id: id, origin: live.rect.origin,
+                                          original: receipt?.original ?? live.rect.size, applied: applied, following: following)
+            if applied != live.rect.size { environment.forceRefresh() }
+        }
+        return nil
+    }
+
+    private func stillMatches(_ receipt: MatchedWindow) -> Bool {
+        guard let environment, InputGate.refusal(gateState) == nil else { return false }
+        let window = environment.snapshotNow().target.first { $0.id == receipt.id }
+        return receipt.stillMatches(window, pid: environment.targetGroup?.mainPid, process: ProcessStamp.of(receipt.pid))
+    }
+
+    private func restoreWindow() -> NoteReason? {
+        guard let receipt = matchedWindow else { return nil }
+        defer { matchedWindow = nil }
+        guard stillMatches(receipt), let panelGuard,
+              panelGuard.resizeWindow(pid: receipt.pid, id: receipt.id, lookup: .recordedWindow,
+                expected: CGRect(origin: receipt.origin, size: receipt.applied),
+                requested: receipt.original, authorized: { InputGate.refusal(self.gateState) == nil &&
+                    self.environment?.targetGroup?.mainPid == receipt.pid && ProcessStamp.of(receipt.pid) == receipt.process }) == receipt.original
+        else { return .windowSizeUnavailable }
+        environment?.forceRefresh()
+        return nil
+    }
+
     public func setMode(_ mode: InputMode) -> NoteReason? {
         if mode == .takeover {
             guard let takeover else { return .noPermission }
-            if takeover.disabled { return .sideEffect }
+            if takeover.disabled { return .takeoverRestoreFailed }
         }
         let changed = shared.withLock { s -> Bool in
             guard s.mode != mode else { return false }
@@ -577,7 +731,11 @@ public final class InputRouter: InputSink, @unchecked Sendable {
 
     private func refuse(_ job: InputQueue.Job, _ why: NoteReason, notify: Bool = true) {
         shared.withLock { $0.stats.dropped += 1 }
-        if notify, jobs.isCurrent(job) { onNote?(job.payload.noteKind, why) }
+        if notify, jobs.isCurrent(job) {
+            if case .wheel = job.payload, why == .backgroundProfileOff || why == .backgroundFocusChanged {
+                report(.wheel, why, epoch: job.epoch)
+            } else { report(job.payload.noteKind, why, epoch: job.epoch) }
+        }
     }
 
     /// Gate A, immediately before a post. `false` means the job must not be delivered.
@@ -641,7 +799,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         }
         guard jobs.isCurrent(job) else { return answer(.notController) }
         if let why = InputGate.refusal(gateState) { return answer(why) }
-        guard !disabledKinds.value.contains(.key) else { return answer(.sideEffect) }
+        if let why = deliveryRefusal(.key, using: activePointerBackend) { return answer(why) }
         guard let transfer else { return answer(.viewOnly) }
         guard let focus = focus() else { return answer(.outsideTarget) }
         guard focus.cls.allowsKeys else { return answer(.blockedWindow) }
@@ -667,12 +825,12 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         let flags = CGEventFlags(cgFlags(mods: .command, vk: vk))
         let route = focus.route(.menuShortcut)
         let backend = activePointerBackend
-        if let why = attempt(.key, { try backend.key(vk: vk, down: true, flags: flags, route: route, repeat: false) }) {
+        if let why = attempt(.key, using: backend, { try backend.key(vk: vk, down: true, flags: flags, route: route, repeat: false) }) {
             transfer.pasteRefused(prepared, why: why)
             return answer(why)
         }
         // The up belongs to a delivered down: it is posted whatever the state is now.
-        let up = attempt(.key, isRelease: true) { try backend.key(vk: vk, down: false, flags: flags, route: route, repeat: false) }
+        let up = attempt(.key, using: backend, isRelease: true) { try backend.key(vk: vk, down: false, flags: flags, route: route, repeat: false) }
         if let up {
             transfer.pasteRefused(prepared, why: up)
             return answer(up)
@@ -683,9 +841,10 @@ public final class InputRouter: InputSink, @unchecked Sendable {
 
     /// One backend call under the side-effect monitor, for a caller that reports the refusal itself.
     /// Returns the reason when the call was refused.
-    private func attempt(_ kind: ActionKind, isRelease: Bool = false, _ body: () throws -> Void) -> NoteReason? {
-        if !isRelease, disabledKinds.value.contains(kind) { return .sideEffect }
-        let watching = shared.value.mode == .background ? monitor : nil
+    private func attempt(_ kind: ActionKind, using backend: InputBackend, isRelease: Bool = false, _ body: () throws -> Void) -> NoteReason? {
+        if !isRelease, let why = deliveryRefusal(kind, using: backend) { return why }
+        let watching = backend === background && shared.value.mode == .background ? monitor : nil
+        let observedEpoch = jobs.epoch
         let before = watching?.sample()
         do {
             try body()
@@ -695,25 +854,20 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             return .noPermission
         }
         shared.withLock { $0.stats.delivered += 1 }
-        if let watching, let before {
-            for delay in SideEffectMonitor.checkDelays {
-                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    self?.handle(watching.check(since: before), kind: kind)
-                }
-            }
-        }
+        observe(watching, before: before, kind: kind, epoch: observedEpoch, announce: true)
         return nil
     }
 
     /// Runs one backend call under the side-effect monitor.
     /// - Parameter isRelease: the call posts the up of something that is held. A kind of action that
     ///   was switched off refuses new input only; what went down before must still come up.
-    private func deliver(_ kind: ActionKind, job: InputQueue.Job?, isRelease: Bool = false, _ body: () throws -> Void) -> Bool {
-        if !isRelease, disabledKinds.value.contains(kind) {
-            if let job { refuse(job, .sideEffect) }
+    private func deliver(_ kind: ActionKind, using backend: InputBackend, job: InputQueue.Job?, isRelease: Bool = false, _ body: () throws -> Void) -> Bool {
+        if !isRelease, let why = deliveryRefusal(kind, using: backend) {
+            if let job { refuse(job, why) }
             return false
         }
-        let watching = shared.value.mode == .background ? monitor : nil
+        let watching = backend === background && shared.value.mode == .background ? monitor : nil
+        let observedEpoch = job?.epoch ?? jobs.epoch
         let before = watching?.sample()
         do {
             try body()
@@ -726,18 +880,22 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             return false
         }
         shared.withLock { $0.stats.delivered += 1 }
-        if let watching, let before {
-            for delay in SideEffectMonitor.checkDelays {
-                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    self?.handle(watching.check(since: before), kind: kind)
-                }
-            }
-        }
+        observe(watching, before: before, kind: kind, epoch: observedEpoch, announce: job != nil)
         return true
     }
 
-    private func handle(_ effects: [SideEffect], kind: ActionKind) {
-        guard shared.value.mode == .background else { return }
+    private func observe(_ monitor: SideEffectMonitor?, before: SideEffectSample?, kind: ActionKind, epoch: UInt64, announce: Bool) {
+        guard let monitor, let before else { return }
+        for delay in SideEffectMonitor.checkDelays {
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.jobs.epoch == epoch, self.shared.value.mode == .background else { return }
+                self.handle(monitor.check(since: before), kind: kind, epoch: epoch, announce: announce)
+            }
+        }
+    }
+
+    private func handle(_ effects: [SideEffect], kind: ActionKind, epoch: UInt64, announce: Bool) {
+        guard jobs.epoch == epoch, shared.value.mode == .background else { return }
         for effect in effects {
             shared.withLock { $0.stats.sideEffects += 1 }
             switch effect {
@@ -747,16 +905,62 @@ public final class InputRouter: InputSink, @unchecked Sendable {
                 reactions.primerLeaked()
                 log.warn("side effect: the real cursor moved; the primer move is now off")
             case .frontChanged(let from, _):
-                guard !disabledKinds.value.contains(kind) else { continue }
+                guard backgroundOff.value[kind] == nil else { continue }
                 reactions.revertFront(from)
-                disable(kind)
-                onNote?(kind == .key ? .key : (kind == .text ? .text : .pointer), .sideEffect)
-                log.warn("side effect: the front application changed; this kind of input is now off")
+                disable(kind, reason: .backgroundFocusChanged)
+                if announce { report(kind.noteKind, .backgroundFocusChanged, epoch: epoch) }
+                log.warn("front application changed after background input; background action disabled", ["kind": kind.noteKind])
             }
         }
     }
 
     // MARK: Pointer
+
+    // Preview geometry belongs to the one captured window. Never look up a child g in the
+    // main pipeline (the two picture histories have independent geometry IDs).
+    func performPreviewGesture(_ gesture: PreviewGesture, in window: PreviewWindow, picture: CGRect,
+        x: Double, y: Double, authorized: @escaping () -> Bool, completion: @escaping (NoteReason?) -> Void) {
+        let epoch = jobs.epoch
+        let submitted = clock.monotonic()
+        queue.async {
+            func admission() -> NoteReason? {
+                guard authorized(), self.jobs.epoch == epoch else { return .notController }
+                if let why = InputGate.refusal(self.gateState) { return why }
+                guard self.clock.monotonic() - submitted < 1 else { return .staleGeom }
+                guard self.shared.value.mode == .background, !self.grab.isActive, self.keys.isEmpty else { return .busy }
+                return nil
+            }
+            if let why = admission() { completion(why); return }
+            guard let backend = self.background as? PreviewGesturePosting,
+                  let environment = self.environment, let guarder = self.panelGuard, guarder.isAvailable,
+                  !self.options.unsafeNoPanelGuard, environment.targetGroup?.mainPid == window.pid,
+                  x.isFinite, y.isFinite, (0..<1).contains(x), (0..<1).contains(y) else {
+                completion(.blockedWindow); return
+            }
+            let local = CGPoint(x: x * picture.width, y: y * picture.height)
+            let point = CGPoint(x: picture.minX + local.x, y: picture.minY + local.y)
+            func topWindow() -> WindowRect? {
+                guard let top = NativeWindowHit.front(in: environment.snapshotNow(), at: point),
+                   top.id == window.id, top.pid == window.pid, top.rect == picture,
+                   top.layer == 0, top.cls == .standard else { return nil }
+                return top
+            }
+            let pointer = ResolvedPointer(pid: window.pid, windowId: window.id, windowRect: picture,
+                                          global: point, local: local, windowClass: .standard)
+            let kind: ActionKind
+            switch gesture {
+            case .wheel: kind = .wheel
+            case .click: kind = .pointer
+            }
+            completion(self.attempt(kind, using: self.background) {
+                try backend.postPreview(gesture, at: pointer, check: {
+                    guard let top = topWindow(), guarder.classifyPointer(top, at: point) == .standard,
+                          topWindow() != nil else { return .blockedWindow }
+                    return admission()
+                })
+            })
+        }
+    }
 
     /// Server-side mapping of design 6.5 for a button down: the geometry the user saw, a fresh
     /// window list, a live classification of the window, then the re-anchoring rule.
@@ -819,7 +1023,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         let backend = activePointerBackend
         // The clipboard is watched from just before a down goes out (docs/transfer.md T5.1).
         transfer?.willDeliverInput()
-        guard deliver(.pointer, job: job, { try backend.press(pointer, button: button, down: true, count: count, flags: CGEventFlags(flags)) }) else { return }
+        guard deliver(.pointer, using: backend, job: job, { try backend.press(pointer, button: button, down: true, count: count, flags: CGEventFlags(flags)) }) else { return }
         _ = grab.down(windowId: pointer.windowId, button: button, at: pointer.global)
         grabPointer = pointer
         grabFlags = flags
@@ -865,7 +1069,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         grabPointer = nil
         guard let pointer else { return }
         let backend = activePointerBackend
-        _ = deliver(.pointer, job: job, isRelease: true) {
+        _ = deliver(.pointer, using: backend, job: job, isRelease: true) {
             try backend.press(pointer, button: button, down: false, count: count, flags: CGEventFlags(flags))
         }
     }
@@ -877,7 +1081,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         case .drag(let current):
             guard let pointer = grabbedPoint(g: g, x: x, y: y, current: current) else { return }
             let backend = activePointerBackend
-            if deliver(.pointer, job: job, { try backend.drag(pointer, button: current.button, flags: CGEventFlags(flags)) }) {
+            if deliver(.pointer, using: backend, job: job, { try backend.drag(pointer, button: current.button, flags: CGEventFlags(flags)) }) {
                 grab.moved(to: pointer.global)
                 grabPointer = pointer
             }
@@ -887,7 +1091,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             case .failure(let drop): dropPointer(job, drop)
             case .success(let point):
                 guard stillAllowed(job), shared.value.mode == .takeover else { return }
-                _ = deliver(.pointer, job: job) { try takeover.hover(ResolvedPointer(point), flags: CGEventFlags(flags)) }
+                _ = deliver(.pointer, using: takeover, job: job) { try takeover.hover(ResolvedPointer(point), flags: CGEventFlags(flags)) }
             }
         }
     }
@@ -899,7 +1103,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         case .success(let point):
             let pointer = ResolvedPointer(point)
             let backend = activePointerBackend
-            _ = deliver(.wheel, job: job) { try backend.scroll(pointer, dx: dx, dy: dy, flags: CGEventFlags(flags)) }
+            _ = deliver(.wheel, using: backend, job: job) { try backend.scroll(pointer, dx: dx, dy: dy, flags: CGEventFlags(flags)) }
         }
     }
 
@@ -928,7 +1132,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
                 return
             }
             let backend = activePointerBackend
-            _ = deliver(.key, job: job, isRelease: true) {
+            _ = deliver(.key, using: backend, job: job, isRelease: true) {
                 try backend.key(vk: vk, down: false, flags: CGEventFlags(pressed.flags), route: route, repeat: false)
             }
             return
@@ -965,7 +1169,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         let route = focus.route(kind)
         let backend = activePointerBackend
         transfer?.willDeliverInput()
-        if deliver(.key, job: job, { try backend.key(vk: vk, down: true, flags: CGEventFlags(flags), route: route, repeat: repeated) }) {
+        if deliver(.key, using: backend, job: job, { try backend.key(vk: vk, down: true, flags: CGEventFlags(flags), route: route, repeat: repeated) }) {
             keyRoutes[vk] = route
         } else if !repeated {
             _ = keys.up(vk: vk)
@@ -988,7 +1192,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             let route = focus.route(.typed)
             let injector = text
             transfer?.willDeliverInput()
-            guard deliver(.text, job: job, { try injector.deliver(chunk: chunk, route: route, backend: backend) }) else { return }
+            guard deliver(.text, using: backend, job: job, { try injector.deliver(chunk: chunk, route: route, backend: backend) }) else { return }
         }
     }
 
@@ -1004,7 +1208,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     private func releaseKeys(backend: InputBackend) {
         for pressed in keys.releaseAll() {
             guard let route = keyRoutes.removeValue(forKey: pressed.vk) else { continue }
-            _ = deliver(.key, job: nil, isRelease: true) {
+            _ = deliver(.key, using: backend, job: nil, isRelease: true) {
                 try backend.key(vk: pressed.vk, down: false, flags: CGEventFlags(pressed.flags), route: route, repeat: false)
             }
         }
@@ -1017,7 +1221,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             pointer.local = CGPoint(x: held.lastPoint.x - pointer.windowRect.minX, y: held.lastPoint.y - pointer.windowRect.minY)
             let count = grabCount
             let flags = grabFlags
-            _ = deliver(.pointer, job: nil, isRelease: true) {
+            _ = deliver(.pointer, using: backend, job: nil, isRelease: true) {
                 try backend.press(pointer, button: held.button, down: false, count: count, flags: CGEventFlags(flags))
             }
         }
@@ -1026,7 +1230,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     /// Posts the ups for everything that is held (design 9.1): after a flush, on `act release`, when
-    /// the controller changes or falls silent. Not subject to `disabledKinds`.
+    /// the controller changes or falls silent. Matching releases remain deliverable after a route is disabled.
     private func releaseAll(mode: InputMode? = nil) {
         let backend = backendForRelease(mode: mode)
         releaseKeys(backend: backend)

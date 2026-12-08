@@ -96,7 +96,7 @@ Unknown fields ignored. Unknown `t` -> `err unknown_type`. Invalid JSON, JSON co
 | `t` | Fields | Notes |
 |---|---|---|
 | `hello` | `v`:1, `codec`:"h264"\|"jpeg", `role`:"control"\|"view", `dpr`, `vw`, `vh` | viewport in CSS px (0 is accepted and read as 1) |
-| `set` | per connection: `codec`, `vw`, `vh`, `dpr`, `paused`:bool. Controller only: `fps` (5–60), `scale` (0 auto, 1, 2), `kbps` (200–20000), `mode`:"background"\|"takeover" | controller values are clamped to the owner's ceilings; rejected with `note view_only` on a view-only server |
+| `set` | per connection: `codec`, `vw`, `vh`, `dpr`, `paused`:bool. Controller only: `fps` (5–60), `scale` (0 auto, 1, 2), `kbps` (200–20000), `quality`:"host"\|"saver"\|"detail", `mode`:"background"\|"takeover" | controller values are clamped to the owner's ceilings; rejected with `note view_only` on a view-only server |
 | `idr` | — | rate-limited to 1/s |
 | `ack` | `seq`:u32 | **cumulative**: acknowledges every frame with seq <= N (modulo 2^32). Must not exceed the last sent seq nor go backwards (`bad_msg`). H.264: every 2nd frame and within 100 ms of any unacked frame; a frame that arrives when the previous ack is at least 100 ms old is acknowledged at once (the server reads the age of every ack as path delay, so a lone frame must not be held). JPEG: when the client has finished with a frame, drawn or discarded |
 | `ping` | `c`:number | every 2 s |
@@ -122,7 +122,7 @@ Unknown fields ignored. Unknown `t` -> `err unknown_type`. Invalid JSON, JSON co
 | `state` | `target`:"visible"\|"hidden"\|"no_window"\|"not_running", `session`:"ok"\|"locked"\|"off_console"\|"display_asleep", `perm`:{`capture`,`input`}, `capture`:"running"\|"starting"\|"failed"\|"paused", `input`:"on"\|"view_only"\|"paused"\|"no_permission"\|"no_panel_guard"\|"cleartext_view_only", `mode`, `hover` (boolean, updates `hello.caps.hover` for the current mode), `controller` (boolean: true when the receiving connection is the controller), `viewers` (connected clients that are not the controller) |
 | `pong` | `c`, `s` |
 | `attention` | No additional fields. Opt-in (`serve --notify-badges`): a new unread Dock indicator for the configured app, or an explicit local `keyhole notify` event in that service's state directory. Active authenticated viewers can receive this while video is paused. Events are transient and contain no title, sender, text or count. |
-| `note` | `kind`:"key"\|"pointer"\|"text"\|"mode"\|"control"\|"clip", `why`, `n`, optional `by` (logId) — at most 2/s. Reasons: `policy_chord`, `policy_key`, `outside_target`, `blocked_window`, `right_click_off`, `not_controller`, `view_only`, `locked`, `no_permission`, `stale_geom`, `local_user_active`, `newline_removed`, `text_rejected`, `drag_unsupported`, `side_effect`, `rate`, `input_overflow`, `secure_input`, `control_taken`; for kind `clip` the reasons of transfer T4.3 |
+| `note` | `kind`:"key"\|"pointer"\|"wheel"\|"text"\|"mode"\|"control"\|"clip", `why`, `n`, optional `by` (logId). At most 2/s. Reasons include `policy_chord`, `policy_key`, `outside_target`, `blocked_window`, `right_click_off`, `not_controller`, `view_only`, `locked`, `no_permission`, `stale_geom`, `local_user_active`, `newline_removed`, `text_rejected`, `drag_unsupported`, `rate`, `input_overflow`, `secure_input`, `control_taken`, the input-protection reasons below and the transfer reasons of T4.3. |
 | `paste` | `n` (echo), `ok`, `why` when not ok (transfer T4.3) |
 | `clip` | `id`, `kind`:"text"\|"image"\|"files" and its members; controller connection only (transfer T4.3) |
 | `bye` | `why`:"logout"\|"expired"\|"shutdown"\|"password_changed" |
@@ -130,7 +130,21 @@ Unknown fields ignored. Unknown `t` -> `err unknown_type`. Invalid JSON, JSON co
 
 With `--hide-presence`, `session` is only `ok` or `unavailable`, and `local_user_active` is reported as `busy`. The absolute position of the stage on the Mac is never sent.
 
+The controlling connection's `state` may include `backgroundInputOff`, an object with the affected `pointer`, `wheel`, `key` or `text` entries. Each value is `background_profile_off` when the target profile lacks that background route, or `background_focus_changed` when the host observed a front-process change following that input and disabled it for the current service process. The same reasons may arrive as notes. A controller handoff carries these restrictions in state. Asynchronous notes from the old input generation are discarded.
+
+`takeover_not_front` describes a single refusal to start or continue an action because the host could not establish the required foreground process. A failure to restore the prior front application disables takeover for the rest of the service run. The controller then receives `takeoverOff: "takeover_restore_failed"` in state. A host started with `--allow-takeover` can accept an explicit switch to its separately guarded pointer and scroll path. Key, text and paste keep their existing background restrictions. Reconnecting never clears a recorded restriction. Older hosts may send the single ambiguous reason `side_effect` and omit both state fields.
+
+Hosts with quality presets include `quality` in every `state`. It is `host`, `saver`, `detail`, or `custom` after a controller sends raw `fps`, `scale`, or `kbps`. Clients show the host's selection on join and reconnect. Older hosts omit this field. A controller can send a preset or raw quality fields in a `set` message. Combining them returns `err bad_msg`.
+
+- `host` restores the owner's starting frame rate, scale and bitrate, including the picture-size-derived bitrate when the owner left it automatic.
+- `saver` uses 1× scale and half the starting frame rate, down to 5 fps. It halves an explicitly configured H.264 bitrate down to 200 kbps. With automatic bitrate, the host calculates it from the resulting picture size and frame rate.
+- `detail` requests the owner's maximum scale with the starting frame rate and bitrate settings. Capture remains limited by the display's native scale and output pixel bounds. JPEG retains its own encoder limits.
+
 ### 5.6 Limits (`WireLimits.swift`)
+
+With `--allow-window-resize` and a working panel guard, `state.windowMatched` exposes one-shot Mac window sizing. The controller sends `{"t":"resize","a":"match","g":1,"w":1280,"h":720}` for its drawn geometry, or `{"t":"resize","a":"restore"}`. Requested sizes are 320–3840 by 180–2160 Mac points, limited by available space on the window's display. Each connection may request one size per second. Restore can end the session immediately. The host verifies the target process instance, the normal main window, its focus and size through Accessibility. On explicit restore or when control ends, the host verifies the recorded PID and process start time and looks up the exact CGWindowID in AXWindows. Another window may remain focused. A changed origin or size, an attached sheet, loss of window identity or a locked session cancels restoration.
+
+Hosts offering continuous size updates include `windowFollowing` in the same state. With the controller's explicit consent, `resize.a="follow"` binds the original window once. `resize.a="update"` requires that receipt, the same standard window and a drawn geometry matching its current bounds. Both carry the same `g`, `w` and `h` fields as `match`. A `resizeResult` contains the action and an optional refusal `why`. While following, clients retain only the latest requested size, keep one request in flight and retry a throttled update or stale geometry. Hiding the page, stopping or disconnecting ends the follow session. Windows shells must suppress their own automatic aspect-ratio adjustments while following.
 
 Client message 16 KiB; text 4096 units; geometry history 64; WS clients 4. Per-kind rates per connection: `m` 120/s, `w` 60/s, `b` 30/s, `k` 120/s, `text` 30 messages/s and 2000 units/s (a token bucket that may go into debt, so one 4096-unit message is possible), `ack` 120/s, `idr` 1/s, everything else 10/s; excess is dropped with `note rate` (`m` silently). Input queue: 64 pending pointer/key jobs, 8192 pending text units; overflow -> `note input_overflow`, three overflows in 10 s close 1008. JPEG ack window 2. H.264 backstop: stop above 512 KiB pending or 45 unacked frames. IDR at most 1/s; flow-control resumptions at most one per 2 s.
 
@@ -161,6 +175,12 @@ A session is valid only for requests of the class it was created in.
 
 
 ## Differences from section 5 of the design
+
+The optional `state.cursor` reports a recognized standard cursor to the controlling connection
+during an active takeover. Its values are `text`, `pointer`, `crosshair`, `grab`, `grabbing`,
+`ew-resize`, `ns-resize` and `not-allowed`. Absence restores the viewer's default. The host
+checks the frontmost app, local activity, real pointer and exact topmost target window before and
+after classifying the cursor. Cursor images, hotspots and positions stay on the Mac.
 
 - `405` for other methods, `408` on a missed deadline; a missing `Host` is `421`, a repeated one `400`.
 - A request counts as proxied only when the peer is a trusted proxy **and** at least one `X-Forwarded-*` header is present; a repeated `X-Forwarded-Proto` or `X-Forwarded-Host` is treated as absent.

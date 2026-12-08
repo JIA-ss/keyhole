@@ -353,7 +353,16 @@ final class RateAdaptTests: XCTestCase {
         rate.setCeiling(kbps: 6000, fps: 60)
         XCTAssertEqual(rate.current, RateAdapt.Target(kbps: 2000, fps: 30), "raising the ceiling does not jump; recovery steps do")
         rate.setCeiling(kbps: 10, fps: 1)
-        XCTAssertEqual(rate.ceiling, RateAdapt.Target(kbps: 300, fps: 5))
+        XCTAssertEqual(rate.ceiling, RateAdapt.Target(kbps: 200, fps: 5))
+    }
+
+    func testLowConfiguredBitrateStaysBelowTheNormalAdaptationFloor() {
+        var rate = RateAdapt(ceilingKbps: 250, fps: 30)
+        XCTAssertEqual(rate.current.kbps, 250)
+        XCTAssertEqual(rate.step(ewmaMs: 400, unacked: 0, now: 1), .init(kbps: 250, fps: 15))
+        rate.setCeiling(kbps: 200, fps: 30)
+        XCTAssertEqual(rate.current.kbps, 200)
+        XCTAssertEqual(rate.step(ewmaMs: 400, unacked: 0, now: 2), .init(kbps: 200, fps: 7))
     }
 
     func testDefaultBitrate() {
@@ -362,7 +371,8 @@ final class RateAdaptTests: XCTestCase {
         XCTAssertEqual(RateAdapt.defaultKbps(width: 320, height: 200, fps: 30, maxKbps: 20000), 800)
         XCTAssertEqual(RateAdapt.defaultKbps(width: 3840, height: 2160, fps: 60, maxKbps: 20000), 12000)
         XCTAssertEqual(RateAdapt.defaultKbps(width: 3840, height: 2160, fps: 60, maxKbps: 6000), 6000)
-        XCTAssertEqual(RateAdapt.defaultKbps(width: 1600, height: 1000, fps: 30, maxKbps: 100), 300)
+        XCTAssertEqual(RateAdapt.defaultKbps(width: 1600, height: 1000, fps: 30, maxKbps: 250), 250)
+        XCTAssertEqual(RateAdapt.defaultKbps(width: 1600, height: 1000, fps: 30, maxKbps: 100), 200)
     }
 }
 

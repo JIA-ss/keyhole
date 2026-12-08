@@ -45,6 +45,7 @@ public final class ClientSession {
     var lastUserActivityMark: TimeInterval?
     /// The last `paste` that passed the controller check (one per second, docs/transfer.md T4.2).
     var lastPasteAt: TimeInterval?
+    var lastWindowResizeAt: TimeInterval?
 
     // Video delivery.
     /// Seq of the last binary message; the first frame is 1.
@@ -65,6 +66,26 @@ public final class ClientSession {
     /// lost it to another client since. Such a connection inherits control when the controller of
     /// its own session goes away.
     var wantsControl = false
+    var preview: PreviewWindow?
+    var previewOwner: ControllerRef?
+    var previewPending = false
+    var previewRevision: UInt64 = 0
+    var lastPreviewDigest: Data?
+    var previewNextPoll: TimeInterval = 0
+    var previewPollInterval: TimeInterval = 0.25
+
+    func wakePreview() {
+        previewPollInterval = 0.25
+        previewNextPoll = 0
+    }
+    var previewGeom: UInt32 = 0
+    var lastPreviewSize: CGSize?
+    var previewRect: CGRect?
+    var previewPermit: Locked<Bool>?
+    var previewDown: (button: ClientMessage.Button, at: TimeInterval)?
+    var previewGesturePending = false
+    var listingPreviews = false
+    var lastPreviewList = -Double.infinity
     /// `ackDelay.samples` at the last rate-adaptation step this client led.
     var ackSamplesFed: UInt64 = 0
     /// A frame for this client was skipped by flow control and nothing newer was sent since: its
