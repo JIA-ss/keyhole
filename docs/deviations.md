@@ -405,3 +405,16 @@ Tests of this stage: the reproductions written by the reviews now pass and stay 
   the process that runs `doctor`, which can differ from the installed app.
 - Tier 3 part 2 ran `e2e/transfer-input.test.mjs` on the development host with the signed
   development build; the manual checklist of transfer T11.5 has not been run.
+
+## Panel-service signal counts only a service with an on-screen window (measured with WeChat 4.x)
+
+- The second, AX-independent file-panel signal (design 9.3) held every newly seen target window
+  `unknown` whenever a `com.apple.appkit.xpc.openAndSavePanelService` process answered for the target.
+  On macOS 27 that process outlives its panel: after a WeChat file panel was closed it stayed for
+  more than 90 minutes with only an off-screen window, and every click and key to WeChat was
+  refused with `blocked_window` (each new capture start re-admits the windows, so they were all
+  "first seen" after the service started). The signal now counts such a process only while it owns
+  an on-screen window (`CGWindowListCopyWindowInfo` with `optionOnScreenOnly`). The Accessibility
+  classification of the panel itself is unchanged, and tier 3 "an open panel takes no pointer input
+  and only Escape" still passes. A panel on another Space no longer triggers this second signal;
+  the AX verdict still applies there.

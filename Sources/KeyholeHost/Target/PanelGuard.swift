@@ -475,6 +475,7 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
         let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         guard count > 0 else { return false }
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        var services: Set<pid_t> = []
         for pid in pids.prefix(Int(count)) where pid > 0 {
             let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
             guard length > 0 else { continue }
@@ -482,8 +483,19 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
                 String(decoding: UnsafeRawBufferPointer(start: $0.baseAddress, count: Int(length)), as: UTF8.self)
             }
             guard path.contains(panelServiceName) else { continue }
-            if let responsible = SystemState.responsiblePid(for: pid), group.contains(responsible) { return true }
+            if let responsible = SystemState.responsiblePid(for: pid), group.contains(responsible) { services.insert(pid) }
         }
-        return false
+        guard !services.isEmpty else { return false }
+        return services.contains(where: onScreenOwners().contains)
+    }
+
+    /// The pids that own at least one on-screen window. The panel service outlives its panel: after
+    /// the panel closes the process can stay for hours with only an off-screen window, and counting
+    /// it then would hold every newly seen target window `unknown`, which blocks all input to the
+    /// target (measured with WeChat 4.x on macOS 27). Only a service that shows a window counts.
+    static func onScreenOwners() -> Set<pid_t> {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [] }
+        return Set(list.compactMap { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value })
     }
 }
