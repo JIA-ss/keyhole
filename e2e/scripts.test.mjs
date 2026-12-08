@@ -174,11 +174,11 @@ test('the LaunchAgent template: a log file for start failures, and no restart af
 test('the documents the design lists exist, and the README carries the statements it must', () => {
   const listed = ['README.md', 'SECURITY.md', 'LICENSE', 'docs/design.md', 'docs/deviations.md', 'docs/protocol.md',
     'docs/threat-model.md', 'docs/permissions.md', 'docs/testing.md', 'docs/caddy.md', 'docs/keys.md',
-    'docs/roadmap.md', 'packaging/Caddyfile.example'];
+    'docs/roadmap.md', 'packaging/Caddyfile.example', 'README.zh-CN.md'];
   for (const file of listed) assert.ok(existsSync(path.join(repoRoot, file)), `${file} exists`);
 
   // Every relative link of the README and of SECURITY.md leads to a file.
-  for (const file of ['README.md', 'SECURITY.md']) {
+  for (const file of ['README.md', 'README.zh-CN.md', 'SECURITY.md']) {
     const text = readFileSync(path.join(repoRoot, file), 'utf8');
     for (const [, target] of text.matchAll(/\]\((?!https?:|#)([^)#]+)(?:#[^)]*)?\)/g)) {
       assert.ok(existsSync(path.join(repoRoot, target)), `${file} links to ${target}`);
@@ -213,5 +213,35 @@ test('the documents the design lists exist, and the README carries the statement
     const text = readFileSync(path.join(repoRoot, file), 'utf8');
     assert.doesNotMatch(text, /\/Users\/[A-Za-z]/, `${file}: no home directory path`);
     assert.doesNotMatch(text, /\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b/, `${file}: no private address`);
+  }
+});
+
+test('both READMEs say what stays off the viewing computer without promising concealment', () => {
+  const en = readFileSync(path.join(repoRoot, 'README.md'), 'utf8').replace(/\s*\n>?\s*/g, ' ');
+  const zh = readFileSync(path.join(repoRoot, 'README.zh-CN.md'), 'utf8').replace(/\s*\n>?\s*/g, '');
+  // What it does not do is stated plainly, in both languages.
+  for (const must of ['It is not hidden from software on that PC', 'It is not hidden from the network',
+    'Use it only where you are permitted to', 'Input has never been delivered to a real application']) {
+    assert.ok(en.includes(must), `README.md states: ${must}`);
+  }
+  for (const must of ['那台电脑上的软件看得到它', '网络侧看得到这条连接', '只在你有权这么做的地方使用',
+    '输入还从来没有真正送进过任何一个真实应用']) {
+    assert.ok(zh.includes(must), `README.zh-CN.md states: ${must}`);
+  }
+  // Wording the design (section 17) rules out, and its equivalents.
+  for (const never of ['stealth', 'undetectable', 'bypass monitoring', 'invisible', 'untraceable', 'no trace',
+    'sandboxed', 'evade']) {
+    assert.ok(!en.toLowerCase().includes(never), `README.md does not say "${never}"`);
+  }
+  for (const never of ['隐身', '无痕', '不留痕', '不被发现', '无法检测', '检测不出', '绕过监控', '规避监控', '躲过',
+    '神不知', '沙箱']) {
+    assert.ok(!zh.includes(never), `README.zh-CN.md does not say "${never}"`);
+  }
+  // The status table keeps its three columns apart.
+  assert.match(en, /\| Verified by automated tests on the author's host \| Implemented, not yet verified \| Not implemented \|/);
+  assert.match(zh, /\| 已在作者机器上由自动化测试验证 \| 已实现，尚未验证 \| 未实现 \|/);
+  // Both describe the same options.
+  for (const [, option] of en.matchAll(/`(--[a-z][a-z-]+)/g)) {
+    assert.ok(zh.includes(option), `README.zh-CN.md also explains ${option}`);
   }
 });

@@ -33,6 +33,18 @@ Keyhole confines input routing. It is not a sandbox.
 `scripts/test-input.sh` has passed on a Mac with the grants, treat every statement about where
 events go as a design claim, not as a tested property.
 
+## The viewing computer and the network
+
+Keyhole keeps the target app's credentials, session and data on the Mac: nothing is installed on
+the viewing computer, responses are `no-store`, and the session cookie goes when the browser
+closes. A device marker (up to 30 days, not a secret), a password the browser was allowed to save
+and the browser history can remain.
+
+It does not conceal its use and is not designed to. Software on the viewing computer (screen
+capture, monitoring, endpoint security, browser extensions) sees the picture and everything typed,
+including the password. The network sees an encrypted connection to your host, and its content
+where TLS is inspected. Use it only where you are permitted to.
+
 ## Hardening choices you can make
 
 - Keep the default bind (`127.0.0.1`) and publish through a TLS reverse proxy or a VPN.

@@ -30,6 +30,22 @@ is equivalent to the owner's macOS account.
 | Same-user software on the Mac | read `config.json` and the logs, replace the app, talk to the loopback port | sign as Keyhole without the keychain password | with that password, or while the signing keychain is unlocked: Keyhole's Screen Recording and Accessibility grants (`docs/permissions.md`) |
 | Software on the viewing computer | see pixels and keystrokes, including the password | | out of scope |
 
+## The viewing computer and the network in between
+
+Keyhole keeps the application's data on the Mac. It does not conceal its own use.
+
+| | Stays off the viewing computer | Is on it, or visible from it |
+|---|---|---|
+| Software | nothing is installed; the client is the served page (13 files, no local storage, no IndexedDB, no service worker) | the browser, its extensions and whatever else runs there see the page like any other |
+| Credentials and data of the target app | its sign-in, its session, its database and files are never sent; the wire carries pictures one way and pointer, key and text events the other | the pictures themselves, while the tab is open; everything typed, including the Keyhole password |
+| Storage | every response is `Cache-Control: no-store`; the session cookie has no `Max-Age` and goes when the browser closes | the device marker (`khd`, up to 30 days, selects a limiter lane and authenticates nothing); a saved password if the user accepts the browser's offer; browser history |
+| Network | with HTTPS, the content | the host name, address, timing and volume of the connection; the content too on a network that inspects TLS with a certificate authority installed on that computer |
+
+Screen-capture, monitoring and endpoint-security software on the viewing computer is in the row
+"Software on the viewing computer" of the table above: it sees pixels and keystrokes, and nothing
+in Keyhole is designed to prevent or evade that. Whether remote access to one's own Mac is allowed
+from a given computer or network is a question for its rules, not for this software.
+
 ## What confines input, and how strong each piece is
 
 | Mechanism | What it does | Strength |

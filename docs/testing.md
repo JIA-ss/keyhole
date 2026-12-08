@@ -39,6 +39,7 @@ That host has Screen Recording and **no Accessibility or event-posting grant**.
 
 | | Run there | Not run anywhere |
 |---|---|---|
+| Debug and release build (`swift build`, `swift build -c release`) | yes | `make-app.sh` with a real identity |
 | Tier 1, 1b, 1b browser | yes | |
 | Tier 2 | yes | a second display, HDR, display reconfiguration; a real lock, sleep or fast user switch; a minimised or hidden target; a menu of the target; any target other than the fixture; a target with helper processes |
 | Tier 3 part 1 (dry) | yes | |

@@ -355,3 +355,13 @@ Review suggestions not adopted, or adopted in part:
 
 Tests of this stage: the reproductions written by the reviews now pass and stay as regression tests (`Tests/KeyholeCoreTests/ReviewFixTests.swift`, `Tests/KeyholeHostTests/*ReviewTests.swift`, `e2e/security-review.test.mjs`, `e2e/review-*.test.mjs`, `e2e/scripts.test.mjs`). `e2e/server.test.mjs` expects the `v2` device marker; `ConfigTests.testRiskFlags` no longer expects `allow-pasteboard-text`; the client tests for the H.264 acker and for paced text were rewritten for the new rules.
 
+
+## README and documents (final pass)
+
+- The task text for this pass names the option `--app`; the option that exists is `--target` (design section 11, `keyhole help`). The READMEs use `--target`.
+- `README.zh-CN.md` is a translation of `README.md`, not of the other documents: `docs/*.md` and `SECURITY.md` exist in English only, and the Chinese README says so.
+- The READMEs lead with the use case (reach your own Mac's native apps from another computer's browser), which the design does not state. Because no real application has been captured or driven by this project, the same READMEs open with that fact, answer "does it work with WeChat or the Claude desktop app" with "unknown, untested", and put all input delivery in the "implemented, not yet verified" column.
+- The comparison table (remote desktop, an app in a container, Mac-to-Mac window tools) compares categories from public descriptions; no other product was installed or measured, and the table says so. Section 17 rules out "first single-app streamer"; the READMEs say other such projects exist.
+- `docs/images/fixture-in-browser.png` is the tier-2 browser test's screenshot of headless Chrome showing `KeyholeFixture` (copied from `e2e/artifacts/browser-h264.png`). It shows no other application.
+- `e2e/scripts.test.mjs` gained a test that holds both READMEs to section 17: the three "does not" statements, the three-column status table, the same options in both languages, and a list of words neither may contain.
+- `swift build -c release` was run for the first time in this pass and succeeds; the quick start uses the release binary. Nothing else about the release configuration was tested (the test tiers run the debug build).
