@@ -208,6 +208,25 @@ def test_session(exe, case, base, endpoint, other, trusted, pin):
         time.sleep(0.4)
         assert endpoint.gets.count("/login") == 1 and len(endpoint.posts) == 1, "Repeated automatic sign-in"
         assert "/other" not in endpoint.gets and not other.gets and not other.posts, "Unapproved redirect reached server"
+        if case == "success":
+            # The browser reconnect tests check which close/status pairs emit the renewal event.
+            # Exercise its WebView2 consumer and inspect every real HTTPS form submission.
+            renew = {"expression": "dispatchEvent(new Event('keyhole-session-renew', {cancelable:true}))"}
+            page.send("Runtime.evaluate", renew)
+            wait(lambda: len(endpoint.posts) == 2 and page.title() == "welcome", "session renewal")
+            endpoint.case = "wrong"
+            page.send("Runtime.evaluate", renew)
+            wait(lambda: len(endpoint.posts) == 3 and page.title() == "wrong", "failed renewal")
+            page.send("Page.navigate", {"url": origin + "/login"})
+            wait(lambda: page.title() == "login", "manual form after failed renewal")
+            time.sleep(0.4)
+            assert endpoint.posts == [("/login", origin, True)] * 3, "Renewal retried a rejected password"
+            page.send("Page.navigate", {"url": origin + "/"})
+            wait(lambda: page.title() == "welcome", "restored cookie")
+            page.send("Page.navigate", {"url": origin + "/login"})
+            wait(lambda: page.title() == "login", "ordinary login after logout")
+            time.sleep(0.4)
+            assert len(endpoint.posts) == 3, "An ordinary visit to the form submitted a saved password"
         print(f"PASS {case}")
     finally:
         if page:

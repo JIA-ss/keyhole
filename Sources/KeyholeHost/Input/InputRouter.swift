@@ -122,7 +122,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         public var sideEffects = 0
     }
 
-    enum ActionKind: Hashable {
+    enum ActionKind: Hashable, Sendable {
         case pointer, wheel, key, text
     }
 
@@ -161,6 +161,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     private let policy: KeyPolicy
     private let jobs = InputQueue()
     private let shared = Locked(Shared())
+    private let disabledKinds = Locked<Set<ActionKind>>([])
     private var timer: DispatchSourceTimer?
 
     // `input` queue only.
@@ -170,7 +171,6 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     private var grabCount = 1
     private var keys = KeyState()
     private var keyRoutes: [UInt16: KeyRoute] = [:]
-    private var disabledKinds: Set<ActionKind> = []
     private var draining = false
     private var tickCount = 0
 
@@ -240,8 +240,11 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     public var status: InputSinkStatus {
         let gate = gateState
         let mode = shared.value.mode
-        let drag = mode == .takeover && takeover != nil ? true : background.supportsDrag
-        return InputSinkStatus(permitted: gate.permitted, state: InputGate.inputState(gate), mode: mode, hover: false, drag: drag)
+        let pointerEnabled = !disabledKinds.value.contains(.pointer)
+        let usingTakeover = mode == .takeover && takeover?.disabled == false
+        return InputSinkStatus(permitted: gate.permitted, state: InputGate.inputState(gate), mode: mode,
+                               hover: pointerEnabled && usingTakeover,
+                               drag: pointerEnabled && (mode == .takeover ? usingTakeover : background.supportsDrag))
     }
 
     public var stats: Stats { shared.value.stats }
@@ -269,13 +272,13 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     /// target is released first: a button or key that went down before the switch must not stay down
     /// (design 9.1), and the release path is not subject to `disabledKinds` anyway.
     private func disable(_ kind: ActionKind) {
-        guard !disabledKinds.contains(kind) else { return }
+        guard !disabledKinds.value.contains(kind) else { return }
         switch kind {
         case .pointer: releaseButton(backend: backendForRelease())
         case .key: releaseKeys(backend: backendForRelease())
         case .wheel, .text: break
         }
-        disabledKinds.insert(kind)
+        disabledKinds.withLock { $0.insert(kind) }
     }
 
     /// "Pause input" on the Mac: nothing more is delivered, held keys and buttons are released.
@@ -354,11 +357,12 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             job = .button(g: g, x: x, y: y, button: button, down: down, count: count, flags: flags)
             // A down that is still queued counts: the moves right behind it belong to its drag.
             shared.withLock { $0.buttonWanted = down }
-        case .move(let g, let x, let y, _, let mods):
-            // Moves are forwarded only while a button is held (no hover on any path of this build).
-            // Whether the down was really delivered is decided again on the `input` queue.
-            guard shared.withLock({ $0.grabActive || $0.buttonWanted }) else { return nil }
-            job = .move(g: g, x: x, y: y, flags: EventFlags(mods: PointerPolicy.pointerFlags(wire: mods, options: options.pointer)))
+        case .move(let g, let x, let y, let buttons, let mods):
+            let state = shared.value
+            let mayHover = buttons == 0 && state.mode == .takeover && takeover?.disabled == false && !disabledKinds.value.contains(.pointer)
+            guard state.grabActive || state.buttonWanted || mayHover else { return nil }
+            let flags = EventFlags(mods: PointerPolicy.pointerFlags(wire: mods, options: options.pointer))
+            job = .move(g: g, x: x, y: y, flags: flags, mayHover: mayHover)
         case .wheel(let g, let x, let y, let dx, let dy, let mods):
             let flags = EventFlags(mods: PointerPolicy.wheelFlags(wire: mods, options: options.pointer))
             job = .wheel(g: g, x: x, y: y, dx: InputRouter.cgWheel(dx), dy: InputRouter.cgWheel(dy), flags: flags)
@@ -490,7 +494,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.releaseAll()
-            if reason == .shutdown || reason == .controllerChanged || reason == .controllerDisconnected || reason == .sessionEnded {
+            if reason == .released || reason == .shutdown || reason == .controllerChanged || reason == .controllerDisconnected || reason == .sessionEnded {
                 self.takeover?.finish()
             }
         }
@@ -611,8 +615,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             } else {
                 buttonUp(job, g: g, x: x, y: y, button: button)
             }
-        case .move(let g, let x, let y, let flags):
-            move(job, g: g, x: x, y: y, flags: flags)
+        case .move(let g, let x, let y, let flags, let mayHover):
+            move(job, g: g, x: x, y: y, flags: flags, mayHover: mayHover)
         case .wheel(let g, let x, let y, let dx, let dy, let flags):
             wheel(job, g: g, x: x, y: y, dx: dx, dy: dy, flags: flags)
         case .key(let vk, let down, let intent, let flags, let isRepeat):
@@ -637,7 +641,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         }
         guard jobs.isCurrent(job) else { return answer(.notController) }
         if let why = InputGate.refusal(gateState) { return answer(why) }
-        guard !disabledKinds.contains(.key) else { return answer(.sideEffect) }
+        guard !disabledKinds.value.contains(.key) else { return answer(.sideEffect) }
         guard let transfer else { return answer(.viewOnly) }
         guard let focus = focus() else { return answer(.outsideTarget) }
         guard focus.cls.allowsKeys else { return answer(.blockedWindow) }
@@ -680,7 +684,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     /// One backend call under the side-effect monitor, for a caller that reports the refusal itself.
     /// Returns the reason when the call was refused.
     private func attempt(_ kind: ActionKind, isRelease: Bool = false, _ body: () throws -> Void) -> NoteReason? {
-        if !isRelease, disabledKinds.contains(kind) { return .sideEffect }
+        if !isRelease, disabledKinds.value.contains(kind) { return .sideEffect }
         let watching = shared.value.mode == .background ? monitor : nil
         let before = watching?.sample()
         do {
@@ -705,7 +709,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     /// - Parameter isRelease: the call posts the up of something that is held. A kind of action that
     ///   was switched off refuses new input only; what went down before must still come up.
     private func deliver(_ kind: ActionKind, job: InputQueue.Job?, isRelease: Bool = false, _ body: () throws -> Void) -> Bool {
-        if !isRelease, disabledKinds.contains(kind) {
+        if !isRelease, disabledKinds.value.contains(kind) {
             if let job { refuse(job, .sideEffect) }
             return false
         }
@@ -743,7 +747,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
                 reactions.primerLeaked()
                 log.warn("side effect: the real cursor moved; the primer move is now off")
             case .frontChanged(let from, _):
-                guard !disabledKinds.contains(kind) else { continue }
+                guard !disabledKinds.value.contains(kind) else { continue }
                 reactions.revertFront(from)
                 disable(kind)
                 onNote?(kind == .key ? .key : (kind == .text ? .text : .pointer), .sideEffect)
@@ -856,16 +860,25 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         }
     }
 
-    private func move(_ job: InputQueue.Job, g: UInt32, x: Double, y: Double, flags: EventFlags) {
-        guard case .drag(let current) = grab.route(hoverEnabled: false) else {
+    private func move(_ job: InputQueue.Job, g: UInt32, x: Double, y: Double, flags: EventFlags, mayHover: Bool) {
+        switch grab.route(hoverEnabled: mayHover && shared.value.mode == .takeover) {
+        case .drop:
             shared.withLock { $0.stats.dropped += 1 }
-            return
-        }
-        guard let pointer = grabbedPoint(g: g, x: x, y: y, current: current) else { return }
-        let backend = activePointerBackend
-        if deliver(.pointer, job: job, { try backend.drag(pointer, button: current.button, flags: CGEventFlags(flags)) }) {
-            grab.moved(to: pointer.global)
-            grabPointer = pointer
+        case .drag(let current):
+            guard let pointer = grabbedPoint(g: g, x: x, y: y, current: current) else { return }
+            let backend = activePointerBackend
+            if deliver(.pointer, job: job, { try backend.drag(pointer, button: current.button, flags: CGEventFlags(flags)) }) {
+                grab.moved(to: pointer.global)
+                grabPointer = pointer
+            }
+        case .hover:
+            guard let takeover else { return }
+            switch resolveLatest(g: g, x: x, y: y) {
+            case .failure(let drop): dropPointer(job, drop)
+            case .success(let point):
+                guard stillAllowed(job), shared.value.mode == .takeover else { return }
+                _ = deliver(.pointer, job: job) { try takeover.hover(ResolvedPointer(point), flags: CGEventFlags(flags)) }
+            }
         }
     }
 

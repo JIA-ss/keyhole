@@ -381,7 +381,13 @@ export class VideoPlayer {
       return;
     }
     this.stats.decoded += 1;
-    this.present(frame, meta);
+    this.queueFrame(frame, meta);
+    // A lone frame can be submitted to the desynchronized canvas straight away.
+    // If the decoder delivers a burst, draw only its newest remaining output at refresh.
+    if (this.visible && !this.raf) {
+      this.drawNow();
+      this.waitForRefresh();
+    }
   }
 
   decoderFailed(h, e) {
@@ -445,7 +451,7 @@ export class VideoPlayer {
     }
     if (bmp) {
       this.stats.decoded += 1;
-      this.present(bmp, job.meta);
+      this.queueFrame(bmp, job.meta);
       this.drawNow(); // 12 fps at most: no need to wait for an animation frame
     }
     this.jpegAck.finish(job.seq); // from the decode path, never from requestAnimationFrame
@@ -457,18 +463,23 @@ export class VideoPlayer {
 
   // ---- drawing ----
 
-  present(source, meta) {
+  queueFrame(source, meta) {
     if (this.pending) {
       closeSource(this.pending.source);
       this.stats.skipped += 1;
     }
     this.pending = { source, meta };
-    if (!this.raf && this.visible) {
-      this.raf = this.env.requestAnimationFrame(() => {
-        this.raf = 0;
-        this.drawNow();
-      });
-    }
+  }
+
+  waitForRefresh() {
+    const gen = this.generation;
+    this.raf = this.env.requestAnimationFrame(() => {
+      if (gen !== this.generation) return;
+      this.raf = 0;
+      if (!this.visible || !this.pending) return;
+      this.drawNow();
+      this.waitForRefresh();
+    });
   }
 
   drawNow() {

@@ -21,7 +21,7 @@ is rewritten, not appended to, and lists only what is missing or different at HE
 - **Status item** ("Pause input", takeover indicator, "test password in use", unlock logins), the **setup window**, the **power assertion** while a client is connected. `setup` is a command-line command.
 - **`--wake-display-on-connect`** and **`--allow-pasteboard-text`**: accepted, warned about at start ("not implemented in this build and has no effect"), marked in `keyhole help`, not counted as risk flags. The pasteboard text fallback of 9.4 does not exist.
 - **Layer 2 input** (`AppKitSynthBackend`) and `EffectObserver`. A profile that asks for layer 2 switches that kind of input off.
-- **Hover** on every path; **drag** for Chromium and Qt targets.
+- Background hover. The default background profiles for Chromium and Qt also disable drag.
 - Target profiles are read, never written. The keyboard layout is not re-read when the input source changes. `LayoutMap` has no tables for the Command and Control layers of a layout (a layout whose Command layer differs from its plain layer resolves shortcuts by the plain layer).
 - `doctor` does not check the signature, the designated requirement, the LaunchAgent, the grants of the installed bundle, or `ScreenCaptureApprovals.plist`.
 - Toolbar controls for `fps`, `kbps` and `scale`; the `view` role is chosen with `?role=view` only.
@@ -255,7 +255,7 @@ Deviations from the design:
 - **The self-test's input environment** is a window list restricted to the fixture's pid with a geometry built on demand, not the capture path; it runs the same router and backends as `serve`. `HostProfile` gets `primerMoveLeaksCursor`, `authEnvelopeOK` and `unicodeUnits` from it; `modifierEventsLeak`, `defocusRestores`, `hidPostsResetIdle`, `activationRung` and `lockObserved` are never written (they stay "untested").
 - **Overflow counting is in the Hub** (per connection: the third `input_overflow` within 10 s closes with 1008), not in the queue, so that `InputSink.submit` keeps its shape. `InputSink` gained `onNote` (refusals decided after `submit` returned go to the current controller) and `InputFlushReason.hostLocked` (the Hub flushes when the Mac session leaves `ok`).
 - **Gate A reasons** when the router itself refuses: paused -> `view_only`, no permission -> `no_permission`, no usable panel guard -> `blocked_window`, session not `ok` -> `locked`, target not visible -> `outside_target`.
-- **Moves are forwarded only while a button is held.** There is no hover on any path (`caps.hover` is always false). A move that arrives while the button-down is still queued is queued behind it.
+- **Hover requires takeover.** The controller can select takeover on a host started with `--allow-takeover`. Unpressed moves then use the guarded HID pointer path on the idle Mac. A controller change returns input to background mode. Background mode forwards moves only for a drag.
 - **One button at a time**: a second button-down while one is held is dropped silently.
 - **Key identity**: with `ch`, the key code posted is the one that types that character on the Mac's current layout (Shift added to the event flags when that layout needs it; the policy intent keeps the wire modifiers); a character the layout cannot type keeps the reported key code. Without `ch`, policy sees the character the key types on the Mac's layout, or the named key. The layout tables are read once at start and are not refreshed when the owner switches the input source.
 - **Panel guard**:
@@ -276,7 +276,7 @@ Not implemented (nothing below is stubbed to look done):
 - **`EffectObserver`** (9.5 "gives a hint only"): absent.
 - **Status item, "Pause input" menu, takeover indicator, power assertion, the setup window** (12.3 step 2: live status, Request and Open Settings buttons, Relaunch): absent. `InputRouter.setPaused` exists and is tested, but nothing in the product calls it. `setup` is a command-line command that prints the three states and, in the bundle or with `--request-permissions`, triggers the system prompts.
 - **`--unsafe-takeover-hid-keys`** is implemented in `TakeoverBackend` and unit-tested only for the default (keys stay pid-routed).
-- **Hover** on any path, and **drag for Chromium and Qt targets** (profile default `off`; a move is then refused with `drag_unsupported`).
+- **Background hover and background drag for Chromium and Qt targets.** Their default drag profile is `off` and refuses drags with `drag_unsupported`.
 - **Target profiles are read, never written**: there is no tool that creates `profiles/<bundle-id>.json`.
 - **Re-reading the keyboard layout** when the input source changes.
 - **`doctor`** prints the capability table and the Secure Input state; it does not check the signature, the designated requirement, the LaunchAgent or the grants of the installed bundle.

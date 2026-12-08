@@ -29,6 +29,10 @@ public final class Hub: FrameSourceDelegate {
     private var controller: ConnectionID? {
         didSet {
             guard controller != oldValue else { return }
+            // Takeover moves the Mac's real pointer even on hover. A new controller must opt in.
+            if oldValue != nil, sink?.status.mode == .takeover {
+                _ = sink?.setMode(.background)
+            }
             controlEpoch &+= 1
             transfer?.controllerChanged(controllerRef)
         }
@@ -152,7 +156,8 @@ public final class Hub: FrameSourceDelegate {
             input: input,
             mode: sinkStatus?.mode ?? .background,
             controller: status,
-            viewers: max(0, active - controlling))
+            viewers: max(0, active - controlling),
+            hover: input == .on && (sinkStatus?.hover ?? false))
     }
 
     private func controllerStatus(for client: ClientSession) -> ControllerStatus {
@@ -227,12 +232,12 @@ public final class Hub: FrameSourceDelegate {
     }
 
     /// Ends every WebSocket that belongs to one of `sessions`: `bye`, then close 4001.
-    public func endSessions(_ sessions: Set<SessionID>, why: ByeReason) {
+    public func endSessions(_ sessions: Set<SessionID>, why: ByeReason, closeReason: String? = nil) {
         guard !sessions.isEmpty else { return }
         transfer?.sessionsEnded(sessions)
         for client in Array(clients.values) where sessions.contains(client.session.id) {
             client.send(.bye(why))
-            close(client, code: WSCloseCode.sessionEnded, reason: why.rawValue)
+            close(client, code: WSCloseCode.sessionEnded, reason: closeReason ?? why.rawValue)
         }
     }
 

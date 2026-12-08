@@ -3,6 +3,9 @@
 (() => {
   if (window.top !== window || !['https:', 'http:'].includes(location.protocol)) return;
   const send = message => window.ipc.postMessage(message);
+  const postControl = window.chrome?.webview?.postMessage.bind(window.chrome.webview) || send;
+  let controls = null;
+  let previousFocus = null;
   addEventListener('keyhole-attention', () => {
     if (location.pathname === '/') send('attention');
   });
@@ -34,6 +37,16 @@
       if (e.key !== 'F6' && e.key !== 'F10' && e.key !== 'F11') return;
       consume(e);
       if (type === 'keydown' && !e.repeat) {
+        if (e.key === 'F6' && controls) {
+          if (controls.contains(document.activeElement)) {
+            const target = previousFocus?.isConnected && previousFocus !== document.body
+              ? previousFocus : document.getElementById('ime');
+            target?.focus({preventScroll:true});
+          } else {
+            previousFocus = document.activeElement;
+            controls.querySelector('button').focus({preventScroll:true});
+          }
+        }
         if (e.key === 'F10') window.keyholeToggleToolbar();
         if (e.key === 'F11') send('fullscreen');
       }
@@ -70,20 +83,75 @@
     });
     grip.append(bar);
     document.body.append(grip);
+    controls = document.createElement('div');
+    controls.id = 'keyhole-window-controls';
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', '窗口操作');
+    Object.assign(controls.style, {
+      position: 'fixed', left: 'calc(50% + 28px)', top: '2px', zIndex: '2147483646',
+      display: 'flex', alignItems: 'center', borderRadius: '6px', overflow: 'hidden',
+      background: '#282a2ef5', color: '#fff', boxShadow: '0 1px 4px #0005',
+      transition: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'opacity 140ms',
+    });
+    controls.style.setProperty('-webkit-app-region', 'no-drag');
+    for (const [action, label, glyph] of [
+      ['minimize','最小化','\uE921'], ['maximize','最大化或还原','\uE922'], ['close','关闭窗口','\uE8BB'],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.action = action;
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.textContent = glyph;
+      Object.assign(button.style, { all: 'unset', display: 'grid', placeItems: 'center',
+        boxSizing: 'border-box', width: '32px', height: '24px', cursor: 'default',
+        font: '12px "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif' });
+      const highlight = () => {
+        const focused = button.matches(':focus-visible');
+        button.style.background = focused || button.matches(':hover')
+          ? (action === 'close' ? '#be2431' : '#53565b') : 'transparent';
+        button.style.outline = focused ? '2px solid white' : 'none';
+        button.style.outlineOffset = '-3px';
+      };
+      for (const type of ['pointerenter', 'pointerleave', 'focus', 'blur']) button.addEventListener(type, highlight);
+      button.addEventListener('click', e => {
+        if (!e.isTrusted || e.button !== 0) return;
+        consume(e);
+        postControl('__KEYHOLE_WINDOW_COMMAND__' + action);
+        if (document.getElementById('ime')) document.getElementById('ime').focus({preventScroll:true});
+      });
+      controls.append(button);
+    }
+    document.body.append(controls);
+    function syncMaximized() {
+      const button = controls.querySelector('[data-action=maximize]');
+      const expanded = window.keyholeWindowExpanded === true;
+      button.textContent = expanded ? '\uE923' : '\uE922';
+      button.title = expanded ? '还原窗口' : '最大化';
+      button.setAttribute('aria-label', button.title);
+    }
+    addEventListener('keyhole-window-state', syncMaximized);
+    syncMaximized();
     let shown;
     function show(value) {
+      value ||= controls.contains(document.activeElement);
       if (shown === value) return;
       shown = value;
       grip.style.opacity = value ? '1' : '0';
       grip.style.pointerEvents = value ? 'auto' : 'none';
       grip.style.setProperty('-webkit-app-region', value ? 'drag' : 'no-drag');
+      controls.style.opacity = value ? '1' : '0';
+      controls.style.pointerEvents = value ? 'auto' : 'none';
     }
+    controls.addEventListener('focusin', () => show(true));
+    controls.addEventListener('focusout', () => queueMicrotask(() => show(controls.matches(':hover'))));
     show(true);
     const intro = setTimeout(() => show(false), 2200);
     addEventListener('pointermove', e => {
       if (e.pointerType !== 'mouse' || e.buttons) return;
       clearTimeout(intro);
-      show(e.clientY >= 0 && e.clientY < 38 && Math.abs(e.clientX - innerWidth / 2) < 56);
+      const offset = e.clientX - innerWidth / 2;
+      show(e.clientY >= 0 && (e.clientY < 12 || e.clientY < 38 && offset > -56 && offset < 140));
     }, true);
     document.documentElement.addEventListener('pointerleave', e => {
       // Crossing into WebView2's native caption child can also produce a leave.

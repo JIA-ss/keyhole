@@ -41,7 +41,8 @@ public final class RecordingInputSink: InputSink {
     }
 
     public var status: InputSinkStatus {
-        InputSinkStatus(permitted: true, state: .on, mode: state.value.mode, hover: false, drag: true)
+        let mode = state.value.mode
+        return InputSinkStatus(permitted: true, state: .on, mode: mode, hover: mode == .takeover, drag: true)
     }
 
     public var onStatusChange: (() -> Void)?

@@ -185,7 +185,7 @@ public final class AppRouter: HTTPWSServerDelegate {
             for end in ended {
                 audit.record(.sessionEnd(logId: end.session.logId, reason: .expired))
             }
-            hub.endSessions(Set(ended.map(\.session.id)), why: .expired)
+            hub.endSessions(Set(ended.map(\.session.id)), why: .expired, closeReason: "session_timeout")
         }
         hub.tick(now: now)
     }
@@ -492,7 +492,10 @@ public final class AppRouter: HTTPWSServerDelegate {
             for end in created.ended {
                 audit.record(.sessionEnd(logId: end.session.logId, reason: end.reason == .evicted ? .evicted : .expired))
             }
-            hub.endSessions(Set(created.ended.map(\.session.id)), why: .expired)
+            let timedOut = created.ended.filter { $0.reason == .expiredAbsolute || $0.reason == .expiredIdle }
+            let evicted = created.ended.filter { $0.reason == .evicted }
+            hub.endSessions(Set(timedOut.map(\.session.id)), why: .expired, closeReason: "session_timeout")
+            hub.endSessions(Set(evicted.map(\.session.id)), why: .expired, closeReason: "evicted")
         }
         audit.record(.loginOK(client: clientKey, requestClass: requestClass, logId: created.session.logId))
         audit.record(.sessionStart(logId: created.session.logId, requestClass: requestClass))

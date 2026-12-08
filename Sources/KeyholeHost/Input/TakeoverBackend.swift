@@ -43,6 +43,11 @@ public enum TakeoverCheck {
         hidIdleSeconds + 0.05 < sinceOwnPost
     }
 
+    static func cursorMoved(_ cursor: CGPoint?, since lastWarp: CGPoint?) -> Bool {
+        guard let cursor, let lastWarp else { return false }
+        return abs(cursor.x - lastWarp.x) > cursorTolerance || abs(cursor.y - lastWarp.y) > cursorTolerance
+    }
+
     public static func evaluate(abort: Bool, localActivity: Bool, frontIsTarget: Bool, topmost: WindowRect?,
                                 group: Set<pid_t>, cursor: CGPoint?, lastWarp: CGPoint?) -> Failure? {
         if abort { return .aborted }
@@ -50,10 +55,7 @@ public enum TakeoverCheck {
         if !frontIsTarget { return .notFront }
         guard let topmost, group.contains(topmost.pid) else { return .covered }
         guard topmost.cls.allowsPointer else { return .blocked }
-        if let cursor, let lastWarp,
-           abs(cursor.x - lastWarp.x) > cursorTolerance || abs(cursor.y - lastWarp.y) > cursorTolerance {
-            return .cursorMoved
-        }
+        if cursorMoved(cursor, since: lastWarp) { return .cursorMoved }
         return nil
     }
 }
@@ -137,7 +139,8 @@ public final class TakeoverBackend: InputBackend {
     private let log: Log
     private var burst: Burst?
     /// Set when restoring the previous application failed: takeover stays off for this run.
-    public private(set) var disabled = false
+    private let restoreFailed = Locked(false)
+    public var disabled: Bool { restoreFailed.value }
     /// `true` while a burst is active (the status item would turn red).
     public var onActiveChange: ((Bool) -> Void)?
 
@@ -243,7 +246,7 @@ public final class TakeoverBackend: InputBackend {
         if !localUserActive, let cursor = ended.savedCursor { poster.warpCursor(to: cursor) }
         if !localUserActive, let previous = ended.previousPid, !group().contains(previous) {
             if activation.activate(pid: previous, windowId: nil) == .failed {
-                disabled = true
+                restoreFailed.set(true)
                 log.warn("takeover: the previous application could not be restored; takeover is off for this run")
             }
         }
@@ -280,6 +283,13 @@ public final class TakeoverBackend: InputBackend {
         try guarded(p)
         try post(factory.hidMouse(.mouseDragged, at: p.global, button: button, clickState: 1, flags: flags), at: p.global)
         burst?.held?.point = p.global
+    }
+
+    /// A real tracking-area move while the controller has explicitly chosen takeover.
+    public func hover(_ p: ResolvedPointer, flags: CGEventFlags) throws {
+        try begin(p)
+        try guarded(p)
+        try post(factory.hidMouse(.mouseMoved, at: p.global, button: .left, clickState: 0, flags: flags), at: p.global)
     }
 
     public func scroll(_ p: ResolvedPointer, dx: Int32, dy: Int32, flags: CGEventFlags) throws {
@@ -323,7 +333,7 @@ public final class TakeoverBackend: InputBackend {
         background.idle()
         guard let burst else { return }
         let now = clock.monotonic()
-        if abortFlag.value || TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: now - burst.lastOwnPost) {
+        if localUserTookOver(burst, now: now) {
             end(localUserActive: true)
         } else if now - burst.lastRemote >= options.burstIdle {
             end(localUserActive: false)
@@ -332,6 +342,12 @@ public final class TakeoverBackend: InputBackend {
 
     /// Ends a burst at once (mode change, flush, shutdown).
     public func finish() {
-        end(localUserActive: false)
+        guard let burst else { return }
+        end(localUserActive: localUserTookOver(burst, now: clock.monotonic()))
+    }
+
+    private func localUserTookOver(_ burst: Burst, now: TimeInterval) -> Bool {
+        abortFlag.value || TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: now - burst.lastOwnPost)
+            || TakeoverCheck.cursorMoved(probe.cursorPosition(), since: burst.lastWarp)
     }
 }

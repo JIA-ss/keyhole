@@ -1227,6 +1227,54 @@ final class TakeoverTests: XCTestCase {
         ResolvedPointer(pid: 500, windowId: 7, windowRect: target.rect, global: CGPoint(x: 400, y: 400), local: CGPoint(x: 300, y: 200))
     }
 
+    func testOnlyAnUnpressedMoveInTakeoverCanStartAHoverBurst() {
+        let (backend, poster, probe, _, _, _) = make()
+        let h = RouterHarness(["--allow-takeover"], takeover: backend)
+        let hover = InputEvent.move(g: 1, x: 0.5, y: 0.5, buttons: 0, mods: [])
+        _ = h.router.submit(hover, from: "t")
+        XCTAssertEqual(h.router.stats.accepted, 0)
+        XCTAssertNil(h.router.setMode(.takeover))
+        XCTAssertTrue(h.router.status.hover)
+        _ = h.router.submit(.move(g: 1, x: 0.5, y: 0.5, buttons: 1, mods: []), from: "t")
+        _ = h.router.submit(.move(g: 2, x: 0.5, y: 0.5, buttons: 0, mods: []), from: "t")
+        h.router.waitUntilIdle()
+        XCTAssertTrue(poster.entries.isEmpty)
+        XCTAssertEqual(h.reasons, [.staleGeom])
+        _ = h.router.submit(hover, from: "t")
+        h.router.waitUntilIdle()
+        let point = CGPoint(x: 420, y: 440)
+        XCTAssertEqual(poster.entries.first, .warp(point))
+        XCTAssertEqual(poster.events.map(\.kind), [.mouseMoved])
+        XCTAssertEqual(probe.front, 500)
+        probe.cursor = point
+        XCTAssertNil(h.router.setMode(.background))
+        h.router.waitUntilIdle()
+        XCTAssertFalse(h.router.status.hover)
+        XCTAssertFalse(backend.isActive)
+        XCTAssertEqual(probe.front, 900)
+        XCTAssertEqual(poster.entries.last, .warp(CGPoint(x: 10, y: 10)))
+    }
+
+    func testHoverRefusesAnActiveMacBeforeWarpOrActivation() {
+        let (backend, poster, probe, _, _, _) = make(idle: 1)
+        XCTAssertThrowsError(try backend.hover(pointer, flags: [])) { error in
+            XCTAssertEqual((error as? BackendRefusal)?.reason, .localUserActive)
+        }
+        XCTAssertTrue(poster.entries.isEmpty)
+        XCTAssertEqual(probe.front, 900)
+    }
+
+    func testEndingHoverAfterLocalMouseMovementLeavesTheLocalCursorAlone() throws {
+        let (backend, poster, probe, _, _, _) = make()
+        try backend.hover(pointer, flags: [])
+        probe.cursor = CGPoint(x: 500, y: 400)
+        poster.removeAll()
+        backend.finish()
+        XCTAssertFalse(backend.isActive)
+        XCTAssertTrue(poster.entries.isEmpty)
+        XCTAssertEqual(probe.front, 500)
+    }
+
     func testABurstNeedsAnIdleMac() {
         let (backend, poster, _, _, _, _) = make(idle: 1)
         XCTAssertThrowsError(try backend.press(pointer, button: .left, down: true, count: 1, flags: [])) { error in
@@ -1303,6 +1351,7 @@ final class TakeoverTests: XCTestCase {
             abortFlag: Locked(false), snapshot: { WindowSnapshot(takenAt: 0, all: windows, target: windows, displays: []) },
             group: { [500] }, options: TakeoverBackend.Options(idleSeconds: 3), clock: clock)
         try backend.scroll(pointer, dx: 0, dy: 5, flags: [])
+        probe.cursor = pointer.global
         allow = false
         backend.finish()
         XCTAssertTrue(backend.disabled)

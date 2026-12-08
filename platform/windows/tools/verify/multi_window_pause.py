@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import struct
 import subprocess
 import tempfile
 from urllib.request import Request, urlopen
@@ -27,16 +28,21 @@ import win32gui
 from borderless import Page, REPO, available_port_pair, stop, target_socket, until, window
 
 
-def fixture(root, name, resources):
+def fixture(root, name, resources, icon_color=None):
     directory = root / name
     (directory / "media").mkdir(parents=True)
     Image.new("RGB", (1280, 800), (42, 102, 162)).save(directory / "media/pattern.jpg")
     server = shutil.copy(REPO / "platform/windows/tools/testserver/server.mjs", directory)
+    icon_args = []
+    if icon_color is not None:
+        icon_path = directory / "media/app-icon.png"
+        Image.new("RGB", (128, 128), icon_color).save(icon_path)
+        icon_args = ["--icon", str(icon_path)]
     password = secrets.token_urlsafe(20)
     for attempt in range(3):
         port = available_port_pair()
         origin = f"http://127.0.0.1:{port}"
-        process = subprocess.Popen(["node", server, "--repo", REPO, "--port", str(port), "--password", password],
+        process = subprocess.Popen(["node", server, "--repo", REPO, "--port", str(port), "--password", password, *icon_args],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
         def ready():
@@ -89,6 +95,38 @@ def pause_messages(origin, after):
 
 def open_profile(executable, profile, env):
     subprocess.run([executable, "--profile", profile["id"]], env=env, check=True, timeout=10)
+
+
+def icon_center(hwnd, kind):
+    icon = win32gui.SendMessage(hwnd, win32con.WM_GETICON, kind, 0)
+    if not icon:
+        return None
+    side = 32
+    # Top-down 32-bit BITMAPINFOHEADER, no colour table. Only this DIB is drawn on.
+    header = struct.pack("<IiiHHIIiiII", 40, side, -side, 1, 32, win32con.BI_RGB, 0, 0, 0, 0, 0)
+    create = ctypes.windll.gdi32.CreateDIBSection
+    create.restype = wintypes.HBITMAP
+    create.argtypes = (wintypes.HDC, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p),
+                       wintypes.HANDLE, wintypes.DWORD)
+    pixels = ctypes.c_void_p()
+    with contextlib.ExitStack() as cleanup:
+        dc = win32gui.CreateCompatibleDC(0)
+        cleanup.callback(win32gui.DeleteDC, dc)
+        bitmap = create(dc, header, win32con.DIB_RGB_COLORS, ctypes.byref(pixels), None, 0)
+        if not bitmap:
+            raise ctypes.WinError()
+        cleanup.callback(win32gui.DeleteObject, bitmap)
+        original = win32gui.SelectObject(dc, bitmap)
+        cleanup.callback(win32gui.SelectObject, dc, original)
+        win32gui.DrawIconEx(dc, 0, 0, icon, side, side, 0, 0, win32con.DI_NORMAL)
+        rgb = win32gui.GetPixel(dc, side // 2, side // 2)
+        return (rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255)
+
+
+def verify_window_icons(hwnd, name, expected):
+    for label, kind in [("ICON_BIG", win32con.ICON_BIG), ("ICON_SMALL", win32con.ICON_SMALL)]:
+        until(lambda: icon_center(hwnd, kind) == expected, f"{name} {label} to render {expected}")
+        print(f"{name} {label}: centre pixel {expected}")
 
 
 def has_tray(hwnd):
@@ -196,8 +234,9 @@ def run(executable, root, attention=False, preferences=False):
     env = dict(os.environ, APPDATA=str(roaming), LOCALAPPDATA=str(local),
                WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --remote-debugging-address=127.0.0.1")
     with contextlib.ExitStack() as resources:
-        a, origin_a, pass_a = fixture(root, "A", resources)
-        b, origin_b, pass_b = fixture(root, "B", resources)
+        color_a, color_b = (31, 173, 77), (210, 54, 106)
+        a, origin_a, pass_a = fixture(root, "A", resources, color_a)
+        b, origin_b, pass_b = fixture(root, "B", resources, color_b)
         if attention:
             b["close_to_tray"] = False
         config = roaming / "KeyholeClient"
@@ -217,6 +256,8 @@ def run(executable, root, attention=False, preferences=False):
         win32gui.SetWindowPos(hwnd_a, 0, 10, 25, 400, 300, flags)
         win32gui.SetWindowPos(hwnd_b, 0, 430, 25, 400, 300, flags)
         page_b = login(local, b, origin_b, pass_b, resources)
+        verify_window_icons(hwnd_a, a["name"], color_a)
+        verify_window_icons(hwnd_b, b["name"], color_b)
         if preferences:
             b_frames = drawn(page_b)
             socket = until(lambda: target_socket(local / "KeyholeClient/ManagerWebView2",

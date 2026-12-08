@@ -247,12 +247,11 @@ test('H.264: chunks carry a local counter; the canvas and geomId change only whe
   x.player.onBinary(h264(4));
   const d = x.st.decoders[0];
   assert.deepEqual(d.chunks.map((c) => [c.type, c.timestamp, c.data.byteLength]), [['key', 1, 5], ['delta', 2, 5]]);
-  // decoder output: nothing on screen until the animation frame
-  const f1 = d.emit(1);
-  assert.equal(x.drawn.length, 0);
+  // Nothing changes while the decoder still owns the chunk. Its first output
+  // after idle updates both the canvas and geometry in this callback.
   assert.deepEqual([x.canvas.width, x.canvas.height], [2, 2]);
   assert.equal(x.player.currentGeomId, null);
-  x.win.frame();
+  const f1 = d.emit(1);
   assert.equal(x.drawn.length, 1);
   assert.deepEqual([x.canvas.width, x.canvas.height], [640, 400]);
   assert.equal(x.player.currentGeomId, 1);
@@ -300,8 +299,6 @@ test('H.264: a new config retires the old decoder; old picture, size and geomId 
   const d2 = x.st.decoders[1];
   assert.deepEqual(d2.chunks.map((c) => c.timestamp), [1]); // the counter is per decoder
   d2.emit(1, 800, 600);
-  assert.deepEqual([x.canvas.width, x.player.currentGeomId], [640, 1]);
-  x.win.frame();
   assert.deepEqual([x.canvas.width, x.canvas.height, x.player.currentGeomId], [800, 600, 2]);
   assert.equal(x.draws.at(-1).newEpoch, true);
   assert.deepEqual(x.draws.at(-1).geom, geom(2, 400, 300));

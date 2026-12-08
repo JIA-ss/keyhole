@@ -616,7 +616,7 @@ Total budget 300 ms; on failure abort with `note side_effect`, and takeover is d
 - Buttons 1, 3, 4: `preventDefault()` on `pointerdown`, `mousedown`, `mouseup`, `auxclick` over the canvas and ignore (no autoscroll, no history navigation). `contextmenu` suppressed.
 - Moves only while a button is held, unless `caps.hover`. `m` is dropped while `ws.bufferedAmount > 65536`; `b`, `k`, `text` never.
 
-**Wheel.** Listener registered `{passive:false}`, always `preventDefault()` (Ctrl+wheel must not zoom the page). `deltaMode` 0 px, 1 lines × 16, 2 pages × canvas height. Deltas accumulate as floats; once per animation frame the integer part is sent and the **fractional remainder is carried**; each value is clamped to ±2000 before sending. When the browser already turned Shift+wheel into `deltaX`, the Shift bit is cleared on `w`.
+**Wheel.** Listener registered `{passive:false}`, always `preventDefault()` (Ctrl+wheel must not zoom the page). `deltaMode` 0 px, 1 lines × 16, 2 pages × canvas height. Deltas accumulate as floats. The first whole pixel is sent immediately. Subsequent events within 17 ms accumulate at the latest wheel position, keeping the send rate below the server's 60 messages/s limit. Each send carries the fractional remainder forward and clamps each integer delta to ±2000. When the browser already turned Shift+wheel into `deltaX`, the Shift bit is cleared on `w`.
 
 **Keyboard.**
 - A focusable textarea (the IME field) holds focus whenever the canvas was clicked.

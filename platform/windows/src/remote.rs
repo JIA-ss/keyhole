@@ -41,6 +41,12 @@ pub fn open(
     let id = profile.id.clone();
     let events = proxy.clone();
     let hwnd = window.hwnd();
+    let control_channel = format!("window-control:{}:", uuid::Uuid::new_v4());
+    let allow_error = Rc::new(ErrorPage {
+        address: format!("https://keyhole-error.invalid/{}", uuid::Uuid::new_v4()),
+        html: RefCell::new(None),
+    });
+    let error_window_uri = allow_error.address.clone();
     let downloads = downloads::Downloads::new(&url);
     let download_ipc = downloads.clone();
     let mut context = WebContext::new(Some(data_dir.to_owned()));
@@ -52,13 +58,19 @@ pub fn open(
         .with_additional_browser_args(browser_flags(&url))
         .with_permission_handler(|_| PermissionResponse::Deny)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_initialization_script(WINDOW_HOOKS)
+        .with_initialization_script(
+            WINDOW_HOOKS.replace("__KEYHOLE_WINDOW_COMMAND__", &control_channel),
+        )
+        .with_initialization_script(include_str!("remote/corners.js"))
         .with_initialization_script(downloads.script()?)
         .with_ipc_handler(move |req| {
-            if !profiles::same_origin(&ipc_home, &req.uri().to_string()) {
+            let uri = req.uri().to_string();
+            let msg = req.body();
+            if !(profiles::same_origin(&ipc_home, &uri)
+                || uri == error_window_uri && msg.starts_with(&control_channel))
+            {
                 return;
             }
-            let msg = req.body();
             if msg.len() > ICON_MAX * 4 / 3 + 16 {
                 return;
             }
@@ -67,7 +79,24 @@ pub fn open(
             {
                 return;
             }
-            if msg == "attention" && req.uri().path() == "/" {
+            if let Some(action) = msg.strip_prefix(&control_channel) {
+                use crate::window_chrome::Command;
+                let cmd = match action {
+                    "minimize" => Command::Minimize,
+                    "maximize" => Command::Maximize,
+                    "close" => Command::Close,
+                    _ => return,
+                };
+                let _ = events.send_event(Event::WindowControl(id.clone(), generation, cmd));
+            } else if let Some(shape) = msg
+                .strip_prefix("corners:")
+                .filter(|_| req.uri().path() == "/")
+            {
+                let corners = crate::window_chrome::Corners::parse(shape);
+                if shape == "clear" || corners.is_some() {
+                    let _ = events.send_event(Event::Corners(id.clone(), generation, corners));
+                }
+            } else if msg == "attention" && req.uri().path() == "/" {
                 let _ = events.send_event(Event::Attention(id.clone(), generation));
             } else if msg == "fullscreen" {
                 let _ = events.send_event(Event::Fullscreen(id.clone()));
@@ -101,7 +130,7 @@ pub fn open(
                 if req.uri().path() == "/" {
                     if let Ok(bytes) = STANDARD.decode(data) {
                         if valid_icon_header(&bytes) {
-                            let _ = events.send_event(Event::Icon(id.clone(), bytes));
+                            let _ = events.send_event(Event::Icon(id.clone(), generation, bytes));
                         }
                     }
                 }
@@ -111,10 +140,18 @@ pub fn open(
         .context("无法创建 WebView2 窗口，请确认已安装 Edge WebView2 Runtime")?;
     // Install every boundary before issuing the first network request.
     downloads.install(&web)?;
-    let allow_error = Rc::new(ErrorPage {
-        address: format!("https://keyhole-error.invalid/{}", uuid::Uuid::new_v4()),
-        html: RefCell::new(None),
-    });
+    let loading_id = profile.id.clone();
+    let loading_events = proxy.clone();
+    unsafe {
+        web.webview().add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                let _ =
+                    loading_events.send_event(Event::Corners(loading_id.clone(), generation, None));
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
     let auto_post = Rc::new(Cell::new(false));
     let pending = Rc::new(RefCell::new(None));
     configure(
@@ -417,12 +454,13 @@ fn on_navigation(
     proxy: EventLoopProxy<Event>,
 ) -> Result<()> {
     let endpoint = Url::parse(&profile.url)?.join("/login")?;
+    let home_page = endpoint.join("/")?;
     let eligible = profile.remember_password && endpoint.scheme() == "https";
     let id = profile.id.clone();
     let core = web.webview();
     unsafe {
         let mut token = 0;
-        let attempted = Cell::new(false);
+        let sign_in = RefCell::new(RememberedSignIn::default());
         core.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |core, e| {
                 let (Some(core), Some(e)) = (core, e) else {
@@ -458,11 +496,8 @@ fn on_navigation(
                 if !profiles::same_origin(&profile.url, &source) {
                     return Ok(());
                 }
-                if source == endpoint.as_str()
-                    && status == 200
-                    && eligible
-                    && !attempted.replace(true)
-                {
+                let mut sign_in = sign_in.borrow_mut();
+                if eligible && sign_in.take_attempt(&source, endpoint.as_str(), status) {
                     if let Ok(Some(secret)) = profiles::password(&profile) {
                         posting.set(true);
                         let marker = uuid::Uuid::new_v4().to_string();
@@ -470,14 +505,31 @@ fn on_navigation(
                             marker: marker.clone(),
                             secret,
                         }));
-                        if submit_marker(&core, &endpoint, &marker).is_err() {
+                        if submit_marker(&core, &source, &endpoint, &marker).is_err() {
                             posting.set(false);
                             pending.borrow_mut().take();
                         }
                     }
                 } else if source != endpoint.as_str() && status == 200 {
-                    // With a restored cookie, a later /logout should still leave the user signed out.
-                    attempted.set(true);
+                    if eligible && source == home_page.as_str() {
+                        // Only this instance of the authenticated page gets this one-time URL.
+                        let mut renewal = endpoint.clone();
+                        renewal.set_fragment(Some(&uuid::Uuid::new_v4().to_string()));
+                        let page = serde_json::Value::from(source.as_str());
+                        let target = serde_json::Value::from(renewal.as_str());
+                        let script = format!(
+                            r#"if (location.href === {page}) {{
+                            addEventListener('keyhole-session-renew', e => {{
+                                if (location.href === {page}) {{
+                                    e.preventDefault();
+                                    location.replace({target});
+                                }}
+                            }}, {{once: true}});
+                        }}"#
+                        );
+                        sign_in.renewal_page = Some(renewal.to_string());
+                        core.ExecuteScript(&HSTRING::from(script), None)?;
+                    }
                     if profile.remember_login {
                         cookies::promote(&core, &profile.url)?;
                     }
@@ -505,6 +557,23 @@ fn on_navigation(
     Ok(())
 }
 
+#[derive(Default)]
+struct RememberedSignIn {
+    attempted: bool,
+    renewal_page: Option<String>,
+}
+
+impl RememberedSignIn {
+    fn take_attempt(&mut self, source: &str, endpoint: &str, status: i32) -> bool {
+        let renewal = self.renewal_page.take();
+        let requested =
+            renewal.as_deref() == Some(source) || (source == endpoint && !self.attempted);
+        // A restored cookie, failed POST, logout or manual visit must also consume startup sign-in.
+        self.attempted = true;
+        status == 200 && requested
+    }
+}
+
 struct SignIn {
     marker: String,
     secret: String,
@@ -512,10 +581,17 @@ struct SignIn {
 
 // A first-party form submission gets the same Origin and Fetch Metadata as a
 // manual login. Only a random one-time marker appears in the document.
-fn submit_marker(core: &ICoreWebView2, url: &Url, marker: &str) -> windows::core::Result<()> {
+fn submit_marker(
+    core: &ICoreWebView2,
+    source: &str,
+    url: &Url,
+    marker: &str,
+) -> windows::core::Result<()> {
+    let page = serde_json::Value::from(source);
     let location = serde_json::Value::from(url.as_str());
     let script = format!(
-        r#"(()=>{{if(location.href!=={location})return;
+        r#"(()=>{{if(location.href!=={page})return;
+      if(location.href!=={location})history.replaceState(null,'',{location});
       const form=document.createElement('form'),field=document.createElement('input');
       form.method='post';form.action={location};form.hidden=true;
       field.type='hidden';field.name='keyhole_native';field.value='{marker}';form.append(field);
@@ -599,4 +675,40 @@ pub fn prepare_close(
     on_done: impl FnOnce() + 'static,
 ) -> Result<()> {
     cookies::close(&web.webview(), profile, on_done)
+}
+
+#[cfg(test)]
+mod remembered_sign_in_tests {
+    use super::RememberedSignIn;
+
+    const HOME: &str = "https://fixture.invalid/";
+    const LOGIN: &str = "https://fixture.invalid/login";
+    const RENEW: &str = "https://fixture.invalid/login#one-time-fixture";
+
+    #[test]
+    fn wrong_password_stops_even_if_the_form_is_reloaded() {
+        let mut state = RememberedSignIn::default();
+        assert!(state.take_attempt(LOGIN, LOGIN, 200));
+        assert!(!state.take_attempt(LOGIN, LOGIN, 401));
+        assert!(!state.take_attempt(LOGIN, LOGIN, 200));
+    }
+
+    #[test]
+    fn restored_session_leaves_logout_and_manual_login_alone() {
+        let mut state = RememberedSignIn::default();
+        assert!(!state.take_attempt(HOME, LOGIN, 200));
+        state.renewal_page = Some(RENEW.into());
+        assert!(!state.take_attempt(LOGIN, LOGIN, 200));
+        assert!(!state.take_attempt(RENEW, LOGIN, 200));
+    }
+
+    #[test]
+    fn expiry_gets_one_attempt_on_its_exact_page() {
+        let mut state = RememberedSignIn::default();
+        assert!(!state.take_attempt(HOME, LOGIN, 200));
+        state.renewal_page = Some(RENEW.into());
+        assert!(state.take_attempt(RENEW, LOGIN, 200));
+        assert!(!state.take_attempt(RENEW, LOGIN, 200));
+        assert!(!state.take_attempt(LOGIN, LOGIN, 401));
+    }
 }

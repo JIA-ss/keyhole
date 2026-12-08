@@ -284,14 +284,17 @@ public enum ServerMessage: Sendable, Equatable {
         public var capture: CaptureState
         public var input: InputState
         public var mode: InputMode
+        /// Whether unpressed pointer moves are accepted in the current mode.
+        public var hover: Bool
         public var controller: ControllerStatus
         /// Connected clients that are not the controller.
         public var viewers: Int
 
         public init(target: TargetState, session: HostSessionState, perm: Permissions, capture: CaptureState,
-                    input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int) {
+                    input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int, hover: Bool = false) {
             self.target = target; self.session = session; self.perm = perm; self.capture = capture
             self.input = input; self.mode = mode; self.controller = controller; self.viewers = viewers
+            self.hover = hover
         }
     }
 
@@ -380,6 +383,7 @@ public enum ServerMessage: Sendable, Equatable {
                 ("capture", .string(s.capture.rawValue)),
                 ("input", .string(s.input.rawValue)),
                 ("mode", .string(s.mode.rawValue)),
+                ("hover", .bool(s.hover)),
                 ("controller", .bool(s.controller == .you)),
                 ("viewers", .int(s.viewers)))
         case .pong(let c, let s):

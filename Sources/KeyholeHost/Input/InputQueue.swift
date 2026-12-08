@@ -4,7 +4,7 @@ import KeyholeCore
 /// One accepted input message, after policy (gate B), waiting for confinement and delivery.
 public enum InputJob: Sendable, Equatable {
     case button(g: UInt32, x: Double, y: Double, button: Button, down: Bool, count: Int, flags: EventFlags)
-    case move(g: UInt32, x: Double, y: Double, flags: EventFlags)
+    case move(g: UInt32, x: Double, y: Double, flags: EventFlags, mayHover: Bool)
     /// Deltas already in CoreGraphics sign convention.
     case wheel(g: UInt32, x: Double, y: Double, dx: Int32, dy: Int32, flags: EventFlags)
     /// `vk` is the key code to post (resolved under the Mac's layout); `intent` is what policy saw.

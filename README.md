@@ -131,10 +131,10 @@ Node 26, headless Chrome. Screen Recording, Accessibility and event posting are 
 
 | Verified by automated tests on the author's host | Implemented, not yet verified | Not implemented |
 |---|---|---|
-| HTTP/WebSocket server: strict parser, deadlines, connection limits | Input delivery beyond what the first column lists: drags, hover, context menus, long text, held keys under load | Audio |
+| HTTP/WebSocket server: strict parser, deadlines, connection limits | Input delivery beyond what the first column lists: drags, takeover hover, context menus, long text, held keys under load | Audio |
 | Sign-in, PBKDF2 password store, sessions, limiter lanes, device marker, `unlock-logins` | The file-panel guard's Accessibility calls, and with them window classification on a real app | Drag out of the stream; directories and more than 16 files at once |
 | Host allowlist (`421`), Origin rule, CSP and `no-store` on every response | Takeover mode (`--allow-takeover`) against the real system | Continuous clipboard sync; rich text and HTML on the clipboard |
-| Request classes (proxied HTTPS, loopback, plain HTTP) behind the in-repo test proxy | Real target apps other than the one manual WeChat run below: Claude desktop and other Chromium/Electron apps are untried | Hover; drag in Chromium-based and Qt apps |
+| Request classes (proxied HTTPS, loopback, plain HTTP) behind the in-repo test proxy | Real target apps other than the one manual WeChat run below: Claude desktop and other Chromium/Electron apps are untried | Background hover; drag in Chromium-based and Qt apps |
 | Capture of one app's windows with ScreenCaptureKit, against the test app | Signing identity, `install.sh`, the LaunchAgent, the permission prompts of `setup`, grants surviving a rebuild | Status-bar item, "Pause input" menu, setup window |
 | H.264 and JPEG to a Node client and to headless Chrome, with pixel checks | Screen lock, display sleep, fast user switching (fail-closed code, never run against a real lock) | Power assertion, `--wake-display-on-connect` |
 | Geometry changes, idle stream sends nothing, full-display overlay masking | A second display; a target with helper processes | Pasteboard text fallback (`--allow-pasteboard-text`) |
@@ -356,7 +356,7 @@ reporting in [SECURITY.md](SECURITY.md).
 | `--allow-upload` | the remote user stores files and pictures on your Mac (private folder, quota, kept up to 24 h, quarantine attribute) and pastes them into the app; your clipboard is replaced for about 2 s during each paste, and a Cmd+V you type at the Mac in that time pastes their file |
 | `--transfer-max-mb <n>`, `--transfer-quota-mb <n>` | the largest single file (default 100 MiB, at most 900) and the disk space for stored uploads (default 1024 MiB); refused unless one of the two transfer switches is on |
 | `--allow-chord <chord>` | one more key combination reaches the app, with whatever it does there |
-| `--allow-takeover` | while the Mac is idle the remote user may move the real cursor and bring the app to the front; confinement is best-effort (above) |
+| `--allow-takeover` | the controller can select Takeover mode to bring the app forward and send real pointer movement and hover while the Mac is idle. See the confinement limits above |
 | `--unsafe-takeover-hid-keys` | takeover keys go through the system-wide event tap: if focus changes mid-typing, the keys land in another app |
 | `--unsafe-no-panel-guard` | input without file-dialog detection: open and save panels become operable, which is file access |
 | `--test-hooks`, `--test-password-from-env` | testing only; refused inside the app bundle and under launchd |
@@ -373,7 +373,7 @@ and `--wake-display-on-connect`.
 | Input (implemented, unverified) | left click, double click, wheel, keys, allow-listed chords, Unicode and IME text; right click and clipboard chords with their options |
 | Transfer (off by default) | files and pictures from the browser into the app (paste or drop, up to 16 at a time, 100 MiB each by default, a pasted picture up to 32 MiB); text, a picture or files the app copies, back to the browser. One gesture at a time, no folders, no resuming |
 | Roles | one controller, up to 3 more viewers; `--view-only` for a server that never accepts input |
-| Not in 0.1 | audio, dragging out of the stream, continuous clipboard sync, cursor shapes, hover, multi-display, other Spaces, native full screen, touch input, multi-line text, in-process TLS |
+| Not in 0.1 | audio, dragging out of the stream, continuous clipboard sync, cursor shapes, background hover, multi-display, other Spaces, native full screen, touch input, multi-line text, in-process TLS |
 | Known app limits (from the design's sources, untested) | no right click on web content of Chromium-based apps and no drag in them; Qt apps (WeChat 4 is one) may not accept background input at all |
 
 | Browser | State |

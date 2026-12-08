@@ -94,6 +94,7 @@ class App {
     this.jpegFallback = false;
     this.masked = false;
     this.everConnected = false;
+    this.renewOnUnauthorized = false;
     this.quickFailures = 0;
     this.retryTimer = 0;
     this.pingTimer = 0;
@@ -220,7 +221,7 @@ class App {
       if (typeof ev.data === 'string') this.onText(conn, ev.data);
       else this.player.onBinary(ev.data);
     };
-    conn.ws.onclose = (ev) => this.onClose(conn, ev.code);
+    conn.ws.onclose = (ev) => this.onClose(conn, ev.code, ev.reason);
     conn.ws.onerror = () => {};
   }
 
@@ -266,6 +267,7 @@ class App {
           return;
         }
         this.hello = m;
+        conn.authenticated = true;
         this.isController = m.role === 'control';
         this.ui.setTarget(m.target && typeof m.target.name === 'string' ? m.target.name : '');
         this.input.setCaps(m.caps);
@@ -281,7 +283,13 @@ class App {
         break;
       case 'state':
         this.state = m;
+        const hadControl = this.isController;
         this.isController = controllerFrom(this.isController, this.hello, m);
+        if (this.isController) conn.lostControl = false;
+        else if (hadControl) conn.lostControl = true;
+        if (this.hello && typeof m.hover === 'boolean') {
+          this.input.setCaps({ ...this.hello.caps, hover: m.hover });
+        }
         this.refreshUi();
         break;
       case 'pong':
@@ -289,6 +297,7 @@ class App {
         break;
       case 'note':
         if (m.why === 'control_taken') {
+          conn.lostControl = true;
           this.isController = false;
           this.refreshUi();
         }
@@ -318,7 +327,7 @@ class App {
     }
   }
 
-  onClose(conn, code) {
+  onClose(conn, code, reason) {
     if (conn.closed) return;
     conn.closed = true;
     if (conn.ws) {
@@ -346,6 +355,14 @@ class App {
       this.quickFailures += 1;
     }
     const action = closeAction({ code, bye: conn.bye });
+    // A shutdown can be followed by refused upgrades until the host is back. Keep its
+    // proof through those failures only. Older hosts also called quota evictions "expired".
+    if (conn.opened || conn.bye || code !== 1006) {
+      this.renewOnUnauthorized = !!conn.authenticated && !conn.lostControl && (
+        (code === CloseCode.SESSION_ENDED && conn.bye === 'expired' && reason === 'session_timeout') ||
+        (code === CloseCode.SHUTDOWN && conn.bye === 'shutdown' && reason === 'shutdown')
+      );
+    }
     if (action === 'version') {
       this.ui.setConnection('version');
       return;
@@ -360,16 +377,23 @@ class App {
 
   async probe() {
     let status = 0;
+    let unauthorized = false;
     try {
       const r = await this.win.fetch('/api/status', { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' });
+      unauthorized = r.status === 401;
       status = r.type === 'opaqueredirect' ? 401 : r.status;
     } catch {
       status = 0;
     }
     const a = statusAction(status);
-    if (a.kind === 'login') this.goToLogin();
+    if (a.kind === 'login') {
+      const renew = unauthorized && this.renewOnUnauthorized;
+      this.renewOnUnauthorized = false;
+      this.goToLogin(renew);
+    }
     else if (a.kind === 'wait') this.retryIn(a.delayMs, 'too_many');
     else if (a.kind === 'reconnect') {
+      this.renewOnUnauthorized = false;
       // The server is up and the session is valid. Reconnect at once, unless the socket keeps failing.
       if (this.quickFailures <= 1) this.connect();
       else this.retryIn(this.backoff.next(), 'retry');
@@ -382,8 +406,10 @@ class App {
     this.retryTimer = this.win.setTimeout(() => this.connect(), delayMs);
   }
 
-  goToLogin() {
+  goToLogin(renew = false) {
     this.ui.setConnection('ended');
+    if (renew && this.win.location.protocol === 'https:' &&
+        !this.win.dispatchEvent(new this.win.Event('keyhole-session-renew', { cancelable: true }))) return;
     this.win.location.assign('/login');
   }
 

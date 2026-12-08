@@ -20,7 +20,7 @@ import time
 from urllib.request import urlopen
 import uuid
 
-from PIL import Image
+from PIL import Image, ImageDraw
 import websocket
 import win32api
 import win32con
@@ -107,8 +107,11 @@ class Page:
         return reply["result"].get("value")
 
     def key(self, key, vk):
-        for event in ("rawKeyDown", "keyUp"):
-            self.call("Input.dispatchKeyEvent", type=event, key=key, code=key, windowsVirtualKeyCode=vk)
+        # Chromium dispatches the native button's Enter activation on keypress.
+        text = {"text": "\r"} if key == "Enter" else {}
+        self.call("Input.dispatchKeyEvent", type="keyDown" if text else "rawKeyDown",
+                  key=key, code=key, windowsVirtualKeyCode=vk, **text)
+        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=key, windowsVirtualKeyCode=vk)
 
 
 def rect_near(left, right, tolerance=2):
@@ -162,12 +165,50 @@ def picture(page):
     })()""")
 
 
-def run(executable, root):
+def native_region(hwnd):
+    ctypes.windll.gdi32.CreateRectRgn.restype = wintypes.HANDLE
+    region = ctypes.windll.gdi32.CreateRectRgn(0, 0, 0, 0)
+    try:
+        if not ctypes.windll.user32.GetWindowRgn(wintypes.HWND(hwnd), wintypes.HANDLE(region)):
+            return None
+        box = wintypes.RECT()
+        ctypes.windll.gdi32.GetRgnBox(wintypes.HANDLE(region), ctypes.byref(box))
+        return [box.left, box.top, box.right, box.bottom], [
+            bool(ctypes.windll.gdi32.PtInRegion(wintypes.HANDLE(region), x, y))
+            for x, y in [(box.left+1,box.top+1), (box.right-2,box.top+1),
+                         (box.left+1,box.bottom-2), (box.right-2,box.bottom-2),
+                         ((box.left+box.right)//2,box.top+1)]]
+    finally:
+        ctypes.windll.gdi32.DeleteObject(wintypes.HANDLE(region))
+
+
+def click_control(page, action):
+    def hover():
+        # Maximize/restore changes both the HWND and the WebView asynchronously.
+        point = page.evaluate(f"""(() => {{
+          const box=document.querySelector('#keyhole-window-controls [data-action={action}]').getBoundingClientRect();
+          return [box.x+box.width/2,box.y+box.height/2];
+        }})()""")
+        x, y = point
+        page.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y+40)
+        page.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+        return point if page.evaluate("document.getElementById('keyhole-window-controls').style.pointerEvents === 'auto'") else None
+    x, y = until(hover, "hover revealing local window controls")
+    for event in ("mousePressed", "mouseReleased"):
+        page.call("Input.dispatchMouseEvent", type=event, x=x, y=y, button="left", clickCount=1)
+
+
+def run(executable, root, rounded):
     port = available_port_pair()
     origin = f"http://127.0.0.1:{port}"
     password = secrets.token_urlsafe(20)
-    image = Image.new("RGB", (1280, 800), (23, 142, 87))
-    image.paste((221, 93, 49), (640, 0, 1280, 800))
+    # Both fixtures have the same dark matte. Only the first has four curved rims.
+    image = Image.new("RGB", (1280, 800), (30, 30, 30))
+    mask = Image.new("L", image.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((3, 3, 1275, 792), radius=32 if rounded else 0, fill=255)
+    fill = Image.new("RGB", image.size, (23, 142, 87))
+    fill.paste((221, 93, 49), (640, 0, 1280, 800))
+    image.paste(fill, (0, 0), mask)
     (root / "media").mkdir()
     image.save(root / "media" / "pattern.jpg", quality=95)
     server = shutil.copy(REPO / "platform/windows/tools/testserver/server.mjs", root)
@@ -176,7 +217,7 @@ def run(executable, root):
     config = roaming / "KeyholeClient"
     config.mkdir(parents=True)
     profile = dict(id=str(uuid.uuid4()), browser_id=str(uuid.uuid4()), name=TITLE, url=origin + "/",
-                   fit_window=True, remember_login=True, remember_password=False, close_to_tray=False)
+                   fit_window=True, remember_login=True, remember_password=False, close_to_tray=True)
     # An omitted borderless flag exercises the default used by older connection files.
     (config / "profiles.json").write_text(json.dumps(dict(version=1, profiles=[profile])), encoding="utf-8")
     env = dict(os.environ, APPDATA=str(roaming), LOCALAPPDATA=str(local),
@@ -215,7 +256,8 @@ def run(executable, root):
         # and implements the decoration choice in WM_NCCALCSIZE. Measure the real
         # caption using the screen coordinates of the client area.
         remote_insets, manager_insets = client_insets(remote, True), client_insets(manager)
-        assert rect_near(remote_insets, (0, 0, 0, 0)), f"Remote has visible frame insets: {remote_insets} (window {client_insets(remote)})"
+        if not rounded:
+            assert rect_near(remote_insets, (0, 0, 0, 0)), f"Remote has visible frame insets: {remote_insets} (window {client_insets(remote)})"
         assert manager_insets[1] > 8, f"Manager has no native title bar: {manager_insets}"
 
         def fills_window():
@@ -224,6 +266,12 @@ def run(executable, root):
 
         frame = until(fills_window, "edge-to-edge test picture")
         assert rect_near(frame["left"], (23, 142, 87), 6) and rect_near(frame["right"], (221, 93, 49), 6), frame
+        if rounded:
+            region = until(lambda: native_region(remote), "rounded native window region")
+            assert region[1] == [False, False, False, False, True], region
+        else:
+            time.sleep(.4)
+            assert not native_region(remote), "Rectangular content on a dark matte was clipped"
         original = win32gui.GetWindowRect(remote)
         css_mid, dpr = page.evaluate("[innerWidth / 2, devicePixelRatio]")
         grip_point = win32gui.ClientToScreen(remote, (round(css_mid*dpr), round(10*dpr)))
@@ -235,13 +283,23 @@ def run(executable, root):
         # Target only the test HWND. A title-bar double click must operate on
         # the actual top-level window without moving the user's physical mouse.
         packed = ((grip_point[1] & 0xffff) << 16) | (grip_point[0] & 0xffff)
-        win32gui.PostMessage(grip, win32con.WM_NCLBUTTONDBLCLK, win32con.HTCAPTION, packed)
-        until(lambda: ctypes.windll.user32.IsZoomed(remote), "grab handle maximizes the top-level window")
+        def maximize_via_grip():
+            if ctypes.windll.user32.IsZoomed(remote):
+                return True
+            # WebView2 can recreate its native caption child during a deferred fit.
+            active_grip = reveal_grip()
+            if active_grip:
+                win32gui.SendMessageTimeout(active_grip, win32con.WM_NCLBUTTONDBLCLK, win32con.HTCAPTION,
+                                            packed, win32con.SMTO_ABORTIFHUNG, 500)
+            return ctypes.windll.user32.IsZoomed(remote)
+        until(maximize_via_grip, "grab handle maximizes the top-level window")
+        until(lambda: not native_region(remote), "rectangular maximized window")
         win32gui.ShowWindow(remote, win32con.SW_RESTORE)
         until(lambda: rect_near(win32gui.GetWindowRect(remote), original), "grab handle restores the test window")
         until(fills_window, "edge-to-edge picture after restoration")
         page.key("F10", win32con.VK_F10)
         toolbar_height = until(lambda: picture(page)["toolbar"], "F10 showing the toolbar")
+        until(lambda: not native_region(remote), "uncropped toolbar")
         page.key("F10", win32con.VK_F10)
         until(fills_window, "F10 restoring the edge-to-edge view")
 
@@ -258,10 +316,27 @@ def run(executable, root):
         page.key("F11", win32con.VK_F11)
         until(lambda: rect_near(win32gui.GetWindowRect(remote), original), "F11 restoring the original window rectangle")
         until(fills_window, "picture after leaving fullscreen")
+        click_control(page, "maximize")
+        until(lambda: ctypes.windll.user32.IsZoomed(remote), "maximize button")
+        until(lambda: page.evaluate("document.querySelector('[data-action=maximize]').title === '还原窗口'"), "restore button label")
+        click_control(page, "maximize")
+        until(lambda: rect_near(win32gui.GetWindowRect(remote), original), "restore button")
+        page.key("F6", win32con.VK_F6)
+        until(lambda: page.evaluate("document.activeElement?.dataset.action === 'minimize'"), "keyboard focus on window controls")
+        page.key("Enter", win32con.VK_RETURN)
+        until(lambda: win32gui.IsIconic(remote), "keyboard minimizing the window")
+        win32gui.ShowWindow(remote, win32con.SW_RESTORE)
+        until(fills_window, "picture after minimization")
+        if rounded:
+            until(lambda: native_region(remote), "rounded window after restoration")
+        click_control(page, "close")
+        until(lambda: not win32gui.IsWindowVisible(remote), "close button hides to tray")
+        assert win32gui.IsWindow(remote) and app.poll() is None
         print(json.dumps(dict(remote_style=f"{remote_style:#010x}", manager_style=f"{manager_style:#010x}",
                              remote_insets=remote_insets, manager_insets=manager_insets, window=original,
                              monitor=monitor, frame=frame, fullscreen_canvas=largest["canvas"],
-                             grab_handle="HTCAPTION", toolbar_height=toolbar_height)))
+                             grab_handle="HTCAPTION", toolbar_height=toolbar_height, rounded=rounded,
+                             window_controls=["minimize","maximize","restore","close to tray"])))
 
 
 if __name__ == "__main__":
@@ -271,7 +346,10 @@ if __name__ == "__main__":
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     directory = tempfile.mkdtemp(prefix="keyhole-borderless-")
     try:
-        run(args.executable.resolve(strict=True), Path(directory))
+        for kind in ["square", "rounded"]:
+            case = Path(directory) / kind
+            case.mkdir()
+            run(args.executable.resolve(strict=True), case, kind == "rounded")
     finally:
         # After the host exits, Edge can still be flushing files in this test's own profile.
         until(lambda: shutil.rmtree(directory) is None, "WebView2 releasing the temporary test directory")

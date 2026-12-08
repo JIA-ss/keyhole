@@ -349,7 +349,7 @@ final class ServerMessageTests: XCTestCase {
         let state = ServerMessage.state(.init(target: .noWindow, session: .offConsole, perm: .init(capture: true, input: false),
                                               capture: .paused, input: .cleartextViewOnly, mode: .background,
                                               controller: .other, viewers: 2))
-        XCTAssertEqual(state.json(), #"{"t":"state","target":"no_window","session":"off_console","perm":{"capture":true,"input":false},"capture":"paused","input":"cleartext_view_only","mode":"background","controller":false,"viewers":2}"#)
+        XCTAssertEqual(state.json(), #"{"t":"state","target":"no_window","session":"off_console","perm":{"capture":true,"input":false},"capture":"paused","input":"cleartext_view_only","mode":"background","hover":false,"controller":false,"viewers":2}"#)
     }
 
     func testPongNoteByeErr() {

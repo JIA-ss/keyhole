@@ -151,6 +151,12 @@ pub fn window_icon(p: Option<&Profile>) -> Option<tao::window::Icon> {
     tao::window::Icon::from_rgba(scaled(p, 48).ok()?, 48, 48).ok()
 }
 
+// Windows keeps the title-bar icon (ICON_SMALL) and the taskbar/Alt-Tab
+// icon (ICON_BIG) separately. Supply both from the same app image.
+pub fn taskbar_icon(p: Option<&Profile>) -> Option<tao::window::Icon> {
+    tao::window::Icon::from_rgba(scaled(p, 128).ok()?, 128, 128).ok()
+}
+
 pub fn tray_icon() -> Result<tray_icon::Icon> {
     Ok(tray_icon::Icon::from_rgba(scaled(None, 32)?, 32, 32)?)
 }

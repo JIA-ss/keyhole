@@ -584,7 +584,7 @@ describe('session expiry', opts, () => {
       await sleep(30);
     });
     assert.equal((await ws.nextJson('bye')).why, 'expired');
-    assert.equal((await nextClose(ws)).code, 4001);
+    assert.deepEqual(await nextClose(ws), { code: 4001, reason: 'session_timeout' });
     assert.equal((await http(srv, { path: '/api/status', headers: { Cookie: cookie } })).status, 401);
     assert.equal((await http(srv, { path: '/', headers: { Cookie: cookie } })).headers.location, '/login');
   });
@@ -605,7 +605,7 @@ describe('session expiry', opts, () => {
     assert.equal((await http(srv, { path: '/api/status', headers: { Cookie: cookie } })).status, 200);
     await advanceClock(srv, 6 * 60, active);
     assert.equal((await ws.nextJson('bye')).why, 'expired');
-    assert.equal((await nextClose(ws)).code, 4001);
+    assert.deepEqual(await nextClose(ws), { code: 4001, reason: 'session_timeout' });
   });
 });
 

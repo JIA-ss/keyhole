@@ -525,6 +525,14 @@ final class HubTests: XCTestCase {
         allowed.hub.received(text: #"{"t":"set","mode":"takeover"}"#, from: c2)
         XCTAssertEqual(t2.messages("state").last?["mode"] as? String, "takeover")
         XCTAssertTrue(allowed.auditEvents.contains("mode_change"))
+        XCTAssertEqual(t2.messages("state").last?["hover"] as? Bool, true)
+        let (next, t3) = allowed.connect()
+        allowed.hub.received(text: #"{"t":"ctl","a":"take"}"#, from: next)
+        XCTAssertEqual(t3.messages("state").last?["mode"] as? String, "background")
+        XCTAssertEqual(t3.messages("state").last?["hover"] as? Bool, false)
+        allowed.hub.received(text: #"{"t":"set","mode":"takeover"}"#, from: next)
+        allowed.hub.detached(next, code: 1001)
+        XCTAssertEqual(t2.messages("state").last?["hover"] as? Bool, false)
     }
 
     // MARK: Sessions and shutdown

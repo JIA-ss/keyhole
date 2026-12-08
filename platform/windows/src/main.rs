@@ -7,6 +7,7 @@ mod manager;
 mod placement;
 mod profiles;
 mod remote;
+mod window_chrome;
 
 use anyhow::{anyhow, ensure, Result};
 use instance::{Command, Instance};
@@ -20,6 +21,7 @@ use tao::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event as TaoEvent, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
+    platform::windows::WindowBuilderExtWindows,
     window::{Fullscreen, Window, WindowBuilder},
 };
 use tray_icon::{
@@ -34,9 +36,11 @@ pub enum Event {
     Launch(Command),
     Tray(String),
     Fullscreen(String),
+    WindowControl(String, u64, window_chrome::Command),
+    Corners(String, u64, Option<window_chrome::Corners>),
     Fit(String, LogicalSize<u32>, LogicalSize<u32>),
     Reconnect(String),
-    Icon(String, Vec<u8>),
+    Icon(String, u64, Vec<u8>),
     Attention(String, u64),
     SaveOffer(String, u64, remote::SaveOffer),
     Drag(String),
@@ -52,6 +56,7 @@ struct Connection {
     tray: Option<app_tray::AppTray>,
     web: WebView,
     window: Window,
+    frame: window_chrome::Frame,
     view_visible: bool,
     profile: Profile,
     last_maximized: bool,
@@ -104,6 +109,14 @@ impl Connection {
         {
             self.last_maximized = placement::is_maximized(&self.window);
         }
+    }
+
+    fn sync_chrome(&mut self) {
+        self.frame.update(&self.window, self.profile.borderless);
+        let expanded = self.window.fullscreen().is_some() || placement::is_maximized(&self.window);
+        let _ = self.web.evaluate_script(&format!(
+            "if(window.keyholeWindowExpanded!=={expanded}){{window.keyholeWindowExpanded={expanded};window.dispatchEvent(new Event('keyhole-window-state'));}}"
+        ));
     }
 
     fn saved_placement(&self) -> Option<Placement> {
@@ -341,6 +354,7 @@ impl App {
             .with_visible(false)
             .with_decorations(!p.borderless)
             .with_window_icon(icons::window_icon(Some(&p)))
+            .with_taskbar_icon(icons::taskbar_icon(Some(&p)))
             .with_inner_size(LogicalSize::new(1080., 720.));
         if let Some(s) = p.window.as_ref().filter(|s| !s.workspace_bounds) {
             let visible = target.available_monitors().any(|m| {
@@ -362,6 +376,7 @@ impl App {
             builder = builder.with_maximized(s.maximized);
         }
         let window = builder.build(target)?;
+        window_chrome::Frame::border(&window, p.borderless);
         self.next_generation += 1;
         let web = remote::open(
             &window,
@@ -388,6 +403,7 @@ impl App {
                 tray,
                 web,
                 window,
+                frame: window_chrome::Frame::default(),
                 view_visible: true,
                 profile: p,
                 last_maximized,
@@ -679,6 +695,8 @@ impl App {
                     if let Some(c) = self.connections.get_mut(id) {
                         c.profile.borderless = !c.profile.borderless;
                         c.window.set_decorations(!c.profile.borderless);
+                        window_chrome::Frame::border(&c.window, c.profile.borderless);
+                        c.sync_chrome();
                         if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
                             p.borderless = c.profile.borderless;
                         }
@@ -691,6 +709,40 @@ impl App {
             Event::Fullscreen(id) => {
                 if let Some(c) = self.connections.get_mut(&id) {
                     c.toggle_fullscreen();
+                    c.sync_chrome();
+                }
+            }
+            Event::WindowControl(id, generation, cmd) => {
+                if let Some(c) = self
+                    .connections
+                    .get_mut(&id)
+                    .filter(|c| c.closing.is_none() && c.generation == generation && c.view_visible)
+                {
+                    match cmd {
+                        window_chrome::Command::Minimize => c.window.set_minimized(true),
+                        window_chrome::Command::Maximize => {
+                            if c.window.fullscreen().is_some() {
+                                c.toggle_fullscreen();
+                            } else {
+                                c.window.set_maximized(!placement::is_maximized(&c.window));
+                            }
+                            c.sync_chrome();
+                        }
+                        window_chrome::Command::Close if c.profile.close_to_tray => {
+                            c.hide_to_tray()?
+                        }
+                        window_chrome::Command::Close => self.close(&id, None)?,
+                    }
+                }
+            }
+            Event::Corners(id, generation, corners) => {
+                if let Some(c) = self
+                    .connections
+                    .get_mut(&id)
+                    .filter(|c| c.generation == generation && c.closing.is_none())
+                {
+                    c.frame.corners = corners;
+                    c.sync_chrome();
                 }
             }
             Event::Drag(ref id) | Event::GripDrag(ref id) => {
@@ -743,11 +795,17 @@ impl App {
                     self.close(&id, Some(Event::Launch(Command::Open(id.clone()))))?;
                 }
             }
-            Event::Icon(id, bytes) => {
+            Event::Icon(id, generation, bytes) => {
+                use tao::platform::windows::WindowExtWindows;
                 if let Some(c) = self.connections.get_mut(&id) {
-                    if c.closing.is_none() && icons::store_icon(&c.profile, &bytes)? {
+                    if c.generation == generation
+                        && c.closing.is_none()
+                        && icons::store_icon(&c.profile, &bytes)?
+                    {
                         c.window
                             .set_window_icon(icons::window_icon(Some(&c.profile)));
+                        c.window
+                            .set_taskbar_icon(icons::taskbar_icon(Some(&c.profile)));
                         if let Some(tray) = &mut c.tray {
                             tray.reload_icon(&c.profile)?;
                         }
@@ -806,6 +864,7 @@ fn run() -> Result<()> {
     let manager_window = WindowBuilder::new()
         .with_title("Keyhole · 应用连接")
         .with_window_icon(icons::window_icon(None))
+        .with_taskbar_icon(icons::taskbar_icon(None))
         .with_visible(false)
         .with_inner_size(LogicalSize::new(940., 630.))
         .with_min_inner_size(LogicalSize::new(480., 400.))
@@ -892,6 +951,7 @@ fn run() -> Result<()> {
                     let visible =
                         c.closing.is_none() && c.window.is_visible() && !c.window.is_minimized();
                     c.update_maximized();
+                    c.sync_chrome();
                     c.set_view_visible(visible)
                 } else {
                     Ok(())

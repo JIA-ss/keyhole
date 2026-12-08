@@ -352,6 +352,10 @@ test('pointer: moves are sent only while a button is held, unless caps.hover', (
   h.canvas.fire('pointermove', P({ clientX: 950, clientY: 150, buttons: 0 })); // outside: discarded, the earlier one stays
   h.w.frame();
   assert.deepEqual(h.sent, [{ t: 'm', g: 5, x: 0.25, y: 0.25, b: 0, mods: 0 }]);
+  h.canvas.fire('pointermove', P({ clientX: 450, clientY: 150, buttons: 0 }));
+  h.input.setCaps({ hover: false });
+  h.w.frame();
+  assert.equal(h.of('m').length, 1, 'switching back to background discards a pending hover');
 });
 
 test('pointer: m is dropped while the socket is backed up; b never is', () => {
@@ -404,38 +408,58 @@ test('pointer: the geometry id is the one of the frame on screen when each event
   assert.deepEqual(r.sent.map((m) => m.g), [5, 6, 6]);
 });
 
-test('wheel: registered non-passive, always prevented, one message per frame with carried remainders', () => {
+test('wheel: sends the first whole pixel immediately, paces bursts and carries remainders', () => {
   const r = rig();
   assert.deepEqual(r.canvas.listenerOptions('wheel'), [{ passive: false }]);
   const W = (o) => r.canvas.fire('wheel', { clientX: 500, clientY: 250, deltaX: 0, deltaY: 0, deltaMode: 0, ...o });
   assert.equal(W({ deltaY: 0.6, ctrlKey: true }).defaultPrevented, true); // Ctrl+wheel must not zoom the page
-  r.w.frame();
   assert.deepEqual(r.of('w'), []); // 0.6 px: nothing yet
   W({ deltaY: 0.6 });
+  assert.deepEqual(r.of('w'), [{ t: 'w', g: 5, x: 0.5, y: 0.5, dx: 0, dy: 1, mods: 0 }]);
   W({ deltaY: 10.3 });
-  r.w.frame();
-  assert.deepEqual(r.of('w'), [{ t: 'w', g: 5, x: 0.5, y: 0.5, dx: 0, dy: 11, mods: 0 }]); // 11.5 -> 11, carry 0.5
+  r.w.advance(16);
+  assert.equal(r.of('w').length, 1);
+  r.w.advance(1);
+  assert.equal(r.of('w').at(-1).dy, 10); // 11.5 px so far, 0.5 carried
   W({ deltaY: 0.5, deltaX: -3 });
-  r.w.frame();
+  r.w.advance(17);
   assert.deepEqual(r.of('w').at(-1), { t: 'w', g: 5, x: 0.5, y: 0.5, dx: -3, dy: 1, mods: 0 });
   W({ deltaY: 3, deltaMode: 1 }); // lines
-  r.w.frame();
+  r.w.advance(17);
   assert.equal(r.of('w').at(-1).dy, 48);
   W({ deltaY: 1, deltaMode: 2 }); // pages: canvas height
-  r.w.frame();
+  r.w.advance(17);
   assert.equal(r.of('w').at(-1).dy, 400);
   W({ deltaY: 99999 });
-  r.w.frame();
+  r.w.advance(17);
   assert.equal(r.of('w').at(-1).dy, 2000);
   // outside the picture: prevented, not sent
   const n = r.of('w').length;
   assert.equal(r.canvas.fire('wheel', { clientX: 950, clientY: 250, deltaX: 0, deltaY: 50, deltaMode: 0 }).defaultPrevented, true);
-  r.w.frame();
+  r.w.advance(17);
   assert.equal(r.of('w').length, n);
   // Shift already turned into a horizontal delta by the browser
   W({ deltaX: 40, deltaY: 0, shiftKey: true });
-  r.w.frame();
   assert.deepEqual(r.of('w').at(-1), { t: 'w', g: 5, x: 0.5, y: 0.5, dx: 40, dy: 0, mods: 0 });
+});
+
+test('wheel: rate limit holds under high refresh and a disconnect clears the trailing send', () => {
+  const r = rig();
+  const wheel = () => r.canvas.fire('wheel', { clientX: 500, clientY: 250, deltaX: 0, deltaY: 3, deltaMode: 0 });
+  for (let i = 0; i < 250; i++) {
+    wheel();
+    r.w.frame();
+    r.w.advance(4);
+  }
+  assert.ok(r.of('w').length <= 60);
+  r.w.advance(17);
+  assert.equal(r.of('w').reduce((total, m) => total + m.dy, 0), 750);
+  wheel();
+  wheel();
+  const sent = r.of('w').length;
+  r.input.connectionLost();
+  r.w.advance(5000);
+  assert.equal(r.of('w').length, sent);
 });
 
 test('keyboard: down and up for tracked keys, both at once for Command chords', () => {

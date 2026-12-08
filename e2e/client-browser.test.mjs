@@ -34,7 +34,7 @@ after(async () => {
 
 // ---- helpers ------------------------------------------------------------------------------
 
-async function newPage({ dsf = 1, width = 1280, height = 900, ua, platform, lang } = {}) {
+async function newPage({ dsf = 1, width = 1280, height = 900, ua, platform, lang = 'en-US' } = {}) {
   const page = await chrome.newPage();
   await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dsf, mobile: false });
   if (ua || lang) {
@@ -633,6 +633,12 @@ test('H.264 path: WebCodecs decode, epochs, a lone frame acknowledged at once an
     const b64 = (u8) => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
     if (typeof VideoEncoder === 'undefined') return { error: 'no VideoEncoder' };
     const cfg = { codec: 'avc1.42E01F', width: ${w}, height: ${h}, bitrate: 2000000, framerate: 30, latencyMode: 'realtime', avc: { format: 'avc' } };
+    // Some Windows hardware encoders produce a short test GOP that decoders buffer
+    // until end-of-stream. Make a low-delay fixture while still using the normal
+    // platform decoder, exactly as the live page does.
+    if ((await VideoEncoder.isConfigSupported({ ...cfg, hardwareAcceleration: 'prefer-software' })).supported) {
+      cfg.hardwareAcceleration = 'prefer-software';
+    }
     if (!(await VideoEncoder.isConfigSupported(cfg)).supported) return { error: 'H.264 encode unsupported' };
     const enc = new VideoEncoder({
       output: (chunk, meta) => {
@@ -717,7 +723,7 @@ test('H.264 path: WebCodecs decode, epochs, a lone frame acknowledged at once an
 });
 
 test('reconnect: abnormal close probes /api/status and reconnects; 401 opens the sign-in page', opts, async () => {
-  const page = await newPage();
+  const page = await newPage({ lang: 'en-US' });
   const c1 = await open(page);
   await showJpeg(page, c1, { w: 640, h: 400, k: 1 });
   const probesBefore = srv.requests.filter((r) => r.url === '/api/status').length;
@@ -750,8 +756,45 @@ test('reconnect: abnormal close probes /api/status and reconnects; 401 opens the
   await page.close();
 });
 
-test('reconnect: 503 shows "too many"; 4004 stops; logout bye goes to sign-in without a probe', opts, async () => {
+test('remembered sign-in: only proven timeout or shutdown after hello and a 401 may renew', opts, async () => {
   const page = await newPage();
+  try {
+    for (const [bye, code, reason, expected, lostControl] of [
+      ['expired', 4001, 'session_timeout', true],
+      ['shutdown', 4003, 'shutdown', true],
+      ['expired', 4001, 'evicted', false],
+      ['expired', 4001, 'expired', false],
+      ['password_changed', 4001, 'password_changed', false],
+      ['logout', 4001, 'logout', false],
+      [null, 1006, '', false],
+      ['expired', 4001, 'session_timeout', false, true],
+    ]) {
+      const c = await open(page);
+      await page.eval('window.__keyhole.app.goToLogin = (renew = false) => { window.__renew = renew; }');
+      srv.statusCode = 401;
+      if (lostControl) c.sendJSON({ t: 'note', kind: 'control', why: 'control_taken' });
+      if (bye) c.sendJSON({ t: 'bye', why: bye });
+      if (code === 1006) c.drop();
+      else c.close(code, reason);
+      await page.waitFor('typeof window.__renew === "boolean"');
+      assert.equal(await page.eval('window.__renew'), expected, String(bye));
+    }
+    const next = srv.nextClient();
+    await page.navigate(srv.url('/?codec=jpeg'));
+    const c = await next;
+    await c.waitFor('hello', { includePast: true }); // no server hello
+    await page.eval('window.__keyhole.app.goToLogin = renew => { window.__renew = renew; }');
+    c.sendJSON({ t: 'bye', why: 'expired' });
+    c.close(4001, 'session_timeout');
+    await page.waitFor('window.__renew === false');
+  } finally {
+    srv.statusCode = 200;
+    await page.close();
+  }
+});
+
+test('reconnect: 503 shows "too many"; 4004 stops; logout bye goes to sign-in without a probe', opts, async () => {
+  const page = await newPage({ lang: 'en-US' });
   let c = await open(page);
   srv.statusCode = 503;
   c.drop();

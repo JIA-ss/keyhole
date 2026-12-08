@@ -53,7 +53,7 @@ export class ClickCounter {
 
 const LINE_PX = 16;
 
-// Deltas accumulate as floats; take() returns the integer part once per animation frame and
+// Deltas accumulate as floats; take() returns the integer part on each send and
 // carries the fractional remainder. Each value is clamped to +-2000; the excess is dropped.
 export class WheelAccumulator {
   constructor() {
@@ -223,6 +223,7 @@ export class OrderedSender {
 
 const UA_INTERVAL_MS = 30000;
 const MOVE_BACKLOG_BYTES = 65536;
+const WHEEL_INTERVAL_MS = Math.ceil(1000 / 60); // server wheel limit; independent of monitor refresh rate
 
 export class InputController {
   // opts: canvas, ime (textarea), surface (positioned ancestor of both), send(messageObject),
@@ -252,6 +253,7 @@ export class InputController {
     this.grab = null; // { pointerId, button, mask, x, y, n, mods }
     this.pendingMove = null;
     this.wheelAt = null; // { x, y, mods } of the latest wheel event
+    this.wheelTimer = null;
     this.raf = 0;
     this.pressed = new Map(); // code -> { vk, mods, ch }
     this.composing = false;
@@ -266,6 +268,7 @@ export class InputController {
 
   setCaps(caps) {
     this.caps = caps || {};
+    if (!this.caps.hover && this.pendingMove?.b === 0) this.pendingMove = null;
   }
   setMaxText(n) {
     if (Number.isFinite(n) && n >= 1) this.maxText = Math.min(n, Limits.maxText);
@@ -323,6 +326,7 @@ export class InputController {
   detach() {
     for (const off of this.listeners) off();
     this.listeners = [];
+    this.dropLocalState();
   }
 
   // ---- shared helpers ----
@@ -351,6 +355,8 @@ export class InputController {
     this.pendingMove = null;
     this.wheel.reset();
     this.wheelAt = null;
+    if (this.wheelTimer !== null) this.win.clearTimeout(this.wheelTimer);
+    this.wheelTimer = null;
     if (this.grab) {
       const id = this.grab.pointerId;
       this.grab = null;
@@ -374,21 +380,13 @@ export class InputController {
       this.tick();
     });
   }
-  // Once per animation frame: the newest move, then the accumulated wheel.
+  // At most one pointer move per animation frame.
   tick() {
     const g = this.getGeomId();
     const mv = this.pendingMove;
     this.pendingMove = null;
     if (mv && g !== null && g !== undefined && this.enabled && this.bufferedAmount() <= MOVE_BACKLOG_BYTES) {
       this.send(msg.m({ g, x: mv.x, y: mv.y, b: mv.b, mods: mv.mods }));
-    }
-    const at = this.wheelAt;
-    if (at) {
-      this.wheelAt = null;
-      const { dx, dy } = this.wheel.take();
-      if ((dx !== 0 || dy !== 0) && g !== null && g !== undefined && this.enabled) {
-        this.send(msg.w({ g, x: at.x, y: at.y, dx, dy, mods: at.mods }));
-      }
     }
   }
   point(ev) {
@@ -517,7 +515,23 @@ export class InputController {
     if (!inRange(nx, ny)) return;
     this.wheel.add(ev.deltaX, ev.deltaY, ev.deltaMode, this.canvas.getBoundingClientRect().height);
     this.wheelAt = { x: nx, y: ny, mods: wheelMods(ev, this.isMac) };
-    this.schedule();
+    if (this.wheelTimer === null) this.flushWheel();
+  }
+
+  flushWheel() {
+    const at = this.wheelAt;
+    if (!at) return;
+    this.wheelAt = null;
+    const { dx, dy } = this.wheel.take();
+    const g = this.getGeomId();
+    if ((!dx && !dy) || g == null || !this.enabled) return;
+    this.send(msg.w({ g, x: at.x, y: at.y, dx, dy, mods: at.mods }));
+    // Send an isolated gesture immediately, then accumulate trackpad deltas until
+    // the next send slot. The timer stops as soon as the gesture ends.
+    this.wheelTimer = this.win.setTimeout(() => {
+      this.wheelTimer = null;
+      this.flushWheel();
+    }, WHEEL_INTERVAL_MS);
   }
 
   // ---- keyboard ----
