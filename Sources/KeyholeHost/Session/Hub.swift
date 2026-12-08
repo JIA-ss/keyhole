@@ -26,6 +26,7 @@ public final class Hub: FrameSourceDelegate {
     /// Counts the changes of `controller`, so that work started for one controller is never
     /// finished for the next.
     private var controlEpoch: UInt64 = 0
+    private var windowTickets: [String: (window: PreviewWindow, owner: ControllerRef, expires: TimeInterval)] = [:]
     private var controller: ConnectionID? {
         didSet {
             guard controller != oldValue else { return }
@@ -34,6 +35,10 @@ public final class Hub: FrameSourceDelegate {
                 _ = sink?.setMode(.background)
             }
             controlEpoch &+= 1
+            windowTickets.removeAll()
+            for preview in Array(clients.values) where preview.preview != nil {
+                close(preview, code: WSCloseCode.policyViolation, reason: "preview ended")
+            }
             transfer?.controllerChanged(controllerRef)
         }
     }
@@ -132,6 +137,7 @@ public final class Hub: FrameSourceDelegate {
         if let capture = source as? CaptureSource, !capture.sessionAllowsAttention() { return }
         let now = clock.monotonic()
         for client in clients.values where client.isActive {
+            if client.preview != nil { continue }
             guard let helloAt = client.helloAt, helloAt <= observedAt,
                   auth.sessions.isLive(id: client.session.id, now: now) else { continue }
             client.send(.attention)
@@ -151,7 +157,7 @@ public final class Hub: FrameSourceDelegate {
         let input = inputRefused(for: requestClass) ?? sinkStatus?.state ?? .viewOnly
         let active = clients.values.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
         let controlling = controller.flatMap { clients[$0] }.map { $0.isActive ? 1 : 0 } ?? 0
-        return ServerMessage.State(
+        var result = ServerMessage.State(
             target: s.target,
             session: s.session.hidingPresence(config.hidePresence),
             perm: ServerMessage.Permissions(capture: s.capturePermitted, input: sinkStatus?.permitted ?? false),
@@ -162,6 +168,8 @@ public final class Hub: FrameSourceDelegate {
             viewers: max(0, active - controlling),
             hover: input == .on && (sinkStatus?.hover ?? false), quality: quality,
             windowMatched: config.allowWindowResize && input == .on ? sinkStatus?.windowMatched : nil)
+        result.audioUnavailable = config.allowAudio && source.audioGeneration == nil
+        return result
     }
 
     private func controllerStatus(for client: ClientSession) -> ControllerStatus {
@@ -274,6 +282,7 @@ public final class Hub: FrameSourceDelegate {
                 close(client, code: WSCloseCode.sessionEnded, reason: ByeReason.expired.rawValue)
                 continue
             }
+            if client.preview != nil { updatePreview(client, now: now) }
             for note in client.notes.drain(now: now) { client.send(.note(note)) }
         }
         // Held keys and buttons are released after 10 s without any message from the controller.
@@ -369,6 +378,10 @@ public final class Hub: FrameSourceDelegate {
             return
         }
 
+        if client.preview != nil {
+            receivePreview(message, from: client, now: now)
+            return
+        }
         if message.isUserActivity {
             if case .ua = message {
                 // At most one per 30 s refreshes the idle timer; more are ignored without a note.
@@ -464,6 +477,7 @@ public final class Hub: FrameSourceDelegate {
         let now = clock.monotonic()
         var moved: [VideoCodec] = []
         for client in clients.values where client.isActive {
+            if client.preview != nil { continue }
             let effective = effectiveCodec(client.requestedCodec)
             guard effective != client.codec else { continue }
             client.codec = effective
@@ -481,6 +495,19 @@ public final class Hub: FrameSourceDelegate {
             close(client, code: WSCloseCode.versionUnsupported, reason: "protocol version")
             return
         }
+        if let token = hello.windowToken {
+            guard hello.role == .view, hello.codec == .jpeg, client.requestClass == .proxiedHTTPS,
+                  let ticket = windowTickets[token], ticket.expires > now, controllerRef == ticket.owner,
+                  client.session.id == ticket.owner.session, clients[ticket.owner.connection]?.host == client.host,
+                  (source as? WindowPreviewProviding)?.previewStillAllowed(ticket.window) == true,
+                  clients.values.filter({ $0.preview != nil }).count < 8 else {
+                close(client, code: WSCloseCode.policyViolation, reason: "preview ended")
+                return
+            }
+            windowTickets[token] = nil
+            client.preview = ticket.window
+            client.previewOwner = ticket.owner
+        }
         client.hello = hello
         client.helloAt = now
         client.requestedCodec = hello.codec
@@ -495,7 +522,7 @@ public final class Hub: FrameSourceDelegate {
         // coming back on a new socket after a path loss the server has not noticed yet; making it a
         // viewer would have it refused with `not_controller` until the user "took control" from
         // itself.
-        let refused = inputRefused(for: client.requestClass)
+        let refused: InputState? = client.preview == nil ? inputRefused(for: client.requestClass) : .viewOnly
         var role = ClientRole.view
         if hello.role == .control, refused == nil {
             client.wantsControl = true
@@ -513,7 +540,7 @@ public final class Hub: FrameSourceDelegate {
             }
         }
         let sinkStatus = sink?.status
-        let caps = ServerMessage.Caps(
+        var caps = ServerMessage.Caps(
             input: refused == nil,
             rightClick: refused == nil && config.allowRightClick,
             hover: refused == nil && (sinkStatus?.hover ?? false),
@@ -525,6 +552,9 @@ public final class Hub: FrameSourceDelegate {
             clipOut: refused == nil && config.allowClipboardOut && transfer != nil,
             upload: refused == nil && config.allowUpload && transfer != nil,
             audio: config.allowAudio && source.audioGeneration != nil)
+        caps.windows = client.preview == nil && client.requestClass == .proxiedHTTPS &&
+            (source as? WindowPreviewProviding)?.supportsWindowPreviews == true
+        if client.preview != nil { caps = ServerMessage.Caps(); caps.windowPreview = true; client.codec = .jpeg }
         client.send(.hello(ServerMessage.Hello(
             role: role, target: target, conn: client.requestClass.connectionKind, caps: caps,
             limits: ServerMessage.Limits(maxFps: config.maxFps, maxKbps: config.maxKbps, maxScale: config.maxScale,
@@ -535,7 +565,8 @@ public final class Hub: FrameSourceDelegate {
 
         updateDemand()
         broadcastState()
-        requestKeyframe(codec: client.codec, now: now, force: true)
+        if client.preview != nil { updatePreview(client, now: now) }
+        else { requestKeyframe(codec: client.codec, now: now, force: true) }
     }
 
     private func handleSet(_ params: ClientMessage.SetParams, from client: ClientSession, now: TimeInterval) {
@@ -747,6 +778,8 @@ public final class Hub: FrameSourceDelegate {
 
     private func handleAct(_ action: ActAction, from client: ClientSession, now: TimeInterval) {
         switch action {
+        case .windows:
+            listPreviewWindows(for: client, now: now)
         case .release:
             // Sent by every page on blur and when hidden; only the controller's has an effect.
             if controller == client.id { sink?.flush(.released) }
@@ -807,7 +840,8 @@ public final class Hub: FrameSourceDelegate {
     /// Sends `state` to every client whose view of it changed.
     public func broadcastState() {
         for client in clients.values where client.isActive {
-            let state = stateMessage(requestClass: client.requestClass, controller: controllerStatus(for: client))
+            var state = stateMessage(requestClass: client.requestClass, controller: controllerStatus(for: client))
+            if client.preview != nil { state.input = .viewOnly; state.hover = false; state.capture = .running }
             if client.lastState != state {
                 client.lastState = state
                 client.send(.state(state))
@@ -820,7 +854,7 @@ public final class Hub: FrameSourceDelegate {
     private func updateDemand() {
         var demand = FrameDemand(fps: fps, kbps: kbps, scale: scale)
         var caps = Set<Int>()
-        for client in clients.values where client.isActive && !client.paused {
+        for client in clients.values where client.isActive && !client.paused && client.preview == nil {
             if client.audioSince != nil { demand.audioRequested = true }
             switch client.codec {
             case .jpeg:
@@ -895,12 +929,85 @@ public final class Hub: FrameSourceDelegate {
     }
 
     /// Fan-out of one encoded frame (design 7.3).
-    func deliver(_ frame: EncodedFrame) {
+    private func listPreviewWindows(for client: ClientSession, now: TimeInterval) {
+        guard controller == client.id, let owner = controllerRef, client.requestClass == .proxiedHTTPS,
+              let provider = source as? WindowPreviewProviding, provider.supportsWindowPreviews,
+              !client.listingPreviews, now - client.lastPreviewList >= 1 else { return }
+        client.listingPreviews = true
+        client.lastPreviewList = now
+        provider.previewWindows { [weak self, weak client] windows in
+            self?.queue.async { [weak self, weak client] in
+                guard let self, let client else { return }
+                client.listingPreviews = false
+                guard self.controllerRef == owner, client.isActive else { return }
+                self.windowTickets.removeAll()
+                let offers = windows.prefix(8).map { window -> ServerMessage.WindowOffer in
+                    let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    self.windowTickets[token] = (window, owner, self.clock.monotonic() + 45)
+                    return ServerMessage.WindowOffer(token: token, w: Int(window.size.width.rounded()),
+                                                     h: Int(window.size.height.rounded()))
+                }
+                client.send(.windows(offers))
+            }
+        }
+    }
+
+    // A preview consumes JPEG flow credit independently. None of its messages reach the main
+    // input, transfer, audio or room-control paths, even when its cookie belongs to the controller.
+    private func receivePreview(_ message: ClientMessage, from client: ClientSession, now: TimeInterval) {
+        switch message {
+        case .set(let params):
+            if let vw = params.vw { client.vw = vw }
+            if let vh = params.vh { client.vh = vh }
+            if let dpr = params.dpr { client.dpr = dpr }
+            if let paused = params.paused, client.paused != paused {
+                client.paused = paused
+                client.previewRevision &+= 1
+            }
+        case .ping(let c): client.send(.pong(c: c, s: clock.monotonicMs()))
+        case .ack(let seq):
+            if case .failure = client.acks.ack(seq) { handleUnparsed(.badField("seq"), from: client, now: now) }
+        case .idr, .ua, .act(.release): break
+        default: note(client, kind: Hub.noteKind(of: message), why: .viewOnly, now: now)
+        }
+    }
+
+    private func updatePreview(_ client: ClientSession, now: TimeInterval) {
+        guard let window = client.preview, let provider = source as? WindowPreviewProviding, client.isActive else { return }
+        guard client.previewOwner == controllerRef, provider.previewStillAllowed(window) else {
+            close(client, code: WSCloseCode.policyViolation, reason: "preview ended")
+            return
+        }
+        guard !client.paused, !client.previewPending, client.acks.unacked < WireLimits.jpegAckWindow,
+              (client.transport?.pendingBytes ?? Int.max) <= WireLimits.h264MaxPendingBytes else { return }
+        client.previewPending = true
+        let revision = client.previewRevision
+        provider.previewPicture(window, maxEdge: client.jpegSizeCap(maxEdge: config.jpegMaxEdge)) { [weak self, weak client] picture in
+            self?.queue.async { [weak self, weak client] in
+                guard let self, let client, client.isActive, self.clients[client.id] === client else { return }
+                client.previewPending = false
+                guard client.previewRevision == revision, !client.paused else { return }
+                guard let picture, client.previewOwner == self.controllerRef, provider.previewStillAllowed(window),
+                      self.auth.sessions.isLive(id: client.session.id, now: self.clock.monotonic()) else {
+                    self.close(client, code: WSCloseCode.policyViolation, reason: "preview ended")
+                    return
+                }
+                let size = CGSize(width: picture.width, height: picture.height)
+                if client.lastPreviewSize != size { client.previewGeom &+= 1; client.lastPreviewSize = size }
+                self.deliver(EncodedFrame(format: .jpeg(width: picture.width, height: picture.height), flags: .key,
+                    captureTsMs: now * 1000, geometry: FrameGeometry(id: client.previewGeom, stageOrigin: .zero,
+                    stageSize: size, k: 1), payload: picture.data), to: client)
+            }
+        }
+    }
+
+    func deliver(_ frame: EncodedFrame, to preview: ClientSession? = nil) {
         guard !shuttingDown else { return }
         let now = clock.monotonic()
         let isKey = frame.flags.contains(.key)
         var needKey = false
         for client in clients.values where client.isActive && !client.paused && client.codec == frame.format.codec {
+            guard preview.map({ client === $0 }) ?? (client.preview == nil) else { continue }
             if let cap = frame.sizeCap, cap != client.jpegSizeCap(maxEdge: config.jpegMaxEdge) { continue }
             let pending = client.transport?.pendingBytes ?? 0
             switch frame.format.codec {

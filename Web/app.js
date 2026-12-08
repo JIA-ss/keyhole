@@ -82,7 +82,9 @@ class App {
     this.viewport = doc.getElementById('viewport');
     this.ime = doc.getElementById('ime');
     this.params = new URLSearchParams(win.location.search);
-    this.role = this.params.get('role') === 'view' ? 'view' : 'control';
+    this.preview = win.location.hash?.startsWith('#window=') === true;
+    this.windowToken = this.preview ? win.location.hash.slice(8) : null;
+    this.role = this.preview || this.params.get('role') === 'view' ? 'view' : 'control';
 
     this.clock = new ClockSync();
     this.audio = new AppAudioPlayer(win.AudioContext);
@@ -103,6 +105,8 @@ class App {
     this.resizeTimer = 0;
     this.rectSig = '';
     this.sent = {};
+    this.pip = null;
+    this.openingPip = false;
 
     this.player = new VideoPlayer({
       canvas: this.canvas,
@@ -135,7 +139,11 @@ class App {
 
   async start() {
     const win = this.win;
-    this.player.codec = await chooseCodec(win);
+    this.player.codec = this.preview ? 'jpeg' : await chooseCodec(win);
+    if (this.preview && (win.location.protocol !== 'https:' || !/^[a-f0-9]{32}$/.test(this.windowToken))) {
+      this.endPreview();
+      return;
+    }
     this.measure();
     this.input.attach();
     this.transfer.attach();
@@ -180,6 +188,7 @@ class App {
       this.refreshUi();
     });
     ui.on('btn-fit', () => this.applyLayout(this.layout.fit()));
+    ui.on('btn-windows', () => this.send(msg.act('windows')));
     ui.on('btn-window-size', () => {
       if (!inputAllowed(this.hello, this.state, this.isController) || this.state.target !== 'visible' ||
           typeof this.state.windowMatched !== 'boolean') return;
@@ -191,6 +200,7 @@ class App {
     });
     ui.on('btn-actual', () => this.applyLayout(this.layout.setScale(1)));
     ui.on('btn-reload', () => this.win.location.reload());
+    ui.on('btn-pip', () => this.togglePip());
     ui.on('btn-control', async () => {
       if (this.isController) {
         this.send(msg.ctl('release'));
@@ -258,7 +268,7 @@ class App {
       else {
         const bytes = new Uint8Array(ev.data);
         if (bytes[0] === 3) this.audio.receive(bytes);
-        else this.player.onBinary(ev.data);
+        else if (!this.preview || this.hello?.caps?.windowPreview === true) this.player.onBinary(ev.data);
       }
     };
     conn.ws.onclose = (ev) => this.onClose(conn, ev.code, ev.reason);
@@ -277,9 +287,12 @@ class App {
     this.statsPrev = { t: conn.openedAt, drawn: this.player.stats.drawn, bytes: this.player.stats.bytes };
     this.rectSig = '';
     this.measure();
-    this.send(msg.hello({ codec: this.player.codec, role: this.role, dpr: win.devicePixelRatio || 1, vw: this.layout.vw, vh: this.layout.vh }));
+    const hello = msg.hello({ codec: this.player.codec, role: this.role, dpr: win.devicePixelRatio || 1, vw: this.layout.vw, vh: this.layout.vh });
+    if (this.preview) hello.windowToken = this.windowToken;
+    this.send(hello);
     if (win.document.hidden) this.send(msg.set({ paused: true }));
-    this.ui.setConnection('live');
+    this.ui.setPlaceholder(true);
+    this.ui.setConnection('waiting');
     // The connection is dead when a ping that really went out has been unanswered for the silence
     // limit. Time since the last message alone does not say that: in a hidden tab the stream is
     // paused and the timer itself may run a minute late (timer throttling, a stalled main thread, a
@@ -303,6 +316,10 @@ class App {
     if (!m) return;
     switch (m.t) {
       case 'hello':
+        if (this.preview && m.caps?.windowPreview !== true) {
+          this.onClose(conn, 1008, 'preview ended');
+          return;
+        }
         if (m.v !== PROTOCOL_VERSION) {
           this.onClose(conn, CloseCode.VERSION_UNSUPPORTED);
           return;
@@ -323,6 +340,7 @@ class App {
         this.player.onGeom(m);
         break;
       case 'state':
+        if (m.audioUnavailable && this.audio.context) this.ui.toast(this.ui.t('audio.failed'));
         this.state = m;
         const hadControl = this.isController;
         this.isController = controllerFrom(this.isController, this.hello, m);
@@ -343,6 +361,9 @@ class App {
           this.refreshUi();
         }
         this.ui.note(m);
+        break;
+      case 'windows':
+        if (this.isController && this.hello?.caps?.windows) this.offerWindows(m.items);
         break;
       case 'attention':
         if (this.hello && this.conn === conn && !conn.closed) {
@@ -380,15 +401,23 @@ class App {
     if (this.conn !== conn) return;
     const win = this.win;
     win.clearInterval(this.pingTimer);
+    this.pip?.window.close();
     this.input.connectionLost();
     this.transfer.connectionLost();
     this.audio.stop();
     this.player.reset();
     this.state = null;
     this.isController = false;
+    this.ui.setPlaceholder(true, 'placeholder.disconnected');
+    this.ui.$('btn-pip').hidden = true;
     this.refreshUi();
     this.ui.setStats(null);
 
+    if (this.preview) { this.endPreview(); return; }
+    if (this.hello?.caps?.windows) {
+      win.dispatchEvent(new win.Event('keyhole-close-windows'));
+      this.ui.$('dlg-windows')?.close();
+    }
     const stable = conn.opened && win.performance.now() - conn.openedAt >= STABLE_MS;
     if (stable) {
       this.backoff.reset();
@@ -461,6 +490,7 @@ class App {
     const { hello, state, isController, ui } = this;
     const live = !!(hello && state);
     const viewOnly = serverViewOnly(hello, state);
+    if (this.pip && (state?.session !== 'ok' || state.target !== 'visible' || state.capture !== 'running')) this.pip.window.close();
     const allowed = inputAllowed(hello, state, isController);
     this.input.setEnabled(allowed);
     this.transfer.setControl({ controller: live && isController && !viewOnly, allowed });
@@ -469,6 +499,9 @@ class App {
     ui.setWindowSize(allowed && state.target === 'visible' ? state.windowMatched : null, this.player.currentGeomId !== null);
     ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
     const caps = (hello && hello.caps) || {};
+    const windowButton = ui.$('btn-windows');
+    if (windowButton) windowButton.hidden = !(live && isController && caps.windows && this.win.location.protocol === 'https:');
+    if (!isController && ui.$('dlg-windows')?.open) ui.$('dlg-windows').close();
     if (this.audio.context && !this.audioAvailable()) this.muteAudio();
     ui.setAudioButton(this.audioAvailable(), !!this.audio.context);
     ui.setPasteButton(live && caps.paste && isController ? this.pasteMode : null);
@@ -476,8 +509,36 @@ class App {
     ui.setBanners(bannersFor(hello, state, { isController, masked: this.masked && live, jpegFallback: this.jpegFallback }));
   }
 
+  offerWindows(items) {
+    const list = this.ui.$('window-list'), dialog = this.ui.$('dlg-windows');
+    if (!list || !dialog) return;
+    list.replaceChildren();
+    if (!items.length) list.textContent = this.ui.t('preview.empty');
+    for (const [index, item] of items.entries()) {
+      const button = this.win.document.createElement('button');
+      button.type = 'button';
+      button.textContent = this.ui.t('preview.item', { n: index + 1, w: item.w, h: item.h });
+      button.addEventListener('click', () => {
+        dialog.close();
+        if (!this.isController || !this.hello?.caps?.windows || this.win.location.protocol !== 'https:') return;
+        const open = new this.win.CustomEvent('keyhole-open-window', { cancelable: true, detail: { token: item.token } });
+        if (this.win.dispatchEvent(open)) this.win.open('/#window=' + item.token, '_blank', 'noopener,noreferrer');
+      });
+      list.append(button);
+    }
+    if (!dialog.open) dialog.showModal();
+  }
+
+  endPreview() {
+    this.canvas.width = this.canvas.height = 2;
+    const placeholder = this.ui.$('placeholder');
+    placeholder.textContent = this.ui.t('preview.ended');
+    placeholder.hidden = false;
+    this.win.dispatchEvent(new this.win.Event('keyhole-close-preview'));
+  }
+
   audioAvailable() {
-    return !!(this.win.AudioContext && this.hello?.caps?.audio && this.conn?.authenticated && !this.conn.closed &&
+    return !!(this.win.AudioContext && this.hello?.caps?.audio && !this.state?.audioUnavailable && this.conn?.authenticated && !this.conn.closed &&
       !this.win.document.hidden && this.state?.session === 'ok' && this.state.target === 'visible' &&
       this.state.capture === 'running');
   }
@@ -514,11 +575,70 @@ class App {
 
   // A frame was drawn: the layout follows the geometry of exactly that frame.
   onDraw(d) {
+    if (!this.conn || this.conn.closed) return;
+    if (!this.conn.hasPicture) {
+      this.conn.hasPicture = true;
+      this.ui.setConnection('live');
+    }
     if (d.geom) this.applyLayout(this.layout.update(d.geom));
+    if (this.pip) this.drawPip();
+    const pipButton = this.ui.$('btn-pip');
+    pipButton.hidden = !this.win.documentPictureInPicture || this.win.keyholeNativeWindows === true || this.state?.session !== 'ok';
     this.ui.setPlaceholder(false);
     if (d.newEpoch || d.masked !== this.masked) {
       this.masked = d.masked;
       this.refreshUi();
+    }
+  }
+
+  drawPip() {
+    const { canvas, context } = this.pip;
+    if (canvas.width !== this.canvas.width) canvas.width = this.canvas.width;
+    if (canvas.height !== this.canvas.height) canvas.height = this.canvas.height;
+    context.drawImage(this.canvas, 0, 0);
+  }
+
+  async togglePip() {
+    if (this.pip) { this.pip.window.close(); return; }
+    const conn = this.conn;
+    if (this.openingPip || !conn || conn.closed || this.state?.session !== 'ok' || this.state.target !== 'visible' ||
+        this.state.capture !== 'running' || this.player.currentGeomId === null) return;
+    this.openingPip = true;
+    let popup;
+    try {
+      const aspect = this.canvas.width / this.canvas.height;
+      popup = await this.win.documentPictureInPicture.requestWindow({
+        width: Math.round(Math.min(480, 360 * aspect)), height: Math.round(Math.min(360, 480 / aspect)),
+      });
+      if (this.conn !== conn || conn.closed || this.state?.session !== 'ok' || this.state.target !== 'visible' ||
+          this.state.capture !== 'running') { popup.close(); return; }
+      const doc = popup.document;
+      const style = doc.createElement('link');
+      style.rel = 'stylesheet';
+      style.href = new URL('/app.css', this.win.location.href).href;
+      doc.head.append(style);
+      doc.title = this.ui.$('target-name').textContent || 'Keyhole';
+      const canvas = doc.createElement('canvas');
+      canvas.className = 'pip-preview';
+      doc.body.append(canvas);
+      const context = canvas.getContext('2d', { alpha: false });
+      if (!context) throw new Error('Canvas unavailable');
+      this.pip = { window: popup, canvas, context };
+      this.ui.$('btn-pip').setAttribute('aria-pressed', 'true');
+      this.player.useRefreshWindow(popup);
+      this.drawPip();
+      popup.addEventListener('pagehide', () => {
+        if (this.pip?.window !== popup) return;
+        this.pip = null;
+        this.ui.$('btn-pip').setAttribute('aria-pressed', 'false');
+        this.player.useRefreshWindow(null);
+        if (!conn.closed && this.win.document.hidden) this.onVisibility();
+      }, { once: true });
+    } catch {
+      popup?.close();
+      if (!conn.closed) this.ui.hint('pip_failed');
+    } finally {
+      this.openingPip = false;
     }
   }
 
@@ -533,8 +653,8 @@ class App {
     if (hidden) {
       this.muteAudio();
       this.input.releaseAll(true);
-      this.send(msg.set({ paused: true }));
-      this.player.setVisible(false);
+      this.send(msg.set({ paused: !this.pip }));
+      this.player.setVisible(!!this.pip);
     } else {
       this.refreshUi();
       this.send(msg.set({ paused: false }));

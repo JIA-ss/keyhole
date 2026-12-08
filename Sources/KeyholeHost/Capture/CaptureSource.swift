@@ -72,6 +72,14 @@ public final class CaptureSource: FrameSource {
     private let engine: CaptureEngine
     private let probe: StallProbe
     private let sessionMonitor = SessionMonitor()
+    let previewGuard: PanelGuard?
+    let previewQueue = DispatchQueue(label: "dev.keyhole.window-preview")
+    var previewShim: SCKShim { shim }
+    var previewJPEGQuality: Double { config.jpegQuality }
+    var previewLockGeneration: UInt64 { sessionMonitor.lockGeneration }
+    func previewSessionIsCurrent(_ generation: UInt64) -> Bool {
+        sessionMonitor.poll() == .ok && sessionMonitor.lockGeneration == generation
+    }
     private lazy var badgeMonitor = DockBadgeMonitor(owner: tracker)
     private let stageController = StageController()
 
@@ -81,6 +89,7 @@ public final class CaptureSource: FrameSource {
     private let forceNext = Locked(true)
     private let lastSampleAt = Locked<TimeInterval?>(nil)
     private let gatePaused = Locked(false)
+    private let audioFailed = Locked(false)
     private let groupBox = Locked<TargetGroup?>(nil)
     private let h264Suspended = Locked(false)
     /// Tracker queue: when H.264 was suspended.
@@ -168,6 +177,7 @@ public final class CaptureSource: FrameSource {
         self.clock = clock
         self.log = log
         self.audit = audit
+        self.previewGuard = classifier as? PanelGuard
         windowTracker = WindowTracker(clock: clock, classifier: classifier)
         resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind,
                                   fullAccessAcknowledged: config.iUnderstandFullAccess)
@@ -187,7 +197,7 @@ public final class CaptureSource: FrameSource {
     /// H.264 is left out while its encoder keeps failing; the Hub then serves those clients JPEG.
     public var codecs: [VideoCodec] { h264Suspended.value ? [.jpeg] : [.h264, .jpeg] }
     public var status: SourceStatus { statusBox.value }
-    public var audioGeneration: Int? { config.allowAudio ? engine.generation : nil }
+    public var audioGeneration: Int? { config.allowAudio && !audioFailed.value ? engine.generation : nil }
     public func canDeliverAudio(generation: Int) -> Bool {
         audioGeneration == generation && !gatePaused.value && sessionMonitor.poll() == .ok
     }
@@ -217,6 +227,11 @@ public final class CaptureSource: FrameSource {
         }
         engine.onSample = { [weak self] sample, generation in self?.gate(sample, generation: generation) }
         if config.allowAudio {
+            engine.onAudioUnavailable = { [weak self, weak delegate] in
+                guard let self else { return }
+                self.audioFailed.set(true)
+                delegate?.frameSourceStatusDidChange(self)
+            }
             engine.onAudioSample = { [weak self, weak delegate] sample, generation in
                 guard let self, let delegate, !self.gatePaused.value, self.status.target == .visible else { return }
                 let now = self.clock.monotonic()
@@ -465,7 +480,7 @@ public final class CaptureSource: FrameSource {
             let viewport = demand.viewport.map { Viewport(vw: $0.vw, vh: $0.vh, dpr: $0.dpr) }
             let output = StagePlanner.outputSize(stage: stage.size, scaleMode: demand.scale, viewport: viewport, ceilings: ceilings)
             var plan = CaptureEngine.Plan(stage: stage, width: output.width, height: output.height, fps: max(1, demand.fps))
-            plan.audio = config.allowAudio && demand.audioRequested && session == .ok && targetState == .visible
+            plan.audio = audioGeneration != nil && demand.audioRequested && session == .ok && targetState == .visible
             let rects = snapshot.target.map(\.rect)
             if plan != lastPlan {
                 log.debug("capture plan", ["x": Double(stage.minX), "y": Double(stage.minY), "w": Double(stage.width),

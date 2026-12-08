@@ -58,6 +58,8 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called on the capture queue with every sample of the live stream and the stream's generation.
     public var onSample: ((CMSampleBuffer, Int) -> Void)?
     public var onAudioSample: ((CMSampleBuffer, Int) -> Void)?
+    public var onAudioUnavailable: (() -> Void)?
+    private var audioFailed = false
     public var onStateChange: ((State, CaptureFailure?) -> Void)?
     /// Every retained frame must be released now (design 6.2).
     public var onWillRestart: (() -> Void)?
@@ -261,12 +263,20 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-            if onAudioSample != nil {
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue)
-            }
         } catch {
             failed(.failed("addStreamOutput"))
             return
+        }
+        if onAudioSample != nil && !audioFailed {
+            do {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue)
+            } catch {
+                disableAudio()
+                var videoOnly = request
+                videoOnly.plan.audio = false
+                open(content: content, request: videoOnly, token: token)
+                return
+            }
         }
         self.stream = stream
         self.filter = filter
@@ -283,6 +293,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         shim.start(stream, queue: control) { [weak self] failure in
             guard let self, token == self.startToken, self.stream === stream else { return }
             if let failure {
+                if request.plan.audio { self.disableAudio() }
                 self.failed(failure)
                 return
             }
@@ -294,6 +305,14 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             self.setState(.running)
             self.reconcileRunning()
         }
+    }
+
+    private func disableAudio() {
+        audioFailed = true
+        wanted?.plan.audio = false
+        live.withLock { $0.audio = false }
+        log?.warn("application audio unavailable; continuing with video")
+        onAudioUnavailable?()
     }
 
     /// Brings a running stream in line with `wanted`: configuration first, then the filter.
@@ -314,6 +333,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.updateInFlight = false
                 if let failure {
                     self.log?.warn("capture configuration update failed", ["why": failure.logCode])
+                    if plan.audio, self.appliedPlan?.audio != true { self.disableAudio() }
                     self.failed(failure)
                     return
                 }

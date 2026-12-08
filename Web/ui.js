@@ -6,7 +6,12 @@ export const STRINGS = {
   en: {
     'title': 'Keyhole',
     'status.connecting': 'Connecting…',
+    'btn.windows': 'Preview windows',
+    'preview.item': 'Window {n} · {w} × {h}',
+    'preview.empty': 'No eligible application windows are available.',
+    'preview.ended': 'Preview ended. Open it again from the main window.',
     'status.live': 'Connected',
+    'status.waiting': 'Connected · waiting for video',
     'status.reconnecting': 'Connection lost. Reconnecting…',
     'status.retry_in': 'Connection lost. Retrying in {s} s…',
     'status.too_many': 'Too many browsers are connected. Retrying in {s} s…',
@@ -29,6 +34,9 @@ export const STRINGS = {
     'btn.audio_off': 'Mute app sound',
     'audio.failed': 'Could not start audio playback.',
     'btn.actual': '1:1',
+    'btn.pip': 'Picture-in-picture',
+    'tip.pip': 'Watch this app in a floating window',
+    'hint.pip_failed': 'The browser could not open picture-in-picture.',
     'quality.label': 'Quality',
     'quality.tip': 'Changes the shared stream for all viewers. The Mac controls the maximum resolution and frame rate.',
     'quality.host': 'Host default',
@@ -52,6 +60,7 @@ export const STRINGS = {
     'tip.mode': 'Background keeps the Mac cursor still; takeover moves the real cursor',
 
     'placeholder.waiting': 'Waiting for the first picture…',
+    'placeholder.disconnected': 'Video disconnected',
     'placeholder.noscript': 'Keyhole needs JavaScript to show the app.',
 
     'banner.cleartext': 'Unencrypted connection: anyone on this network path can watch and modify this session.',
@@ -156,7 +165,12 @@ export const STRINGS = {
   'zh-CN': {
     'title': 'Keyhole',
     'status.connecting': '正在连接…',
+    'btn.windows': '独立窗口预览',
+    'preview.item': '窗口 {n} · {w} × {h}',
+    'preview.empty': '当前没有可独立预览的应用窗口。',
+    'preview.ended': '预览已结束，可从主窗口重新打开。',
     'status.live': '已连接',
+    'status.waiting': '已连接，等待画面',
     'status.reconnecting': '连接已断开，正在重连…',
     'status.retry_in': '连接已断开，{s} 秒后重试…',
     'status.too_many': '连接的浏览器过多，{s} 秒后重试…',
@@ -179,6 +193,9 @@ export const STRINGS = {
     'btn.audio_off': '静音',
     'audio.failed': '无法开始播放应用声音。',
     'btn.actual': '1:1',
+    'btn.pip': '画中画',
+    'tip.pip': '在悬浮小窗中观看这个应用',
+    'hint.pip_failed': '浏览器未能打开画中画。',
     'btn.logout': '退出登录',
     'btn.take': '接管控制',
     'btn.release': '放弃控制',
@@ -202,6 +219,7 @@ export const STRINGS = {
     'tip.mode': '后台模式不移动 Mac 光标；接管模式会移动真实光标',
 
     'placeholder.waiting': '正在等待第一帧画面…',
+    'placeholder.disconnected': '画面已断开',
     'placeholder.noscript': 'Keyhole 需要 JavaScript 才能显示应用。',
 
     'banner.cleartext': '连接未加密：此网络路径上的任何人都可以查看并篡改本次会话。',
@@ -423,8 +441,8 @@ export class UI {
 
   setConnection(state, params) {
     const el = this.$('status');
-    el.dataset.state = state === 'live' ? 'live' : state === 'connecting' ? 'connecting' : 'down';
-    const key = { live: 'status.live', connecting: 'status.connecting', reconnecting: 'status.reconnecting',
+    el.dataset.state = state === 'live' ? 'live' : state === 'connecting' || state === 'waiting' ? 'connecting' : 'down';
+    const key = { live: 'status.live', waiting: 'status.waiting', connecting: 'status.connecting', reconnecting: 'status.reconnecting',
                   retry: 'status.retry_in', too_many: 'status.too_many', ended: 'status.ended',
                   version: 'status.version', shutdown: 'status.shutdown' }[state] || 'status.connecting';
     this.$('status-text').textContent = this.t(key, params);
@@ -496,8 +514,10 @@ export class UI {
     this.$('stats').textContent = values ? formatStats(this.t, values) : '';
   }
 
-  setPlaceholder(visible) {
-    this.$('placeholder').hidden = !visible;
+  setPlaceholder(visible, key = 'placeholder.waiting') {
+    const el = this.$('placeholder');
+    if (visible) el.textContent = this.t(key);
+    if (el.hidden === visible) el.hidden = !visible;
   }
 
   // Replaces the visible banners with `list` (from bannersFor), keeping elements that stay.

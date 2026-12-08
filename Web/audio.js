@@ -21,6 +21,10 @@ export class AppAudioPlayer {
     this.subscription = 0;
     this.nodes = new Set();
     this.next = 0;
+    this.idleTimer = null;
+    this.sleeping = false;
+    this.wake = null;
+    this.waiting = [];
   }
 
   // A new or resumed connection needs a fresh user gesture.
@@ -31,7 +35,10 @@ export class AppAudioPlayer {
     try {
       await ctx.resume();
       if (this.context !== ctx) return false;
-      if (ctx.state === 'running') return true;
+      if (ctx.state === 'running') {
+        this.armIdle();
+        return true;
+      }
       this.stop();
       return false;
     } catch {
@@ -43,6 +50,11 @@ export class AppAudioPlayer {
   stop() {
     const ctx = this.context;
     this.context = null;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    this.sleeping = false;
+    this.wake = null;
+    this.waiting = [];
     for (const node of this.nodes) {
       node.onended = null;
       node.stop();
@@ -55,9 +67,45 @@ export class AppAudioPlayer {
 
   receive(bytes) {
     const ctx = this.context;
-    if (!ctx || ctx.state !== 'running') return;
+    if (!ctx) return;
     const samples = decodeAppAudio(bytes, this.subscription);
     if (!samples) return;
+    if (this.sleeping) {
+      if (this.waiting.length === 4) this.waiting.shift();
+      this.waiting.push({ samples, arrived: performance.now() });
+      if (!this.wake) {
+        this.wake = ctx.resume().then(() => {
+          if (this.context !== ctx) return;
+          this.sleeping = false;
+          const waiting = this.waiting;
+          this.waiting = [];
+          const deadline = performance.now() - MAX_QUEUED * 1000;
+          for (const chunk of waiting) {
+            if (chunk.arrived >= deadline) this.schedule(ctx, chunk.samples);
+          }
+        }).catch(() => {
+          if (this.context === ctx) this.waiting = [];
+        }).finally(() => {
+          if (this.context === ctx) this.wake = null;
+        });
+      }
+      return;
+    }
+    this.schedule(ctx, samples);
+  }
+
+  armIdle() {
+    clearTimeout(this.idleTimer);
+    const ctx = this.context;
+    this.idleTimer = setTimeout(() => {
+      if (this.context !== ctx || this.nodes.size || ctx.state !== 'running') return;
+      this.sleeping = true;
+      ctx.suspend().catch(() => { if (this.context === ctx) this.sleeping = false; });
+    }, 2000);
+  }
+
+  schedule(ctx, samples) {
+    if (ctx.state !== 'running') return;
     const now = ctx.currentTime;
     const start = this.next > now ? this.next : now + LEAD;
     if (start + samples.length / RATE - now > MAX_QUEUED || this.nodes.size >= 24) return;
@@ -67,7 +115,11 @@ export class AppAudioPlayer {
     node.buffer = buffer;
     node.connect(ctx.destination);
     this.nodes.add(node);
-    node.onended = () => { this.nodes.delete(node); node.disconnect(); };
+    node.onended = () => {
+      this.nodes.delete(node);
+      node.disconnect();
+      if (!this.nodes.size && this.context === ctx) this.armIdle();
+    };
     node.start(start);
     this.next = start + buffer.duration;
   }

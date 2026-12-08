@@ -579,6 +579,28 @@ final class HubTests: XCTestCase {
         XCTAssertEqual(t.messages("state").last?["quality"] as? String, "host")
     }
 
+    func testWindowSizeRequestRequiresOptInControllerAndRunningSessionAndIsRateLimited() {
+        let match = #"{"t":"resize","a":"match","g":1,"w":800,"h":600}"#
+        let disabled = HubHarness()
+        let (disabledClient, disabledTransport) = disabled.connect()
+        disabled.hub.received(text: match, from: disabledClient)
+        XCTAssertEqual(disabledTransport.messages("note").last?["why"] as? String, "view_only")
+        let h = HubHarness(["--allow-window-resize"])
+        let (controller, ctl) = h.connect()
+        let (viewer, view) = h.connect(role: "view")
+        h.hub.received(text: match, from: viewer)
+        XCTAssertEqual(view.messages("note").last?["why"] as? String, "not_controller")
+        h.source.currentStatus.session = .locked
+        h.hub.received(text: match, from: controller)
+        XCTAssertEqual(ctl.messages("note").last?["why"] as? String, "locked")
+        h.clock.advance(by: 2)
+        h.source.currentStatus.session = .ok
+        h.hub.received(text: match, from: controller)
+        h.queue.sync {} // the recording sink's asynchronous refusal precedes the rate-limit note
+        h.hub.received(text: match, from: controller)
+        XCTAssertEqual(ctl.messages("note").last?["why"] as? String, "rate")
+    }
+
     // MARK: Sessions and shutdown
 
     func testEndingASessionSendsByeAndCloses4001() {

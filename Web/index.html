@@ -32,8 +32,10 @@
   <button id="btn-paste" type="button" hidden data-i18n-title="tip.paste"></button>
   <button id="btn-audio" type="button" hidden aria-pressed="false"></button>
   <button id="btn-fit" type="button" data-i18n="btn.fit" data-i18n-title="tip.fit">Fit</button>
+  <button id="btn-windows" type="button" hidden data-i18n="btn.windows">Preview windows</button>
   <button id="btn-window-size" type="button" hidden data-i18n-title="tip.window_size"></button>
   <button id="btn-actual" type="button" data-i18n="btn.actual" data-i18n-title="tip.actual">1:1</button>
+  <button id="btn-pip" type="button" hidden aria-pressed="false" data-i18n="btn.pip" data-i18n-title="tip.pip">Picture-in-picture</button>
   <form method="post" action="/logout"><button type="submit" data-i18n="btn.logout">Sign out</button></form>
 </header>
 <main id="viewport">
@@ -44,6 +46,11 @@
 </main>
 <div id="banners" class="banners"></div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
+<dialog id="dlg-windows">
+  <h2 data-i18n="btn.windows">Preview windows</h2>
+  <div id="window-list"></div>
+  <form method="dialog"><button data-i18n="btn.cancel">Cancel</button></form>
+</dialog>
 <dialog id="dlg-take">
   <form method="dialog">
     <h2 data-i18n="dialog.take_title">Take control?</h2>

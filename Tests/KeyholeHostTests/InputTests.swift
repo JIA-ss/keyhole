@@ -86,6 +86,7 @@ final class FakeGuard: PanelGuarding {
     var focus: (cls: WindowClass, windowId: UInt32?) = (.standard, 7)
     var classified: [UInt32] = []
     var onPointerClassification: ((WindowRect, CGPoint) -> Void)?
+    var onResize: ((pid_t, UInt32, CGSize, CGSize) -> CGSize?)?
     var unminimized: [pid_t] = []
 
     func classifyNow(windowId: UInt32, pid: pid_t) -> WindowClass {
@@ -98,6 +99,10 @@ final class FakeGuard: PanelGuarding {
     }
     func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?) { focus }
     func unminimize(pid: pid_t) { unminimized.append(pid) }
+    func resizeMainWindow(pid: pid_t, id: UInt32, expected: CGSize, requested: CGSize,
+                          authorized: () -> Bool) -> CGSize? {
+        authorized() ? onResize?(pid, id, expected, requested) : nil
+    }
 }
 
 final class FakeProbe: SystemProbe {

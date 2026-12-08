@@ -69,6 +69,14 @@ public final class ClientSession {
     /// lost it to another client since. Such a connection inherits control when the controller of
     /// its own session goes away.
     var wantsControl = false
+    var preview: PreviewWindow?
+    var previewOwner: ControllerRef?
+    var previewPending = false
+    var previewRevision: UInt64 = 0
+    var previewGeom: UInt32 = 0
+    var lastPreviewSize: CGSize?
+    var listingPreviews = false
+    var lastPreviewList = -Double.infinity
     /// `ackDelay.samples` at the last rate-adaptation step this client led.
     var ackSamplesFed: UInt64 = 0
     /// A frame for this client was skipped by flow control and nothing newer was sent since: its

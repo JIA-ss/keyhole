@@ -29,7 +29,6 @@ public enum QualityPreset: String, Sendable, Equatable, CaseIterable {
 public enum WindowResizeRequest: Sendable, Equatable {
     case match(g: UInt32, width: Int, height: Int)
     case restore
-    case windows
 }
 
 /// `act.a`
@@ -38,6 +37,7 @@ public enum ActAction: String, Sendable, Equatable, CaseIterable {
     case release
     /// Unhide / un-minimise the target.
     case restore
+    case windows
 }
 
 /// `ctl.a`

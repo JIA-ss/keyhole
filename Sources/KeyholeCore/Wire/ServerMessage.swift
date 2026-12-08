@@ -206,6 +206,7 @@ public enum ServerMessage: Sendable, Equatable {
         public var upload: Bool
         public var audio: Bool
         public var windows = false
+        public var windowPreview = false
 
         public init(input: Bool = false, rightClick: Bool = false, hover: Bool = false, takeover: Bool = false,
                     drag: Bool = false, pointerMods: Bool = false, paste: Bool = false, copy: Bool = false,
@@ -307,6 +308,7 @@ public enum ServerMessage: Sendable, Equatable {
         public var quality: QualityPreset?
         /// Absent unless the owner enabled matching and an AX window backend is available.
         public var windowMatched: Bool?
+        public var audioUnavailable = false
 
         public init(target: TargetState, session: HostSessionState, perm: Permissions, capture: CaptureState,
                     input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int, hover: Bool = false,
@@ -373,7 +375,8 @@ public enum ServerMessage: Sendable, Equatable {
                     ("clipOut", .bool(h.caps.clipOut)),
                     ("upload", .bool(h.caps.upload)),
                     ("audio", h.caps.audio ? .bool(true) : nil),
-                    ("windows", h.caps.windows ? .bool(true) : nil))),
+                    ("windows", h.caps.windows ? .bool(true) : nil),
+                    ("windowPreview", h.caps.windowPreview ? .bool(true) : nil))),
                 ("limits", .obj(
                     ("maxText", .int(h.limits.maxText)),
                     ("maxFps", .int(h.limits.maxFps)),
@@ -411,7 +414,8 @@ public enum ServerMessage: Sendable, Equatable {
                 ("controller", .bool(s.controller == .you)),
                 ("viewers", .int(s.viewers)),
                 ("quality", .string(s.quality?.rawValue ?? "custom")),
-                ("windowMatched", s.windowMatched.map { .bool($0) }))
+                ("windowMatched", s.windowMatched.map { .bool($0) }),
+                ("audioUnavailable", s.audioUnavailable ? .bool(true) : nil))
         case .pong(let c, let s):
             return .obj(("t", .string("pong")), ("c", .double(c)), ("s", .double(s)))
         case .note(let n):

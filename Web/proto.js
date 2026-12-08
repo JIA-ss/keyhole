@@ -288,7 +288,7 @@ export const msg = Object.freeze({
     return { t: 'text', s };
   },
   act(a) {
-    if (a !== 'release' && a !== 'restore') throw new ProtoError('bad_field', 'a');
+    if (a !== 'release' && a !== 'restore' && a !== 'windows') throw new ProtoError('bad_field', 'a');
     return { t: 'act', a };
   },
   ctl(a) {
@@ -352,6 +352,9 @@ const SERVER_CHECKS = {
   pong: (m) => isNum(m.c) && isNum(m.s),
   note: (m) => isStr(m.kind) && isStr(m.why),
   attention: () => true,
+  windows: (m) => Array.isArray(m.items) && m.items.length <= 8 && m.items.every(i =>
+    i && typeof i.token === 'string' && /^[a-f0-9]{32}$/.test(i.token) &&
+    Number.isSafeInteger(i.w) && i.w > 0 && Number.isSafeInteger(i.h) && i.h > 0),
   bye: (m) => isStr(m.why),
   err: (m) => isStr(m.code),
   paste: (m) => isNum(m.n) && typeof m.ok === 'boolean',
