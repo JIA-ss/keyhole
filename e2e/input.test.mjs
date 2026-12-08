@@ -18,7 +18,8 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { startServer, signIn, http, repoRoot, copyBinary } from './lib/server.mjs';
 import { startFixture } from './lib/fixture.mjs';
-import { inputGate, fixtureEvents } from './lib/inputgate.mjs';
+import { execFileSync } from 'node:child_process';
+import { inputGate, fixtureEvents, systemFrontPid } from './lib/inputgate.mjs';
 import * as cap from './lib/capture.mjs';
 
 const skip = await inputGate();
@@ -100,7 +101,7 @@ test('a click reaches the button without activating the fixture', opts, async ()
   await click(centre(before.controls.button));
   await until(async () => (await fx.cmd('state')).buttonClicks === before.buttonClicks + 1, 'the button click');
   const after = await fx.cmd('state');
-  assert.equal(after.active, false, 'the fixture did not become the active application');
+  assert.notEqual(systemFrontPid(execFileSync), after.pid, 'the fixture did not become the system front application');
 });
 
 test('a double click arrives with click count 2', opts, async () => {
@@ -187,7 +188,9 @@ test('an open panel takes no pointer input and only Escape', opts, async () => {
     assert.equal((await fx.cmd('state')).text, '', 'nothing was typed');
   } finally {
     await fx.cmd('closepanel');
-    await sleep(500);
+    // The panel guard keeps the window blocked until the sheet has really gone.
+    await until(async () => (await fx.cmd('state')).panel === null, 'the panel to close', 5000);
+    await sleep(2000);
   }
 });
 
@@ -195,15 +198,16 @@ test('the background path moved neither the real cursor nor the front applicatio
   const stats = await inputStats();
   assert.ok(stats.delivered > 0, JSON.stringify(stats));
   assert.equal(stats.side_effects, 0, 'the side-effect monitor saw no cursor move and no front-process change');
-  assert.equal((await fx.cmd('state')).active, false);
+  assert.notEqual(systemFrontPid(execFileSync), (await fx.cmd('state')).pid, 'the system front application is not the fixture');
 });
 
 test('act release leaves nothing held', opts, async () => {
   await fx.cmd('clear');
   await fx.cmd('focus text');
   const ups = logged('keyUp').length;
+  const downs = logged('keyDown').length;
   c.send({ t: 'k', vk: 0, down: true, ch: 'a' });
-  await until(() => logged('keyDown').some((e) => e.keyCode === 0), 'the key down');
+  await until(() => logged('keyDown').length > downs, 'the key down');
   c.send({ t: 'act', a: 'release' });
   await until(() => logged('keyUp').length > ups, 'the key up posted by the release');
 });

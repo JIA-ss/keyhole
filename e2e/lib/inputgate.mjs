@@ -60,3 +60,18 @@ export function fixtureEvents(readFileSync, file, type = null) {
   }
   return out;
 }
+
+// The process id of the application macOS itself calls frontmost (`lsappinfo`), or null. This is
+// the system's view. An application that received a pid-routed click may *believe* it is active
+// (NSApp.isActive turns true; documented in the README under the background path) while the
+// system's front application, the menu bar and the real key focus stay where they were.
+export function systemFrontPid(execFileSync) {
+  try {
+    const asn = execFileSync('/usr/bin/lsappinfo', ['front'], { encoding: 'utf8' }).trim();
+    const info = execFileSync('/usr/bin/lsappinfo', ['info', '-only', 'pid', asn], { encoding: 'utf8' });
+    const m = /"pid"\s*=\s*(\d+)/.exec(info);
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}

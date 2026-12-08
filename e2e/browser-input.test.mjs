@@ -20,7 +20,8 @@ import path from 'node:path';
 import { launchChrome, findChrome } from './lib/cdp.mjs';
 import { startServer, http, repoRoot, copyBinary, PASSWORD } from './lib/server.mjs';
 import { startFixture } from './lib/fixture.mjs';
-import { inputGate, fixtureEvents } from './lib/inputgate.mjs';
+import { execFileSync } from 'node:child_process';
+import { inputGate, fixtureEvents, systemFrontPid } from './lib/inputgate.mjs';
 import { sleep } from './lib/capture.mjs';
 
 const skip = await inputGate({ needsChrome: true, findChrome });
@@ -95,7 +96,7 @@ test('a click on the canvas presses the fixture button', opts, async () => {
   const [x, y] = await onPage(centre(before.controls.button));
   await page.click(x, y);
   await until(async () => (await fx.cmd('state')).buttonClicks === before.buttonClicks + 1, 'the button click');
-  assert.equal((await fx.cmd('state')).active, false, 'the fixture did not become the active application');
+  assert.notEqual(systemFrontPid(execFileSync), (await fx.cmd('state')).pid, 'the fixture did not become the system front application');
 });
 
 test('a double click on the canvas arrives with click count 2', opts, async () => {
@@ -146,5 +147,5 @@ test('the background path caused no side effect on the Mac', opts, async () => {
   const stats = JSON.parse((await http(srv, { path: '/api/test/stats' })).text).input;
   assert.ok(stats.delivered > 0, JSON.stringify(stats));
   assert.equal(stats.side_effects, 0);
-  assert.equal((await fx.cmd('state')).active, false);
+  assert.notEqual(systemFrontPid(execFileSync), (await fx.cmd('state')).pid, 'the system front application is not the fixture');
 });
