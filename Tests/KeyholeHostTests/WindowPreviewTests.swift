@@ -27,7 +27,16 @@ extension RecordingBackend: PreviewGesturePosting {
     }
 }
 
-extension RecordingInputSink: WindowGestureSink {
+private final class PreviewRecordingSink: InputSink, WindowGestureSink {
+    let recorder = RecordingInputSink(allowTakeover: false)
+    var status: InputSinkStatus { recorder.status }
+    var onStatusChange: (() -> Void)?
+    var onNote: ((NoteKind, NoteReason) -> Void)?
+    func submit(_ event: InputEvent, from logId: String) -> NoteReason? { recorder.submit(event, from: logId) }
+    func flush(_ reason: InputFlushReason) { recorder.flush(reason) }
+    func restore() -> NoteReason? { recorder.restore() }
+    func setMode(_ mode: InputMode) -> NoteReason? { recorder.setMode(mode) }
+
     func performPreviewGesture(_ gesture: PreviewGesture, in window: PreviewWindow, picture: CGRect,
         x: Double, y: Double, authorized: @escaping () -> Bool, completion: @escaping (NoteReason?) -> Void) {
         guard authorized() else { completion(.notController); return }
@@ -83,7 +92,8 @@ final class WindowPreviewTests: XCTestCase {
     }
 
     func testTicketRequiresItsControllerSessionAndOnlyCarriesTheSelectedFrames() throws {
-        let h = HubHarness()
+        let input = PreviewRecordingSink()
+        let h = HubHarness(withSink: false, inputOverride: input)
         h.source.previewCandidates = [PreviewWindow(id: 99, pid: 170, bundleID: "fixture", lockGeneration: 0,
                                                     size: CGSize(width: 73, height: 49))]
         let session = h.session(.proxiedHTTPS)
@@ -123,15 +133,15 @@ final class WindowPreviewTests: XCTestCase {
         let up = #"{"t":"b","g":1,"x":0.5,"y":0.5,"btn":0,"down":false,"n":1,"mods":0}"#
         h.hub.received(text: down, from: child)
         h.hub.received(text: up, from: child)
-        XCTAssertTrue(h.sink?.entries.isEmpty == true)
+        XCTAssertTrue(input.recorder.entries.isEmpty)
         h.hub.received(text: #"{"t":"act","a":"windowPointer"}"#, from: child)
         XCTAssertEqual(preview.messages("state").last?["previewPointer"] as? Bool, true)
         h.hub.received(text: down, from: child)
         h.hub.received(text: up, from: child)
         h.queue.sync {}
-        XCTAssertEqual(h.sink?.entries.count, 2)
+        XCTAssertEqual(input.recorder.entries.count, 2)
         h.hub.received(text: #"{"t":"text","s":"blocked"}"#, from: child)
-        XCTAssertEqual(h.sink?.entries.count, 2)
+        XCTAssertEqual(input.recorder.entries.count, 2)
         h.hub.received(text: #"{"t":"set","paused":true}"#, from: child)
         h.hub.tick(now: h.clock.monotonic())
         h.queue.sync {}
