@@ -133,6 +133,7 @@ public final class TakeoverBackend: InputBackend {
     private let abortFlag: Locked<Bool>
     /// A fresh snapshot of every on-screen window, front to back.
     private let snapshot: () -> WindowSnapshot
+    private let panelGuard: PanelGuarding?
     private let group: () -> Set<pid_t>
     private let options: Options
     private let clock: any KeyholeClock
@@ -146,7 +147,7 @@ public final class TakeoverBackend: InputBackend {
 
     public init(background: InputBackend, poster: EventPoster, factory: EventFactory, activation: Activation, probe: SystemProbe,
                 abortFlag: Locked<Bool>, snapshot: @escaping () -> WindowSnapshot, group: @escaping () -> Set<pid_t>,
-                options: Options, clock: any KeyholeClock, log: Log = .disabled) {
+                options: Options, clock: any KeyholeClock, log: Log = .disabled, panelGuard: PanelGuarding? = nil) {
         self.background = background
         self.poster = poster
         self.factory = factory
@@ -154,6 +155,7 @@ public final class TakeoverBackend: InputBackend {
         self.probe = probe
         self.abortFlag = abortFlag
         self.snapshot = snapshot
+        self.panelGuard = panelGuard
         self.group = group
         self.options = options
         self.clock = clock
@@ -209,14 +211,28 @@ public final class TakeoverBackend: InputBackend {
     /// Step 4: the check before every HID post.
     private func check(_ p: ResolvedPointer) -> TakeoverCheck.Failure? {
         guard let burst else { return .aborted }
+        let live = snapshot()
+        var top = TakeoverCheck.topmost(at: p.global, in: live.all)
+        if p.windowClass == .popup {
+            guard let candidate = top, candidate.id == p.windowId, candidate.pid == p.pid,
+                  live.target.contains(candidate) else { return .covered }
+            if candidate.cls == .unknown {
+                guard !WindowRules.needsMask(cls: .unknown, rect: candidate.rect, maskFilePanels: true),
+                      panelGuard?.classifyPointer(candidate, at: p.global) == .popup else { return .blocked }
+                // AX can take time. Recheck z-order, identity and bounds before using the point proof.
+                let fresh = snapshot()
+                guard TakeoverCheck.topmost(at: p.global, in: fresh.all) == candidate,
+                      fresh.target.contains(candidate) else { return .covered }
+                top?.cls = .popup
+            }
+        }
         let now = clock.monotonic()
-        let all = snapshot().all
         let members = group()
         return TakeoverCheck.evaluate(
             abort: abortFlag.value,
             localActivity: TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: now - burst.lastOwnPost),
             frontIsTarget: probe.frontPid().map(members.contains) ?? false,
-            topmost: TakeoverCheck.topmost(at: p.global, in: all),
+            topmost: top,
             group: members, cursor: probe.cursorPosition(), lastWarp: burst.lastWarp)
     }
 

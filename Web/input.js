@@ -250,7 +250,8 @@ export class InputController {
     this.wheel = new WheelAccumulator();
     this.out = new OrderedSender({ send: (m) => this.send(m) });
     this.dirty = false; // an input message went out since the last `act release`
-    this.grab = null; // { pointerId, button, mask, x, y, n, mods }
+    this.grab = null;
+    this.lastDownPoint = null;
     this.pendingMove = null;
     this.wheelAt = null; // { x, y, mods } of the latest wheel event
     this.wheelTimer = null;
@@ -352,6 +353,8 @@ export class InputController {
   }
   dropLocalState() {
     this.pressed.clear();
+    this.clicks.reset();
+    this.lastDownPoint = null;
     this.pendingMove = null;
     this.wheel.reset();
     this.wheelAt = null;
@@ -382,11 +385,10 @@ export class InputController {
   }
   // At most one pointer move per animation frame.
   tick() {
-    const g = this.getGeomId();
     const mv = this.pendingMove;
     this.pendingMove = null;
-    if (mv && g !== null && g !== undefined && this.enabled && this.bufferedAmount() <= MOVE_BACKLOG_BYTES) {
-      this.send(msg.m({ g, x: mv.x, y: mv.y, b: mv.b, mods: mv.mods }));
+    if (mv && this.getGeomId() != null && this.enabled && this.bufferedAmount() <= MOVE_BACKLOG_BYTES) {
+      this.send(msg.m(mv));
     }
   }
   point(ev) {
@@ -429,12 +431,19 @@ export class InputController {
     if (g === null || g === undefined) return;
     const { nx, ny } = this.point(ev);
     if (!inRange(nx, ny)) return;
-    const n = this.clicks.down(ev.button, ev.timeStamp, ev.clientX, ev.clientY);
+    const screenX = ev.screenX ?? ev.clientX, screenY = ev.screenY ?? ev.clientY;
+    const n = this.clicks.down(ev.button, ev.timeStamp, screenX, screenY);
     const mods = pointerMods(ev, this.isMac);
-    this.grab = { pointerId: ev.pointerId, button: ev.button, mask: ev.button === 0 ? 1 : 2, x: nx, y: ny, n, mods };
+    // A stage or desktop-window refit between clicks must not move a stationary
+    // double click. The Mac still checks the pictured point against its live windows.
+    const previous = this.lastDownPoint;
+    const samePoint = n > 1 && previous?.screenX === screenX && previous.screenY === screenY;
+    const point = samePoint ? previous : { g, x: nx, y: ny, screenX, screenY };
+    this.lastDownPoint = point;
+    this.grab = { pointerId: ev.pointerId, button: ev.button, mask: ev.button === 0 ? 1 : 2, point, n, mods };
     this.pendingMove = null;
     const stage = this.stage;
-    this.imeAnchor = { x: stage.ox + nx * stage.w, y: stage.oy + ny * stage.h };
+    if (!samePoint) this.imeAnchor = { x: stage.ox + nx * stage.w, y: stage.oy + ny * stage.h };
     if (!this.composing) {
       // Parked at the click already, so an IME opens its candidate window near it.
       this.positionIme();
@@ -442,7 +451,18 @@ export class InputController {
     try {
       this.canvas.setPointerCapture(ev.pointerId);
     } catch { /* synthetic pointer */ }
-    this.send(msg.b({ g, x: nx, y: ny, btn: ev.button, down: true, n, mods }));
+    this.send(msg.b({ g: point.g, x: point.x, y: point.y, btn: ev.button, down: true, n, mods }));
+  }
+
+  updateGrabPoint(grab, ev) {
+    const screenX = ev.screenX ?? ev.clientX, screenY = ev.screenY ?? ev.clientY;
+    if (screenX === grab.point.screenX && screenY === grab.point.screenY) return false;
+    const g = this.getGeomId();
+    if (g == null) return false;
+    const { nx, ny } = this.point(ev);
+    grab.point = { g, x: clampNorm(nx), y: clampNorm(ny), screenX, screenY };
+    this.lastDownPoint = null;
+    return true;
   }
 
   onPointerMove(ev) {
@@ -453,22 +473,21 @@ export class InputController {
         this.endGrab(ev); // released while another button stayed down: no pointerup arrives
         return;
       }
-      const { nx, ny } = this.point(ev);
-      grab.x = clampNorm(nx);
-      grab.y = clampNorm(ny);
       grab.mods = pointerMods(ev, this.isMac);
       // A target that cannot be dragged in the background (hello.caps.drag false) refuses every
       // move between a down and an up with a note; a click during which the mouse moved by a pixel
       // would show "dragging is not supported". The up carries the final position anyway.
-      if (this.caps.drag === false) return;
-      this.pendingMove = { x: grab.x, y: grab.y, b: grab.mask, mods: grab.mods };
+      if (!this.updateGrabPoint(grab, ev) || this.caps.drag === false) return;
+      const { g, x, y } = grab.point;
+      this.pendingMove = { g, x, y, b: grab.mask, mods: grab.mods };
       this.schedule();
       return;
     }
     if (!this.enabled || !this.caps.hover || ev.buttons !== 0) return;
     const { nx, ny } = this.point(ev);
-    if (!inRange(nx, ny)) return;
-    this.pendingMove = { x: nx, y: ny, b: 0, mods: pointerMods(ev, this.isMac) };
+    const g = this.getGeomId();
+    if (g == null || !inRange(nx, ny)) return;
+    this.pendingMove = { g, x: nx, y: ny, b: 0, mods: pointerMods(ev, this.isMac) };
     this.schedule();
   }
 
@@ -490,17 +509,15 @@ export class InputController {
     this.grab = null;
     this.pendingMove = null;
     if (ev && Number.isFinite(ev.clientX)) {
-      const { nx, ny } = this.point(ev);
-      grab.x = clampNorm(nx);
-      grab.y = clampNorm(ny);
+      this.updateGrabPoint(grab, ev);
       grab.mods = pointerMods(ev, this.isMac);
     }
     try {
       this.canvas.releasePointerCapture(grab.pointerId);
     } catch { /* already released */ }
-    const g = this.getGeomId();
-    if (g === null || g === undefined) return; // connection reset: the server released on its side
-    this.send(msg.b({ g, x: grab.x, y: grab.y, btn: grab.button, down: false, n: grab.n, mods: grab.mods }));
+    if (this.getGeomId() == null) return; // connection reset: the server released on its side
+    const { g, x, y } = grab.point;
+    this.send(msg.b({ g, x, y, btn: grab.button, down: false, n: grab.n, mods: grab.mods }));
   }
 
   // ---- wheel ----

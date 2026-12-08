@@ -24,6 +24,8 @@ public struct ResolvedPointer: Sendable, Equatable {
     public var pid: pid_t
     /// CGWindowID.
     public var windowId: UInt32
+    /// The class established by the router's live hit test.
+    public var windowClass: WindowClass
     /// The window's frame now, global points.
     public var windowRect: CGRect
     /// Global points, origin at the top-left of the main display.
@@ -31,9 +33,11 @@ public struct ResolvedPointer: Sendable, Equatable {
     /// Relative to the window's top-left corner, points.
     public var local: CGPoint
 
-    public init(pid: pid_t, windowId: UInt32, windowRect: CGRect, global: CGPoint, local: CGPoint) {
+    public init(pid: pid_t, windowId: UInt32, windowRect: CGRect, global: CGPoint, local: CGPoint,
+                windowClass: WindowClass = .standard) {
         self.pid = pid
         self.windowId = windowId
+        self.windowClass = windowClass
         self.windowRect = windowRect
         self.global = global
         self.local = local
@@ -41,7 +45,7 @@ public struct ResolvedPointer: Sendable, Equatable {
 
     public init(_ point: ResolvedPoint) {
         self.init(pid: point.window.pid, windowId: point.window.id, windowRect: point.window.rect,
-                  global: point.global, local: point.local)
+                  global: point.global, local: point.local, windowClass: point.window.cls)
     }
 }
 

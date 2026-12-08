@@ -308,6 +308,40 @@ test('pointer: pointercancel and lost capture send a synthetic up at the last po
   assert.deepEqual(r.of('b').map((m) => m.down), [true, false, true, false]);
 });
 
+test('pointer: a stationary double click stays on the original frame point across a refit', () => {
+  const r = rig();
+  const pointer = { clientX: 300, clientY: 150, screenX: 750, screenY: 510 };
+  r.canvas.fire('pointerdown', P({ ...pointer, timeStamp: 1000 }));
+  r.st.geom = 6;
+  r.canvas.rect = { left: 100, top: 20, width: 800, height: 800 };
+  // The host window moved, but the mouse stayed at the same desktop coordinates.
+  pointer.clientY = 130;
+  r.canvas.fire('pointermove', P(pointer));
+  r.w.frame();
+  r.canvas.fire('pointerup', P({ ...pointer, buttons: 0 }));
+  r.canvas.fire('pointerdown', P({ ...pointer, timeStamp: 1170 }));
+  r.st.geom = 7;
+  r.canvas.fire('pointerup', P({ ...pointer, buttons: 0 }));
+  assert.deepEqual(r.of('m'), []);
+  assert.deepEqual(r.of('b').map(({g, x, y, down, n}) => [g, x, y, down, n]), [
+    [5, 0.25, 0.25, true, 1], [5, 0.25, 0.25, false, 1],
+    [5, 0.25, 0.25, true, 2], [5, 0.25, 0.25, false, 2],
+  ]);
+});
+
+test('pointer: a queued drag and a stationary release keep the frame of the last actual motion', () => {
+  const r = rig();
+  r.canvas.fire('pointerdown', P({ clientX: 300, clientY: 150 }));
+  r.canvas.fire('pointermove', P({ clientX: 500, clientY: 250 }));
+  r.st.geom = 6;
+  r.canvas.rect.height = 800;
+  r.w.frame();
+  r.canvas.fire('pointerup', P({ clientX: 500, clientY: 250, buttons: 0 }));
+  assert.deepEqual(r.sent.map(({t, g, x, y}) => [t, g, x, y]), [
+    ['b', 5, 0.25, 0.25], ['m', 5, 0.5, 0.5], ['b', 5, 0.5, 0.5],
+  ]);
+});
+
 test('pointer: a button released while another stays down still produces the up', () => {
   const r = rig({ caps: { rightClick: true } });
   r.canvas.fire('pointerdown', P({ clientX: 300, clientY: 150, button: 0, buttons: 1 }));

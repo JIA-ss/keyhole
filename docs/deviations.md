@@ -418,3 +418,15 @@ Tests of this stage: the reproductions written by the reviews now pass and stay 
   classification of the panel itself is unchanged, and tier 3 "an open panel takes no pointer input
   and only Escape" still passes. A panel on another Space no longer triggers this second signal;
   the AX verdict still applies there.
+
+## Pointer input to tracking menus
+
+- On button down, menus absent from the application's AX window list can now receive a click on
+  CG popup-menu layer 101. Other layers require an AX menu or menu item at the click with the same
+  owning pid and CG window ID. Both paths require a successful AX window and sheet lookup,
+  operable listed windows and no active open/save panel service. A large masked unknown window
+  remains blocked. The router checks the window again after the AX query. Under takeover an
+  unknown menu also needs a fresh point verdict and topmost-window check before each HID post.
+- Point-specific admission applies to pointer presses. It does not cache a menu classification
+  for other controls or expose the window in the capture. The native menu role and window layer
+  for a particular WeChat version still need measurement on that version.

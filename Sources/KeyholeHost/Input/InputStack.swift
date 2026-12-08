@@ -87,7 +87,7 @@ public final class InputStack {
                 abortFlag: watch.flag, snapshot: { environment?.snapshotNow() ?? WindowSnapshot.empty },
                 group: { Set(environment?.targetGroup?.pids ?? []) },
                 options: TakeoverBackend.Options(idleSeconds: config.takeoverIdleSec, hidKeys: config.unsafeTakeoverHIDKeys),
-                clock: p.clock, log: p.log)
+                clock: p.clock, log: p.log, panelGuard: panelGuard)
             abortWatch = watch
         }
         let monitor = p.monitorSideEffects ? SideEffectMonitor(probe: probe, clock: p.clock) : nil

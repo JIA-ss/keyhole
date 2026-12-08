@@ -68,14 +68,17 @@ public final class BackgroundBackend: InputBackend {
     public func press(_ p: ResolvedPointer, button: Button, down: Bool, count: Int, flags: CGEventFlags) throws {
         let count = min(max(count, 1), 3)
         if down {
-            focus.ensureFocus(windowId: p.windowId)
+            // A transient menu belongs to the current focus session. Defocusing its owner
+            // or clicking outside the menu can dismiss it before the item receives the down.
+            let isPopup = p.windowClass == .popup
+            if !isPopup { focus.ensureFocus(windowId: p.windowId) }
             if count == 1 { clickGroup = EventFactory.newClickGroup() }
             if options.primer {
                 try post(factory.mouse(.mouseMoved, at: p, button: button, clickState: 0, flags: flags, clickGroup: clickGroup,
                                        subtype: subtype), pid: p.pid)
                 sleeper(BackgroundBackend.primerSettle)
             }
-            if options.recipe == .chromium, count == 1 {
+            if options.recipe == .chromium, count == 1, !isPopup {
                 // An off-window click first: it satisfies Chromium's user-activation gate.
                 var off = p
                 off.global = CGPoint(x: -1, y: -1)

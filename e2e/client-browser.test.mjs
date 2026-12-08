@@ -267,6 +267,31 @@ for (const dsf of [1, 1.25, 2]) {
   });
 }
 
+test('stationary double click keeps its target when a popup enlarges the streamed stage', opts, async () => {
+  const page = await newPage();
+  try {
+    const c = await open(page);
+    await showJpeg(page, c, { w: 400, h: 300, k: 1 });
+    const rect = await rectOf(page);
+    const x = rect.left + 200, y = rect.top + 150;
+    await page.mouse('mousePressed', x, y, { button: 'left', buttons: 1, clickCount: 1 });
+    // Expand above the main window as a transient menu could. Do not move the desktop mouse.
+    await showJpeg(page, c, { w: 400, h: 400, k: 1, g: 2, oy: -100, config: false });
+    await page.mouse('mouseMoved', x, y, { button: 'left', buttons: 1 });
+    await page.frames(2);
+    await page.mouse('mouseReleased', x, y, { button: 'left', buttons: 0, clickCount: 1 });
+    await page.click(x, y);
+    await settle(page);
+    assert.deepEqual(c.of('m'), []);
+    assert.deepEqual(c.of('b').map(({ g, x, y, down, n }) => [g, x, y, down, n]), [
+      [1, 0.5, 0.5, true, 1], [1, 0.5, 0.5, false, 1],
+      [1, 0.5, 0.5, true, 2], [1, 0.5, 0.5, false, 2],
+    ]);
+  } finally {
+    await page.close();
+  }
+});
+
 test('buttons: right click needs the capability; middle click is swallowed', opts, async () => {
   const page = await newPage();
   let c = await open(page);

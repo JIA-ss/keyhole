@@ -60,6 +60,36 @@ public enum PanelRules {
         if popupRoles.contains(window.role) { return .popup }
         return .unknown
     }
+
+    /// The hit and the menu must belong to the same process and have evidence for the intended
+    /// window before crossing into an owning window. Never cross a sheet or the menu bar.
+    static func matchesMenuHit<Element>(_ hit: Element, pid: pid_t, windowId: UInt32,
+        read: (Element) -> (pid: pid_t, role: String, id: UInt32?, protected: Bool)?,
+        parent: (Element) -> Element?) -> Bool {
+        var element = hit
+        var hasMenuRole = false
+        var matchesWindow = false
+        for _ in 0...maxDepth {
+            guard let item = read(element), item.pid == pid, !item.protected,
+                  item.role != "AXSheet", item.role != "AXMenuBar" else { return false }
+            if item.role == "AXApplication" { return hasMenuRole && matchesWindow }
+            if let id = item.id {
+                if id != windowId { return hasMenuRole && matchesWindow }
+                matchesWindow = true
+            }
+            hasMenuRole = hasMenuRole || item.role == "AXMenu" || item.role == "AXMenuItem"
+            guard let next = parent(element) else { return hasMenuRole && matchesWindow }
+            element = next
+        }
+        return false
+    }
+
+    static func allowsUnlistedMenu<Element>(layer: Int, panelServiceActive: Bool, listedWindows: [Element]?,
+                                            operable: (Element) -> Bool, menuAtPoint: () -> Bool) -> Bool {
+        guard !panelServiceActive, let listedWindows, !listedWindows.isEmpty,
+              listedWindows.allSatisfy(operable) else { return false }
+        return layer == WindowRules.popupLayer || menuAtPoint()
+    }
 }
 
 /// The admission table (design 9.3): what is known about each target window id. A window that has
@@ -140,11 +170,19 @@ public protocol PanelGuarding: AnyObject {
     /// Classifies `windowId` now, on the `ax` queue, bounded by the messaging timeout, including a
     /// live look at the window's sheets. Called for every button down.
     func classifyNow(windowId: UInt32, pid: pid_t) -> WindowClass
+    /// Classifies the window under a button down, with its current screen position for an AX hit test.
+    func classifyPointer(_ window: WindowRect, at point: CGPoint) -> WindowClass
     /// The verdict for the next key event or text chunk: the worst of the focused window, its
     /// sheets, and the window that holds the focused element. Also names the focused window.
     func focusVerdict(pid: pid_t) -> (cls: WindowClass, windowId: UInt32?)
     /// `act restore`: un-minimise the first minimised window of the target. No activation.
     func unminimize(pid: pid_t)
+}
+
+public extension PanelGuarding {
+    func classifyPointer(_ window: WindowRect, at point: CGPoint) -> WindowClass {
+        classifyNow(windowId: window.id, pid: window.pid)
+    }
 }
 
 /// The file-panel guard (design 9.3): classifies the target's windows through Accessibility, keeps
@@ -246,6 +284,28 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
             // Through the table, so that the panel-service hold applies.
             let s = state.value
             return s.table.verdict(windowId, panelServiceSince: s.panelServiceSince) ?? .unknown
+        }
+    }
+
+    public func classifyPointer(_ window: WindowRect, at point: CGPoint) -> WindowClass {
+        guard isAvailable, window.contains(point) else { return .unknown }
+        return ax.sync {
+            refreshPanelService()
+            let lookup = classifyOnQueue(windowId: window.id, pid: window.pid)
+            let s = state.value
+            guard isAvailable, !unresponsive, s.group.contains(window.pid) else { return .unknown }
+            if let cls = s.table.verdict(window.id, panelServiceSince: s.panelServiceSince) { return cls }
+            // A tracking menu need not be in AXWindows. Only consider that case after a successful
+            // enumeration, while no panel service is showing and the app's listed windows are operable.
+            let allowed = PanelRules.allowsUnlistedMenu(layer: window.layer, panelServiceActive: s.panelServiceSince != nil,
+                listedWindows: lookup.unlistedAmong, operable: { window in
+                      guard let id = skylight.windowId(of: window) else { return false }
+                      return classifyElement(window, windowId: id).verdict?.allowsPointer == true
+                }, menuAtPoint: {
+                    guard let app = application(window.pid) else { return false }
+                    return menu(at: point, in: app, window: window)
+                })
+            return allowed && !unresponsive && isAvailable && state.value.group.contains(window.pid) ? .popup : .unknown
         }
     }
 
@@ -361,58 +421,99 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
 
     /// Finds the Accessibility element whose window is `windowId`: a window of the app, or a sheet
     /// of one of its windows.
-    private func element(for windowId: UInt32, app: AXUIElement) -> (element: AXUIElement?, windowCount: Int) {
-        let all = windows(of: app)
+    private func element(for windowId: UInt32, app: AXUIElement)
+        -> (element: AXUIElement?, windowCount: Int?, unlistedAmong: [AXUIElement]?) {
+        guard let all = attribute(app, kAXWindowsAttribute as String) as? [AXUIElement] else {
+            return (nil, nil, nil)
+        }
+        var complete = !all.isEmpty
         for window in all {
-            if skylight.windowId(of: window) == windowId { return (window, all.count) }
+            guard let id = skylight.windowId(of: window) else { complete = false; continue }
+            if id == windowId { return (window, all.count, nil) }
         }
         for window in all {
-            for child in elements(window, kAXChildrenAttribute as String)
-            where string(child, kAXRoleAttribute as String) == "AXSheet" && skylight.windowId(of: child) == windowId {
-                return (child, all.count)
+            guard let children = attribute(window, kAXChildrenAttribute as String) as? [AXUIElement] else {
+                complete = false
+                continue
+            }
+            for child in children {
+                guard let role = string(child, kAXRoleAttribute as String) else { complete = false; continue }
+                if role == "AXSheet" {
+                    guard let id = skylight.windowId(of: child) else { complete = false; continue }
+                    if id == windowId { return (child, all.count, nil) }
+                }
             }
         }
-        return (nil, all.count)
+        return (nil, all.count, complete && !unresponsive ? all : nil)
     }
 
-    private func classifyOnQueue(windowId: UInt32, pid: pid_t) -> WindowClass? {
+    /// Match a menu at the actual click to its owning process and CG window. A menu item can be
+    /// returned directly, or the hit can be a child with the menu and its window higher in the tree.
+    private func menu(at point: CGPoint, in app: AXUIElement, window: WindowRect) -> Bool {
+        var hit: AXUIElement?
+        let error = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+        noteResult(error)
+        guard error == .success else { return false }
+        guard let hit else { return false }
+        return PanelRules.matchesMenuHit(hit, pid: window.pid, windowId: window.id, read: { current in
+            var owner: pid_t = 0
+            guard !unresponsive, AXUIElementGetPid(current, &owner) == .success,
+                  let role = string(current, kAXRoleAttribute as String) else { return nil }
+            let id = skylight.windowId(of: current)
+            if role == "AXWindow" {
+                guard let id else { return nil }
+                let verdict = classifyElement(current, windowId: id).verdict
+                return (owner, role, id, verdict?.allowsPointer != true)
+            }
+            return (owner, role, id, false)
+        }, parent: { current in
+            guard let parent = attribute(current, kAXParentAttribute as String),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            return (parent as! AXUIElement)
+        })
+    }
+
+    private func classifyElement(_ element: AXUIElement, windowId: UInt32)
+        -> (base: WindowClass?, verdict: WindowClass?) {
+        var base = state.value.base[windowId]
+        if base == nil {
+            var budget = PanelRules.maxNodes
+            let tree = node(element, depth: 0, budget: &budget)
+            base = unresponsive ? nil : PanelRules.classify(tree)
+        }
+        var verdict = base
+        if base == .standard {
+            // Live: a sheet of this window that is a file panel blocks the whole window.
+            for child in elements(element, kAXChildrenAttribute as String)
+            where string(child, kAXRoleAttribute as String) == "AXSheet" {
+                var budget = PanelRules.maxNodes
+                if PanelRules.isFilePanel(node(child, depth: 0, budget: &budget)) { verdict = .filePanel }
+            }
+        }
+        return (base, unresponsive ? nil : verdict)
+    }
+
+    private func classifyOnQueue(windowId: UInt32, pid: pid_t)
+        -> (verdict: WindowClass?, unlistedAmong: [AXUIElement]?) {
         let now = clock.monotonic()
         guard trusted(), let app = application(pid) else {
             state.withLock { $0.table.record(windowId, verdict: nil, now: now) }
-            return nil
+            return (nil, nil)
         }
         let found = element(for: windowId, app: app)
-        var verdict: WindowClass?
-        var base = state.value.base[windowId]
-        if let element = found.element {
-            if base == nil {
-                var budget = PanelRules.maxNodes
-                let tree = node(element, depth: 0, budget: &budget)
-                // A read that hit the timeout is not a verdict.
-                base = unresponsive ? nil : PanelRules.classify(tree)
-            }
-            verdict = base
-            if base == .standard {
-                // Live: a sheet of this window that is a file panel blocks the whole window.
-                for child in elements(element, kAXChildrenAttribute as String)
-                where string(child, kAXRoleAttribute as String) == "AXSheet" {
-                    var budget = PanelRules.maxNodes
-                    if PanelRules.isFilePanel(node(child, depth: 0, budget: &budget)) { verdict = .filePanel }
-                }
-                if unresponsive { verdict = nil }
-            }
-        }
+        let result = found.element.map { classifyElement($0, windowId: windowId) }
+        let verdict = result?.verdict
         let before = isAvailable
         state.withLock { s in
             if s.base.count > 512 { s.base = [:] }
-            if let base { s.base[windowId] = base }
+            if let base = result?.base { s.base[windowId] = base }
             s.table.record(windowId, verdict: verdict, now: now)
             // The target has windows on screen (this one), yet Accessibility lists none at all.
             if found.windowCount == 0, !unresponsiveNow(s, now) { s.exposesNoWindows = true }
-            if found.windowCount > 0 { s.exposesNoWindows = false }
+            if let count = found.windowCount, count > 0 { s.exposesNoWindows = false }
         }
         if before != isAvailable { onAvailabilityChange?() }
-        return verdict
+        return (verdict, found.unlistedAmong)
     }
 
     private func unresponsiveNow(_ s: State, _ now: TimeInterval) -> Bool {
@@ -426,12 +527,12 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
         }
         let window = focused as! AXUIElement
         guard let windowId = skylight.windowId(of: window) else { return (.unknown, nil) }
-        var classes = [classifyOnQueue(windowId: windowId, pid: pid) ?? .unknown]
+        var classes = [classifyOnQueue(windowId: windowId, pid: pid).verdict ?? .unknown]
         // The window that contains the focused element, when it is another one (a sheet, a panel).
         if let element = attribute(app, kAXFocusedUIElementAttribute as String),
            let holder = attribute(element as! AXUIElement, kAXWindowAttribute as String),
            let holderId = skylight.windowId(of: holder as! AXUIElement), holderId != windowId {
-            classes.append(classifyOnQueue(windowId: holderId, pid: pid) ?? .unknown)
+            classes.append(classifyOnQueue(windowId: holderId, pid: pid).verdict ?? .unknown)
         }
         let since = state.value.panelServiceSince
         if state.value.table.verdict(windowId, panelServiceSince: since) == nil { classes.append(.unknown) }

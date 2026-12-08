@@ -768,12 +768,22 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         if let panelGuard, !options.unsafeNoPanelGuard, let window = live.target.first(where: { $0.id == hit.window.id }) {
             // Classify now: a panel or a sheet opened by the remote user's own click must be seen
             // before the next click lands.
-            let cls = panelGuard.classifyNow(windowId: window.id, pid: window.pid)
+            guard window.pid == hit.window.pid else { return .failure(.staleGeom) }
+            let point = CGPoint(x: window.rect.minX + hit.local.x, y: window.rect.minY + hit.local.y)
+            let cls = panelGuard.classifyPointer(window, at: point)
             live = environment.snapshotNow()
-            if !cls.allowsPointer, let index = live.target.firstIndex(where: { $0.id == window.id }),
-               live.target[index].cls.allowsPointer {
-                // The verdict of this very moment wins over a class that was published earlier.
-                live.target[index].cls = WindowClass.worst(cls, live.target[index].cls)
+            guard let index = live.target.firstIndex(where: { $0.id == window.id }),
+                  live.target[index].pid == window.pid else { return .failure(.staleGeom) }
+            let current = live.target[index]
+            if cls == .popup {
+                // A menu hit identifies this point. Re-check its window after the AX round trip and
+                // admit only this press; keep an unknown window's capture and wheel policy intact.
+                guard current.layer == window.layer, current.rect == window.rect else { return .failure(.staleGeom) }
+                if current.cls == .unknown, !WindowRules.needsMask(cls: .unknown, rect: current.rect, maskFilePanels: true) {
+                    live.target[index].cls = .popup
+                }
+            } else if !cls.allowsPointer {
+                live.target[index].cls = WindowClass.worst(cls, current.cls)
             }
         }
         return StageGeometry.reanchor(windowId: hit.window.id, local: hit.local, live: live.target)
