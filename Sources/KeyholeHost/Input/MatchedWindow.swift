@@ -1,14 +1,15 @@
 import Foundation
 import KeyholeCore
 
-/// Receipt for a one-shot change. Only the same process instance and unchanged window may be restored.
+/// One receipt owns the original size across all updates in a follow session.
 struct MatchedWindow: Equatable {
     let pid: pid_t
     let process: ProcessStamp
     let id: UInt32
     let origin: CGPoint
     let original: CGSize
-    let applied: CGSize
+    var applied: CGSize
+    let following: Bool
 
     func stillMatches(_ window: WindowRect?, pid currentPID: pid_t?, process currentStamp: ProcessStamp?) -> Bool {
         currentPID == pid && currentStamp == process && window?.pid == pid && window?.id == id

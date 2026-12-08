@@ -116,6 +116,39 @@ test('Mac window sizing is a controller gesture on a drawn frame, independent of
   }
 });
 
+test('follow coalesces viewer edge changes, retries the final size and stops when the Mac owner edits', opts, async () => {
+  const page = await newPage();
+  try {
+    const c = await open(page, { state: { windowMatched: false, windowFollowing: false } });
+    await showJpeg(page, c);
+    const button = "document.getElementById('btn-window-follow')";
+    const start = c.waitFor((m) => m.t === 'resize' && m.a === 'follow');
+    await page.eval(`${button}.click()`);
+    assert.equal((await start).g, 1);
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: true, windowFollowing: true });
+    c.sendJSON({ t: 'resizeResult', a: 'follow' });
+    const viewport = (width, height) => page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    const first = c.waitFor((m) => m.t === 'resize' && m.a === 'update');
+    await viewport(900, 650);
+    await viewport(830, 600);
+    assert.equal((await first).w, 830);
+    await viewport(760, 510);
+    const retry = c.waitFor((m) => m.t === 'resize' && m.a === 'update');
+    c.sendJSON({ t: 'resizeResult', a: 'update', why: 'rate' });
+    assert.equal((await retry).w, 760);
+    const fresh = c.waitFor((m) => m.t === 'resize' && m.a === 'update');
+    c.sendJSON({ t: 'resizeResult', a: 'update', why: 'stale_geom' });
+    await showJpeg(page, c, { g: 3, epoch: 2, w: 400 });
+    assert.equal((await fresh).g, 3);
+    c.sendJSON({ t: 'resizeResult', a: 'update' });
+    c.sendJSON({ ...DEFAULT_STATE, windowMatched: false, windowFollowing: false });
+    await page.waitFor("window.__keyhole.app.windowFollow === null");
+    await viewport(880, 590);
+    await sleep(1250);
+    assert.deepEqual(c.of('resize').map((m) => m.a), ['follow', 'update', 'update', 'update']);
+  } finally { await page.close(); }
+});
+
 test('the real canvas follows takeover cursor changes and resets when control is lost', opts, async () => {
   const page = await newPage();
   try {

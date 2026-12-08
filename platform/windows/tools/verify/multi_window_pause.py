@@ -263,7 +263,31 @@ def verify_pin(hwnd_a, page_a, hwnd_b, page_b, config, id_a, id_b, origin_a):
     check(True)
 
 
-def run(executable, root, attention=False, preferences=False, pin=False):
+def verify_follow(hwnd, page, origin):
+    page.evaluate("if (document.getElementById('toolbar').hidden) window.keyholeToggleToolbar()")
+    until(lambda: page.evaluate("(() => { const b = document.getElementById('btn-window-follow'); return !b.hidden && !b.disabled; })()"),
+          "follow is advertised by both the WebView and the host")
+    page.evaluate("document.getElementById('btn-window-follow').click()")
+    until(lambda: page.evaluate("window.__keyhole.app.state.windowFollowing === true"), "follow confirmed")
+    flags = win32con.SWP_NOACTIVATE | win32con.SWP_NOZORDER | win32con.SWP_NOMOVE
+    win32gui.SetWindowPos(hwnd, 0, 0, 0, 560, 460, flags)
+    win32gui.SetWindowPos(hwnd, 0, 0, 0, 620, 560, flags)
+
+    def matched():
+        target = page.evaluate("[document.getElementById('viewport').offsetWidth, document.getElementById('viewport').offsetHeight]")
+        changes = [e for e in report(origin)["events"] if e.get("t") == "resize" and e.get("a") == "update"]
+        return changes and [changes[-1]["w"], changes[-1]["h"]] == target
+
+    until(matched, "the final native window size reaching the stream host")
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    assert (right - left, bottom - top) == (620, 560), "automatic fit overwrote the dragged native size"
+    page.evaluate("document.getElementById('btn-window-follow').click()")
+    until(lambda: page.evaluate("window.__keyhole.app.state.windowFollowing === false"), "follow restored")
+    assert sum(e.get("a") == "restore" and e.get("t") == "resize" for e in report(origin)["events"]) == 1
+    print("follow: native HWND resize reached the host; aspect fit did not overwrite it; restored once")
+
+
+def run(executable, root, attention=False, preferences=False, pin=False, follow_size=False):
     exe = shutil.copy(executable, root)
     local, roaming = root / "Local", root / "Roaming"
     env = dict(os.environ, APPDATA=str(roaming), LOCALAPPDATA=str(local),
@@ -274,6 +298,8 @@ def run(executable, root, attention=False, preferences=False, pin=False):
         b, origin_b, pass_b = fixture(root, "B", resources, color_b)
         if attention:
             b["close_to_tray"] = False
+        if follow_size:
+            a["fit_window"] = True
         config = roaming / "KeyholeClient"
         config.mkdir(parents=True)
         (config / "profiles.json").write_text(json.dumps(dict(version=1, profiles=[a, b])), encoding="utf-8")
@@ -293,6 +319,9 @@ def run(executable, root, attention=False, preferences=False, pin=False):
         page_b = login(local, b, origin_b, pass_b, resources)
         verify_window_icons(hwnd_a, a["name"], color_a)
         verify_window_icons(hwnd_b, b["name"], color_b)
+        if follow_size:
+            verify_follow(hwnd_a, page_a, origin_a)
+            return
         if pin:
             verify_pin(hwnd_a, page_a, hwnd_b, page_b, config / "profiles.json", a["id"], b["id"], origin_a)
             page_a.connection.close()
@@ -364,9 +393,10 @@ if __name__ == "__main__":
     parser.add_argument("--attention", action="store_true", help="exercise real per-app shell notifications")
     parser.add_argument("--preferences", action="store_true", help="exercise live edits and disk failure")
     parser.add_argument("--pin", action="store_true", help="verify per-window always-on-top and its persisted state")
+    parser.add_argument("--follow-size", action="store_true", help="resize a native HWND and verify the latest shared size and restore")
     args = parser.parse_args()
     test_root = Path(tempfile.mkdtemp(prefix="keyhole-multi-pause-"))
     try:
-        run(args.executable.resolve(strict=True), test_root, args.attention, args.preferences, args.pin)
+        run(args.executable.resolve(strict=True), test_root, args.attention, args.preferences, args.pin, args.follow_size)
     finally:
         until(lambda: shutil.rmtree(test_root) is None, "WebView2 releasing the temporary test directory")

@@ -5,6 +5,7 @@
   const send = message => window.ipc.postMessage(message);
   const postControl = window.chrome?.webview?.postMessage.bind(window.chrome.webview) || send;
   window.keyholeNativeWindows = true;
+  window.keyholeCanFollowSize = true;
   if (location.pathname === '/' && location.protocol === 'https:') {
     addEventListener('keyhole-open-window', e => {
       const ticket = e.detail?.token;
@@ -245,6 +246,7 @@
     let previous = '', timer;
     function fit() {
       const app = window.__keyhole?.app, layout = app?.layout;
+      if (app?.windowFollow || (app?.isController && app?.state?.windowFollowing)) { previous = ''; return; }
       const g = layout?.geom || { w: canvas.width, h: canvas.height };
       const w = viewport.clientWidth, h = viewport.clientHeight;
       if (g.w < 16 || g.h < 16 || !w || !h || viewport.classList.contains('scroll') || layout?.manual) return;

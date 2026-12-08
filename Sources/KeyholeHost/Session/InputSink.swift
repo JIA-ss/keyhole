@@ -13,15 +13,17 @@ public struct InputSinkStatus: Sendable, Equatable {
     public var hover: Bool
     public var drag: Bool
     public var windowMatched: Bool?
+    public var windowFollowing: Bool
 
     public init(permitted: Bool, state: InputState, mode: InputMode = .background, hover: Bool = false, drag: Bool = false,
-                windowMatched: Bool? = nil) {
+                windowMatched: Bool? = nil, windowFollowing: Bool = false) {
         self.permitted = permitted
         self.state = state
         self.mode = mode
         self.hover = hover
         self.drag = drag
         self.windowMatched = windowMatched
+        self.windowFollowing = windowFollowing
     }
 }
 

@@ -225,7 +225,7 @@ export const msg = Object.freeze({
   },
   resizeWindow(a, g, w, h) {
     if (a === 'restore') return { t: 'resize', a };
-    if (a !== 'match') throw new ProtoError('bad_field', 'a');
+    if (!['match', 'follow', 'update'].includes(a)) throw new ProtoError('bad_field', 'a');
     return { t: 'resize', a, g: u32(g, 'g'), w: clamp(Math.round(num(w, 'w')), 320, 3840),
              h: clamp(Math.round(num(h, 'h')), 180, 2160) };
   },
@@ -345,6 +345,7 @@ const SERVER_CHECKS = {
   pong: (m) => isNum(m.c) && isNum(m.s),
   note: (m) => isStr(m.kind) && isStr(m.why),
   attention: () => true,
+  resizeResult: (m) => ['match', 'follow', 'update', 'restore'].includes(m.a) && (m.why === undefined || isStr(m.why)),
   windows: (m) => Array.isArray(m.items) && m.items.length <= 8 && m.items.every(i =>
     i && typeof i.token === 'string' && /^[a-f0-9]{32}$/.test(i.token) &&
     Number.isSafeInteger(i.w) && i.w > 0 && Number.isSafeInteger(i.h) && i.h > 0),

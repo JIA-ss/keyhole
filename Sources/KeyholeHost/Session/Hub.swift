@@ -168,7 +168,8 @@ public final class Hub: FrameSourceDelegate {
             controller: status,
             viewers: max(0, active - controlling),
             hover: input == .on && (sinkStatus?.hover ?? false), quality: quality,
-            windowMatched: config.allowWindowResize && input == .on ? sinkStatus?.windowMatched : nil)
+            windowMatched: config.allowWindowResize && input == .on ? sinkStatus?.windowMatched : nil,
+            windowFollowing: config.allowWindowResize && input == .on && sinkStatus?.windowMatched != nil ? sinkStatus?.windowFollowing : nil)
     }
 
     private func controllerStatus(for client: ClientSession) -> ControllerStatus {
@@ -752,30 +753,35 @@ public final class Hub: FrameSourceDelegate {
     }
 
     private func handleResize(_ request: WindowResizeRequest, from client: ClientSession, now: TimeInterval) {
+        func answer(_ why: NoteReason?) {
+            client.send(.resizeResult(action: request.action, why: why?.hidingPresence(config.hidePresence)))
+            if case .follow = request, why == .rate || why == .staleGeom { return }
+            if let why { note(client, kind: .control, why: why, now: clock.monotonic()) }
+        }
         guard let sink, config.allowWindowResize, !config.unsafeNoPanelGuard, inputRefused(for: client.requestClass) == nil else {
-            note(client, kind: .control, why: .viewOnly, now: now)
+            answer(.viewOnly)
             return
         }
-        guard controller == client.id else { note(client, kind: .control, why: .notController, now: now); return }
-        guard source.status.session == .ok else { note(client, kind: .control, why: .locked, now: now); return }
+        guard controller == client.id else { answer(.notController); return }
+        guard source.status.session == .ok else { answer(.locked); return }
         guard source.status.target == .visible, sink.status.state == .on else {
-            note(client, kind: .control, why: .windowSizeUnavailable, now: now)
+            answer(.windowSizeUnavailable)
             return
         }
-        if let last = client.lastWindowResizeAt, now - last < 1 {
-            note(client, kind: .control, why: .rate, now: now)
+        if request != .restore, let last = client.lastWindowResizeAt, now - last < 1 {
+            answer(.rate)
             return
         }
-        if case .match(let g, _, _) = request, !client.announcedGeometry.contains(g) {
-            note(client, kind: .control, why: .staleGeom, now: now)
+        if let g = request.geometryID, !client.announcedGeometry.contains(g) {
+            answer(.staleGeom)
             return
         }
         client.lastWindowResizeAt = now
         sink.resizeWindow(request) { [weak self, weak client] why in
-            guard let self, let why else { return }
+            guard let self else { return }
             self.queue.async {
                 guard let client, self.controller == client.id else { return }
-                self.note(client, kind: .control, why: why, now: self.clock.monotonic())
+                answer(why)
             }
         }
     }

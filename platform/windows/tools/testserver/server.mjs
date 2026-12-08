@@ -247,7 +247,7 @@ const HELLO = {
 };
 const STATE = {
   t: 'state', target: 'visible', session: 'ok', perm: { capture: true, input: true }, capture: 'running', input: 'on',
-  mode: 'background', controller: true, viewers: 0,
+  mode: 'background', controller: true, viewers: 0, windowMatched: false, windowFollowing: false,
 };
 
 server.on('upgrade', (req, socket) => {
@@ -264,6 +264,7 @@ server.on('upgrade', (req, socket) => {
   const assembler = new WsMessageAssembler();
   let seq = 0;
   let timer = null;
+  let following = false;
   const write = (opcode, payload) => { if (!socket.destroyed) socket.write(encodeWsFrame(opcode, payload)); };
   const json = (o) => write(Op.TEXT, Buffer.from(JSON.stringify(o)));
   const frame = (type, flags, payload) => {
@@ -308,6 +309,12 @@ server.on('upgrade', (req, socket) => {
         record(o);
         if (o.t === 'hello') start(o.codec);
         else if (o.t === 'ping') json({ t: 'pong', c: o.c, s: performance.now() });
+        else if (o.t === 'resize' && ['follow', 'update', 'restore'].includes(o.a)) {
+          if (o.a === 'follow') following = true;
+          if (o.a === 'restore') following = false;
+          json({ ...STATE, windowMatched: following, windowFollowing: following });
+          json({ t: 'resizeResult', a: o.a });
+        }
       }
     }
   });
