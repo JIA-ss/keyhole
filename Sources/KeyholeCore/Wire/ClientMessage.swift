@@ -28,24 +28,7 @@ public enum QualityPreset: String, Sendable, Equatable, CaseIterable {
 /// Sizes are Mac points, independent of the viewer's device-pixel ratio.
 public enum WindowResizeRequest: Sendable, Equatable {
     case match(g: UInt32, width: Int, height: Int)
-    /// A start binds a new receipt. An update can only change an existing follow receipt.
-    case follow(g: UInt32, width: Int, height: Int, start: Bool)
     case restore
-
-    public var action: String {
-        switch self {
-        case .match: return "match"
-        case .follow(_, _, _, let start): return start ? "follow" : "update"
-        case .restore: return "restore"
-        }
-    }
-
-    public var geometryID: UInt32? {
-        switch self {
-        case .match(let g, _, _), .follow(let g, _, _, _): return g
-        case .restore: return nil
-        }
-    }
 }
 
 /// `act.a`
@@ -344,10 +327,9 @@ extension ClientMessage {
             return .act(try f.choice("a"))
         case "resize":
             if dict["a"] as? String == "restore" { return .resize(.restore) }
-            guard let action = dict["a"] as? String, ["match", "follow", "update"].contains(action) else { throw .badField("a") }
-            let g = try f.geomId(), w = try f.int("w", in: 320...3840), h = try f.int("h", in: 180...2160)
-            return action == "match" ? .resize(.match(g: g, width: w, height: h)) :
-                .resize(.follow(g: g, width: w, height: h, start: action == "follow"))
+            guard dict["a"] as? String == "match" else { throw .badField("a") }
+            return .resize(.match(g: try f.geomId(), width: try f.int("w", in: 320...3840),
+                                  height: try f.int("h", in: 180...2160)))
         case "ctl":
             return .ctl(try f.choice("a"))
         case "paste":

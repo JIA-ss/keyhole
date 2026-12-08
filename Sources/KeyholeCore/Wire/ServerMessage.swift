@@ -137,7 +137,6 @@ public enum ServerMessage: Sendable, Equatable {
     case pong(c: Double, s: Double)
     case note(Note)
     case attention
-    case resizeResult(action: String, why: NoteReason?)
     case windows([WindowOffer])
 
     public struct WindowOffer: Sendable, Equatable {
@@ -308,19 +307,17 @@ public enum ServerMessage: Sendable, Equatable {
         public var quality: QualityPreset?
         /// Absent unless the owner enabled matching and an AX window backend is available.
         public var windowMatched: Bool?
-        public var windowFollowing: Bool?
         public var cursor: TargetCursor? = nil
         public var previewPointer: Bool?
 
         public init(target: TargetState, session: HostSessionState, perm: Permissions, capture: CaptureState,
                     input: InputState, mode: InputMode, controller: ControllerStatus, viewers: Int, hover: Bool = false,
-                    quality: QualityPreset? = .host, windowMatched: Bool? = nil, windowFollowing: Bool? = nil) {
+                    quality: QualityPreset? = .host, windowMatched: Bool? = nil) {
             self.target = target; self.session = session; self.perm = perm; self.capture = capture
             self.input = input; self.mode = mode; self.controller = controller; self.viewers = viewers
             self.hover = hover
             self.quality = quality
             self.windowMatched = windowMatched
-            self.windowFollowing = windowFollowing
         }
     }
 
@@ -347,7 +344,6 @@ public enum ServerMessage: Sendable, Equatable {
         case .pong: return "pong"
         case .note: return "note"
         case .attention: return "attention"
-        case .resizeResult: return "resizeResult"
         case .windows: return "windows"
         case .bye: return "bye"
         case .err: return "err"
@@ -419,7 +415,6 @@ public enum ServerMessage: Sendable, Equatable {
                 ("viewers", .int(s.viewers)),
                 ("quality", .string(s.quality?.rawValue ?? "custom")),
                 ("windowMatched", s.windowMatched.map { .bool($0) }),
-                ("windowFollowing", s.windowFollowing.map { .bool($0) }),
                 ("cursor", s.cursor.map { .string($0.rawValue) }),
                 ("previewPointer", s.previewPointer.map { .bool($0) }))
         case .pong(let c, let s):
@@ -435,8 +430,6 @@ public enum ServerMessage: Sendable, Equatable {
             return .obj(("t", .string("bye")), ("why", .string(why.rawValue)))
         case .attention:
             return .obj(("t", .string("attention")))
-        case .resizeResult(let action, let why):
-            return .obj(("t", .string("resizeResult")), ("a", .string(action)), ("why", why.map { .string($0.rawValue) }))
         case .windows(let offers):
             return .obj(("t", .string("windows")), ("items", .array(offers.map {
                 .obj(("token", .string($0.token)), ("w", .int($0.w)), ("h", .int($0.h)))

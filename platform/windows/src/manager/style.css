@@ -19,6 +19,7 @@ header { padding-bottom: 22px; border-bottom: 2px solid var(--ink); }
 .keyhole { width: 17px; height: 22px; background: var(--accent); border-radius: 5px; position: relative; }
 .keyhole::after { content: ""; position: absolute; width: 7px; height: 11px; left: 5px; top: 5px; background: var(--paper); clip-path: polygon(30% 0,70% 0,100% 20%,100% 45%,65% 62%,75% 100%,25% 100%,35% 62%,0 45%,0 20%); }
 .heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 22px; }
+#connection-filter { margin-top: 18px; width: min(100%, 32rem); }
 h1,h2,p { margin: 0; }
 h1 { font-size: clamp(26px, 4vw, 39px); font-weight: 650; line-height: 1.2; }
 h2 { font-size: 22px; font-weight: 650; }

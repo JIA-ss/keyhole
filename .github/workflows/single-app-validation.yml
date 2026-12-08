@@ -5,12 +5,18 @@ on:
 permissions:
   contents: read
 jobs:
-  release:
-    runs-on: xcode-27
+  build-and-test:
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: swift --version
-      - run: swift build -c release --jobs 3
+      - run: bash scripts/gen-web-assets.sh --check
+      - run: swift build --jobs 3
+      - name: JPEG decoder for the window capture fixture
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install ffmpeg
+      - run: KEYHOLE_INPUT=1 node --test e2e/window-preview.test.mjs

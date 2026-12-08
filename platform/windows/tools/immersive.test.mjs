@@ -25,7 +25,7 @@ test('immersive controls stay local and fit the full portrait picture', {
     });
     await page.navigate(server.url('/login'));
     await page.click(100, 100, { modifiers: 1 });
-    assert.deepEqual(await page.eval('localMessages'), ['drag']);
+    assert.deepEqual(await page.eval('localMessages'), ['__KEYHOLE_WINDOW_COMMAND__state','drag']);
     assert.equal(await page.eval('!!document.querySelector("input[type=password]")'), true);
 
     const connected = server.nextClient();
@@ -61,6 +61,19 @@ test('immersive controls stay local and fit the full portrait picture', {
     await page.key('F10', 'F10', { windowsVirtualKeyCode: 121 });
     assert.equal(await page.eval('document.getElementById("toolbar").hidden'), false);
     assert.equal(await page.eval('window.keyholeToggleToolbar()'), false);
+    await page.send('Emulation.setDeviceMetricsOverride', {
+      width: 240, height: 500, screenWidth: 1000, screenHeight: 700, deviceScaleFactor: 1, mobile: false,
+    });
+    assert.ok(await page.eval("document.querySelector('[data-action=close]').getBoundingClientRect().right <= innerWidth"));
+    await page.key('F6', 'F6', { windowsVirtualKeyCode: 117 });
+    await page.key('Tab', 'Tab', { windowsVirtualKeyCode: 9 });
+    await page.key('Tab', 'Tab', { windowsVirtualKeyCode: 9 });
+    assert.equal(await page.eval('document.activeElement.dataset.action'), 'pin');
+    await page.key('Enter', 'Enter', { windowsVirtualKeyCode: 13, text: '\r' });
+    assert.ok(await page.eval('localMessages.includes("__KEYHOLE_WINDOW_COMMAND__pin")'));
+    await page.send('Emulation.setDeviceMetricsOverride', {
+      width: 1000, height: 700, screenWidth: 1000, screenHeight: 700, deviceScaleFactor: 1, mobile: false,
+    });
     await page.key('F11', 'F11', { windowsVirtualKeyCode: 122 });
     const buttonsBefore = client.of('b').length;
     await page.mouse('mouseMoved', 500, 10);
@@ -69,7 +82,8 @@ test('immersive controls stay local and fit the full portrait picture', {
     await page.click(500, 350, { modifiers: 1 });
     await page.click(6, 6, { modifiers: 1 });
     await page.click(998, 350, { modifiers: 1 });
-    assert.deepEqual(await page.eval('localMessages.filter(s=>!s.startsWith("fit:"))'), ['fullscreen','drag-grip','drag','resize:nw','resize:e']);
+    assert.deepEqual(await page.eval('localMessages.filter(s=>!s.startsWith("fit:"))'),
+      ['__KEYHOLE_WINDOW_COMMAND__state','__KEYHOLE_WINDOW_COMMAND__pin','fullscreen','drag-grip','drag','resize:nw','resize:e']);
     // A normal right click still reaches the remote, and orders the earlier remote input.
     await page.click(500, 350, { button: 'right', modifiers: 1 });
     await client.waitFor(m => m.t === 'b' && !m.down, { includePast: true });

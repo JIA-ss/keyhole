@@ -7,9 +7,11 @@
     const editor = el('editor');
     const deletion = el('deletion');
     const address = el('address');
+    const filter = el('connection-filter');
     const rememberPassword = el('remember-password');
     const password = el('password');
     let entries = [];
+    let filtered = [];
     let editing = null;
     let deleting = null;
     let pending = null;
@@ -88,7 +90,13 @@
       list.replaceChildren();
       el('add').disabled = false;
       el('empty').hidden = entries.length > 0;
-      for (const entry of entries) {
+      filter.hidden = entries.length === 0;
+      if (filter.hidden) filter.value = '';
+      const query = filter.value.trim().toLowerCase();
+      filtered = query ? entries.filter((entry) => entry.name.toLowerCase().includes(query) ||
+        (parseAddress(entry.url)?.host || '').toLowerCase().includes(query)) : entries;
+      el('no-matches').hidden = !entries.length || filtered.length > 0;
+      for (const entry of filtered) {
         const row = document.createElement('article');
         row.className = 'entry';
         row.setAttribute('role', 'listitem');
@@ -140,6 +148,14 @@
     }
 
     el('add').addEventListener('click', () => edit(null));
+    filter.addEventListener('input', render);
+    filter.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229 || !filtered.length) return;
+      if (event.key !== 'Enter' && event.key !== 'ArrowDown') return;
+      event.preventDefault();
+      if (event.key === 'Enter' && filtered.length === 1) send('open', { id: filtered[0].id });
+      else el('list').querySelector('button.primary')?.focus();
+    });
     address.addEventListener('input', passwordHint);
     rememberPassword.addEventListener('change', () => {
       if (!rememberPassword.checked) password.value = '';

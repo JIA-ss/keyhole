@@ -101,8 +101,6 @@ class App {
     this.retryTimer = 0;
     this.pingTimer = 0;
     this.resizeTimer = 0;
-    this.windowFollow = null;
-    this.stoppingWindowFollow = false;
     this.rectSig = '';
     this.sent = {};
     this.pip = null;
@@ -146,26 +144,12 @@ class App {
     }
     this.measure();
     this.input.attach({ pointerOnly: this.preview });
-    if (this.preview) {
-      this.ime.readOnly = true;
-      // The child shares its owner's authenticated cookie; exiting this view should not log out all windows.
-      this.win.document.querySelector('#toolbar form[action="/logout"]').hidden = true;
-    }
+    if (this.preview) this.ime.readOnly = true;
     this.transfer.attach();
     this.wireUi();
     win.addEventListener('resize', () => {
       win.clearTimeout(this.resizeTimer);
-      this.resizeTimer = win.setTimeout(() => {
-        this.onResize();
-        const follow = this.windowFollow;
-        if (follow && (follow.outerW !== win.innerWidth || follow.outerH !== win.innerHeight)) {
-          follow.outerW = win.innerWidth;
-          follow.outerH = win.innerHeight;
-          follow.width = this.viewport.offsetWidth;
-          follow.height = this.viewport.offsetHeight;
-          this.sendWindowFollow();
-        }
-      }, RESIZE_DEBOUNCE_MS);
+      this.resizeTimer = win.setTimeout(() => this.onResize(), RESIZE_DEBOUNCE_MS);
     });
     win.document.addEventListener('visibilitychange', () => this.onVisibility());
     win.setInterval(() => this.updateStats(), 1000);
@@ -195,19 +179,6 @@ class App {
       } else if (this.player.currentGeomId !== null) {
         this.send(msg.resizeWindow('match', this.player.currentGeomId, this.viewport.offsetWidth, this.viewport.offsetHeight));
       }
-    });
-    ui.on('btn-window-follow', () => {
-      if (!this.canFollowWindow() || this.stoppingWindowFollow) return;
-      if (this.windowFollow || this.state.windowFollowing) {
-        this.clearWindowFollow();
-        this.stoppingWindowFollow = this.send(msg.resizeWindow('restore'));
-      } else if (!this.state.windowMatched && this.player.currentGeomId !== null) {
-        this.windowFollow = { active: false, pending: null, timer: 0, lastSent: -Infinity, confirmed: null,
-          outerW: this.win.innerWidth, outerH: this.win.innerHeight,
-          width: this.viewport.offsetWidth, height: this.viewport.offsetHeight };
-        this.sendWindowFollow();
-      }
-      this.refreshUi();
     });
     ui.on('btn-actual', () => this.applyLayout(this.layout.setScale(1)));
     ui.on('btn-reload', () => this.win.location.reload());
@@ -360,9 +331,6 @@ class App {
       case 'pong':
         this.clock.sample(this.win.performance.now(), m.c, m.s);
         break;
-      case 'resizeResult':
-        this.windowFollowResult(m);
-        break;
       case 'note':
         if (m.why === 'control_taken') {
           conn.lostControl = true;
@@ -416,7 +384,6 @@ class App {
     this.player.reset();
     this.state = null;
     this.isController = false;
-    this.stoppingWindowFollow = false;
     this.ui.setPlaceholder(true, 'placeholder.disconnected');
     this.ui.$('btn-pip').hidden = true;
     this.refreshUi();
@@ -495,61 +462,6 @@ class App {
 
   // ---- state and layout ----
 
-  canFollowWindow() {
-    const native = this.win.keyholeNativeWindows || !!this.win.chrome?.webview;
-    return !this.preview && (!native || this.win.keyholeCanFollowSize === true) &&
-      !this.win.document.hidden && inputAllowed(this.hello, this.state, this.isController) &&
-      this.state.target === 'visible' && typeof this.state.windowFollowing === 'boolean';
-  }
-
-  clearWindowFollow() {
-    if (!this.windowFollow) return;
-    this.win.clearTimeout(this.windowFollow.timer);
-    this.windowFollow = null;
-  }
-
-  // Keep only the last viewport and one request in flight. A resize of the captured picture, or
-  // showing the toolbar, does not set a new target. Only an outer viewer resize does.
-  sendWindowFollow() {
-    const f = this.windowFollow;
-    if (!f || f.pending || !this.canFollowWindow() || this.player.currentGeomId === null) return;
-    const request = msg.resizeWindow(f.active ? 'update' : 'follow', this.player.currentGeomId, f.width, f.height);
-    if (f.confirmed?.w === request.w && f.confirmed?.h === request.h) return;
-    const now = this.win.performance.now(), delay = 1050 - (now - f.lastSent);
-    this.win.clearTimeout(f.timer);
-    if (delay > 0) {
-      f.timer = this.win.setTimeout(() => this.sendWindowFollow(), delay);
-    } else if (this.send(request)) {
-      f.pending = request;
-      f.lastSent = now;
-    }
-  }
-
-  windowFollowResult(result) {
-    if (result.a === 'restore' && this.stoppingWindowFollow) {
-      this.stoppingWindowFollow = false;
-      this.refreshUi();
-      return;
-    }
-    const f = this.windowFollow;
-    if (!f?.pending || f.pending.a !== result.a) return;
-    const sent = f.pending;
-    f.pending = null;
-    if (!result.why) {
-      f.active = true;
-      f.confirmed = sent;
-    } else if (f.active && (result.why === 'rate' || result.why === 'stale_geom')) {
-      // The host retained the original window receipt. Retry the latest size with the newest
-      // drawn geometry; the previous geometry can still be in flight after a successful write.
-      f.lastSent = this.win.performance.now();
-    } else {
-      this.clearWindowFollow();
-      if (result.why === 'rate' || result.why === 'stale_geom') this.ui.note({ kind: 'control', why: result.why });
-    }
-    this.refreshUi();
-    this.sendWindowFollow();
-  }
-
   refreshUi() {
     const { hello, state, isController, ui } = this;
     const live = !!(hello && state);
@@ -562,11 +474,7 @@ class App {
     const previewPointer = this.preview && state?.previewPointer === true;
     ui.setRole(!live ? null : previewPointer ? 'pointer' : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
     ui.setQuality(live && isController && !viewOnly ? state.quality : null);
-    const canFollow = this.canFollowWindow();
-    if (!canFollow || (this.windowFollow?.active && !state.windowFollowing)) this.clearWindowFollow();
-    if (!isController) this.stoppingWindowFollow = false;
-    ui.setWindowSize(allowed && state.target === 'visible' ? state.windowMatched : null, this.player.currentGeomId !== null,
-      canFollow, !!this.windowFollow || (canFollow && state.windowFollowing), this.stoppingWindowFollow);
+    ui.setWindowSize(allowed && state.target === 'visible' ? state.windowMatched : null, this.player.currentGeomId !== null);
     ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
     const caps = (hello && hello.caps) || {};
     const windowButton = ui.$('btn-windows');
@@ -717,10 +625,6 @@ class App {
   onVisibility() {
     const hidden = this.win.document.hidden;
     if (hidden) {
-      if (!this.stoppingWindowFollow && (this.windowFollow || (this.isController && this.state?.windowFollowing))) {
-        this.clearWindowFollow();
-        this.stoppingWindowFollow = this.send(msg.resizeWindow('restore'));
-      }
       this.canvas.style.cursor = '';
       this.input.releaseAll(true);
       this.send(msg.set({ paused: !this.pip }));
