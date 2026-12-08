@@ -413,15 +413,28 @@ final class BackgroundBackendTests: XCTestCase {
         XCTAssertEqual(backend.id, .bgSkyLight)
     }
 
-    func testScopedChromiumClickNeverPrimesOutsideTheWindowOrChangesFocus() throws {
+    func testScopedClickUsesOnlyTheSelectedWindowsFocusRecordAndPress() throws {
         let (backend, poster, _, sleeps) = make(.init(recipe: .chromium, primer: true))
         XCTAssertThrowsError(try backend.postPreview(.click(count: 1), at: pointer, check: { .notController }))
         XCTAssertTrue(poster.entries.isEmpty)
         try backend.postPreview(.click(count: 1), at: pointer, check: { nil })
-        XCTAssertEqual(poster.entries.count, 2)
+        XCTAssertEqual(poster.entries.count, 3)
+        XCTAssertEqual(poster.entries.first, .record(focus: true, windowId: pointer.windowId))
         XCTAssertEqual(poster.events.map(\.kind), [.mouseDown, .mouseUp])
         XCTAssertTrue(poster.events.allSatisfy { $0.pid == 500 && $0.windowId == 7 && $0.local == pointer.local })
         XCTAssertEqual(sleeps(), [BackgroundBackend.clickGap])
+    }
+
+    func testRevokingTheScopedClickAfterTargetFocusPreventsItsDown() throws {
+        let (backend, poster, _, sleeps) = make()
+        var checks = 0
+        XCTAssertThrowsError(try backend.postPreview(.click(count: 1), at: pointer, check: {
+            checks += 1
+            return checks == 1 ? nil : .notController
+        }))
+        XCTAssertEqual(poster.entries, [.record(focus: true, windowId: pointer.windowId)])
+        XCTAssertTrue(poster.events.isEmpty)
+        XCTAssertTrue(sleeps().isEmpty)
     }
 
     func testAnUpThatComesLateIsNotDelayed() throws {

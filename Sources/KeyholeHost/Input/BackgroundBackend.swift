@@ -116,8 +116,8 @@ public final class BackgroundBackend: InputBackend, PreviewGesturePosting {
         try post(factory.scroll(at: p, dx: dx, dy: dy, flags: flags), pid: p.pid)
     }
 
-    // A preview already identifies one exact, visible window. Some apps ignore stamped
-    // clicks when unfocused. Never try to activate them with a primer or an off-window click.
+    // Ask for target-only key focus before a preview click, then revalidate its scope.
+    // The preview never posts an off-window click or moves the real cursor.
     func postPreview(_ gesture: PreviewGesture, at point: ResolvedPointer, check: () -> NoteReason?) throws {
         switch gesture {
         case .wheel(let dx, let dy):
@@ -130,6 +130,8 @@ public final class BackgroundBackend: InputBackend, PreviewGesturePosting {
                                            clickGroup: clickGroup, subtype: subtype),
                   let up = factory.mouse(.mouseUp, at: point, button: .left, clickState: count, flags: [],
                                          clickGroup: clickGroup, subtype: subtype) else { throw BackendRefusal(.noPermission) }
+            if let why = check() { throw BackendRefusal(why) }
+            focus.ensureFocus(windowId: point.windowId)
             if let why = check() { throw BackendRefusal(why) }
             poster.post(down, toPid: point.pid, authEnvelope: false)
             sleeper(BackgroundBackend.clickGap)
