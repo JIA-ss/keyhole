@@ -56,6 +56,7 @@ body {
 .badge[data-role="view_only"] { color: var(--warn); border-color: var(--warn); }
 .stats { color: var(--dim); font-variant-numeric: tabular-nums; }
 .pip-preview { width: 100vw; height: 100dvh; object-fit: contain; }
+#input-limits-description { white-space: pre-line; max-width: 42ch; }
 
 button, #quality {
   font: inherit;

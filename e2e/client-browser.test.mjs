@@ -1015,6 +1015,42 @@ test('zh-CN strings are selected by navigator.language', opts, async () => {
   await page.close();
 });
 
+test('opening or restoring the viewer never presents an old input warning as a new gesture', opts, async () => {
+  const page = await newPage({ lang: 'zh-CN' });
+  try {
+    const c = await open(page);
+    const warning = { t: 'note', kind: 'pointer', why: 'side_effect', n: 1 };
+    c.sendJSON(warning);
+    await page.waitFor("!document.querySelector('#btn-input-limits').hidden");
+    assert.equal(await page.eval("document.querySelectorAll('#toasts .toast').length"), 0);
+    await page.clickOn('#btn-input-limits');
+    assert.match(await text(page, 'input-limits-description'), /此前报告.*鼠标操作.*没有提供原因/);
+    assert.deepEqual(c.of('b'), []);
+    await page.clickOn('#dlg-input-limits button');
+    await showJpeg(page, c, { w: 320, h: 200, k: 1 });
+    const rect = await rectOf(page);
+    await page.click(rect.left + 80, rect.top + 80);
+    await c.waitFor('b', { includePast: true });
+    c.sendJSON(warning);
+    await page.waitFor("!!document.querySelector('#toasts .toast')");
+    await page.eval("Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'))");
+    c.sendJSON(warning);
+    await settle(page);
+    await page.eval("delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))");
+    assert.equal(await page.eval("document.querySelectorAll('#toasts .toast').length"), 0);
+    c.sendJSON({ t: 'state', target: 'visible', session: 'ok', perm: { capture: true, input: true }, capture: 'running',
+      input: 'on', mode: 'background', controller: true, viewers: 0,
+      backgroundInputOff: { wheel: 'background_focus_changed', text: 'background_profile_off' } });
+    await page.waitFor("document.querySelector('#input-limits-description').textContent.includes('重启 Mac')");
+    const status = await text(page, 'input-limits-description');
+    assert.match(status, /前台应用切换.*滚动/);
+    assert.match(status, /应用的配置未启用文字输入/);
+    assert.doesNotMatch(status, /没有提供原因/);
+  } finally {
+    await page.close();
+  }
+});
+
 test('unencrypted connection: permanent banner, and view-only state', opts, async () => {
   const page = await newPage();
   await open(page, { hello: { conn: 'cleartext', caps: { input: false } }, state: { input: 'cleartext_view_only', controller: false } });

@@ -66,6 +66,7 @@ public enum ControllerStatus: String, Sendable, Equatable, CaseIterable {
 public enum NoteKind: String, Sendable, Equatable, CaseIterable {
     case key
     case pointer
+    case wheel
     case text
     case mode
     case control
@@ -93,6 +94,10 @@ public enum NoteReason: String, Sendable, Equatable, Hashable, CaseIterable {
     case textRejected = "text_rejected"
     case dragUnsupported = "drag_unsupported"
     case sideEffect = "side_effect"
+    case backgroundProfileOff = "background_profile_off"
+    case backgroundFocusChanged = "background_focus_changed"
+    case takeoverNotFront = "takeover_not_front"
+    case takeoverRestoreFailed = "takeover_restore_failed"
     case rate
     case inputOverflow = "input_overflow"
     case secureInput = "secure_input"
@@ -309,6 +314,8 @@ public enum ServerMessage: Sendable, Equatable {
         /// Absent unless the owner enabled matching and an AX window backend is available.
         public var windowMatched: Bool?
         public var windowFollowing: Bool?
+        public var backgroundInputOff: [String: NoteReason] = [:]
+        public var takeoverOff: NoteReason?
         public var cursor: TargetCursor? = nil
         public var previewPointer: Bool?
 
@@ -406,6 +413,7 @@ public enum ServerMessage: Sendable, Equatable {
                 ("ox", .double(g.ox)),
                 ("oy", .double(g.oy)))
         case .state(let s):
+            let backgroundOff = s.backgroundInputOff.sorted { $0.key < $1.key }.map { JSONMember($0.key, .string($0.value.rawValue)) }
             return .obj(
                 ("t", .string("state")),
                 ("target", .string(s.target.rawValue)),
@@ -420,6 +428,8 @@ public enum ServerMessage: Sendable, Equatable {
                 ("quality", .string(s.quality?.rawValue ?? "custom")),
                 ("windowMatched", s.windowMatched.map { .bool($0) }),
                 ("windowFollowing", s.windowFollowing.map { .bool($0) }),
+                ("backgroundInputOff", backgroundOff.isEmpty ? nil : .object(backgroundOff)),
+                ("takeoverOff", s.takeoverOff.map { .string($0.rawValue) }),
                 ("cursor", s.cursor.map { .string($0.rawValue) }),
                 ("previewPointer", s.previewPointer.map { .bool($0) }))
         case .pong(let c, let s):

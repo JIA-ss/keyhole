@@ -1157,7 +1157,8 @@ final class InputRouterTests: XCTestCase {
         _ = h.router.submit(.wheel(g: 1, x: 0.5, y: 0.5, dx: 0, dy: 1, mods: []), from: "t")
         _ = h.router.submit(.text("x"), from: "t")
         h.router.waitUntilIdle()
-        XCTAssertEqual(h.reasons, [.sideEffect, .sideEffect])
+        XCTAssertEqual(h.reasons, [.backgroundProfileOff, .backgroundProfileOff])
+        XCTAssertEqual(h.router.status.backgroundInputOff, ["wheel": .backgroundProfileOff, "text": .backgroundProfileOff])
         h.button(50, 60, down: true)
         XCTAssertEqual(h.backend.calls.count, 1, "the other kinds still work")
     }
@@ -1201,7 +1202,8 @@ final class InputRouterTests: XCTestCase {
         XCTAssertEqual(reverted, [900], "the previous front process is brought back, once")
         XCTAssertEqual(warped.first, CGPoint(x: 10, y: 10))
         XCTAssertGreaterThanOrEqual(leaks, 1)
-        XCTAssertEqual(h.reasons, [.sideEffect])
+        XCTAssertEqual(h.reasons, [.backgroundFocusChanged])
+        XCTAssertEqual(h.router.status.backgroundInputOff["pointer"], .backgroundFocusChanged)
         h.backend.before = nil
         // Switching the kind off released the button the target was still holding (review finding:
         // a refused up leaves the target in a drag), so the up of the page has nothing left to do.
@@ -1209,7 +1211,7 @@ final class InputRouterTests: XCTestCase {
         h.button(50, 60, down: false)
         h.button(50, 60, down: true)
         h.router.waitUntilIdle()
-        XCTAssertTrue(h.reasons.contains(.sideEffect))
+        XCTAssertTrue(h.reasons.contains(.backgroundFocusChanged))
         XCTAssertEqual(h.backend.calls.count, 2, "pointer input is off for the rest of the run: \(h.backend.calls)")
     }
 }
@@ -1437,6 +1439,43 @@ final class TakeoverTests: XCTestCase {
         XCTAssertEqual(poster.entries.last, .warp(CGPoint(x: 10, y: 10)))
     }
 
+    func testOptInTakeoverUsesItsOwnGuardedPointerButDoesNotBypassRestrictedKeysOrText() {
+        let (backend, poster, probe, _, _, _) = make()
+        let h = RouterHarness(["--allow-takeover"], takeover: backend)
+        var profile = TargetProfile.defaults(for: .appkit)
+        profile.click = .off
+        profile.key = .off
+        profile.text = .off
+        h.router.apply(profile: profile)
+        h.router.waitUntilIdle()
+        h.button(50, 60, down: true)
+        XCTAssertEqual(h.reasons.last, .backgroundProfileOff)
+        XCTAssertTrue(poster.entries.isEmpty)
+        XCTAssertNil(h.router.setMode(.takeover))
+        h.button(50, 60, down: true)
+        XCTAssertEqual(poster.events.last?.kind, .mouseDown)
+        XCTAssertEqual(probe.front, 500)
+        _ = h.router.submit(.text("x"), from: "t")
+        _ = h.router.submit(.key(vk: 0, down: true, mods: [], repeat: false, ch: nil), from: "t")
+        h.router.waitUntilIdle()
+        XCTAssertEqual(Array(h.reasons.suffix(2)), [.backgroundProfileOff, .backgroundProfileOff])
+        XCTAssertEqual(h.router.status.backgroundInputOff["pointer"], .backgroundProfileOff)
+        XCTAssertNil(h.router.setMode(.background))
+        h.router.waitUntilIdle()
+        h.button(50, 60, down: true)
+        XCTAssertEqual(h.reasons.last, .backgroundProfileOff)
+    }
+
+    func testUnknownFrontApplicationRefusesTakeoverWithoutMutatingTheMac() {
+        let (backend, poster, probe, _, _, _) = make()
+        probe.front = nil
+        XCTAssertThrowsError(try backend.scroll(pointer, dx: 0, dy: 2, flags: [])) {
+            XCTAssertEqual(($0 as? BackendRefusal)?.reason, .takeoverNotFront)
+        }
+        XCTAssertTrue(poster.entries.isEmpty)
+        XCTAssertFalse(backend.disabled)
+    }
+
     func testHoverRefusesAnActiveMacBeforeWarpOrActivation() {
         let (backend, poster, probe, _, _, _) = make(idle: 1)
         XCTAssertThrowsError(try backend.hover(pointer, flags: [])) { error in
@@ -1538,7 +1577,7 @@ final class TakeoverTests: XCTestCase {
         backend.finish()
         XCTAssertTrue(backend.disabled)
         XCTAssertThrowsError(try backend.scroll(pointer, dx: 0, dy: 5, flags: [])) { error in
-            XCTAssertEqual((error as? BackendRefusal)?.reason, .sideEffect)
+            XCTAssertEqual((error as? BackendRefusal)?.reason, .takeoverRestoreFailed)
         }
     }
 }

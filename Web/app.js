@@ -211,6 +211,9 @@ class App {
     });
     ui.on('btn-actual', () => this.applyLayout(this.layout.setScale(1)));
     ui.on('btn-reload', () => this.win.location.reload());
+    ui.on('btn-input-limits', () => {
+      if (!ui.$('dlg-input-limits').open) ui.$('dlg-input-limits').showModal();
+    });
     ui.on('btn-pip', () => this.togglePip());
     ui.on('btn-control', async () => {
       if (this.isController) {
@@ -252,6 +255,17 @@ class App {
       return false;
     }
     c.ws.send(text);
+    if (!this.win.document.hidden) {
+      let kind;
+      if (m.t === 'w') {
+        kind = 'wheel';
+        c.localInputKinds.add('pointer'); // Older hosts report scroll refusals under pointer.
+      } else if ((m.t === 'b' && m.down) || (m.t === 'm' && m.b)) kind = 'pointer';
+      else if (m.t === 'k' && m.down) kind = 'key';
+      else if (m.t === 'text') kind = 'text';
+      else if (m.t === 'set' && m.mode) kind = 'mode';
+      if (kind) c.localInputKinds.add(kind);
+    }
     this.sent[m.t] = (this.sent[m.t] || 0) + 1;
     return true;
   }
@@ -261,7 +275,8 @@ class App {
     win.clearTimeout(this.retryTimer);
     this.ui.setConnection(this.everConnected ? 'reconnecting' : 'connecting');
     const url = `${win.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${win.location.host}/ws`;
-    const conn = { ws: null, opened: false, closed: false, bye: null, openedAt: 0, lastRx: 0 };
+    const conn = { ws: null, opened: false, closed: false, bye: null, openedAt: 0, lastRx: 0,
+      localInputKinds: new Set(), legacyInputNotes: new Set() };
     this.conn = conn;
     try {
       conn.ws = new win.WebSocket(url);
@@ -350,6 +365,11 @@ class App {
         this.state = m;
         const hadControl = this.isController;
         this.isController = controllerFrom(this.isController, this.hello, m);
+        if (hadControl !== this.isController) {
+          conn.localInputKinds.clear();
+          conn.legacyInputNotes.clear();
+          this.ui.clearTransientToasts();
+        }
         if (this.isController) conn.lostControl = false;
         else if (hadControl) conn.lostControl = true;
         if (this.hello && typeof m.hover === 'boolean') {
@@ -367,9 +387,20 @@ class App {
         if (m.why === 'control_taken') {
           conn.lostControl = true;
           this.isController = false;
+          conn.localInputKinds.clear();
+          conn.legacyInputNotes.clear();
+          this.ui.clearTransientToasts();
           this.refreshUi();
         }
-        this.ui.note(m);
+        if (m.why === 'side_effect' && ['pointer', 'wheel', 'key', 'text', 'mode'].includes(m.kind)) {
+          conn.legacyInputNotes.add(m.kind);
+          this.refreshUi();
+        }
+        // Keep older restrictions available in Input status without announcing a new
+        // failure on a window that was just opened or brought back from the tray.
+        const inputNotice = ['side_effect', 'background_profile_off', 'background_focus_changed',
+          'takeover_not_front', 'takeover_restore_failed'].includes(m.why);
+        if (!this.win.document.hidden && (!inputNotice || conn.localInputKinds.has(m.kind))) this.ui.note(m);
         break;
       case 'windows':
         if (this.isController && this.hello?.caps?.windows) this.offerWindows(m.items);
@@ -410,6 +441,7 @@ class App {
     if (this.conn !== conn) return;
     const win = this.win;
     win.clearInterval(this.pingTimer);
+    this.ui.clearTransientToasts();
     this.pip?.window.close();
     this.input.connectionLost();
     this.transfer.connectionLost();
@@ -569,6 +601,7 @@ class App {
       canFollow, !!this.windowFollow || (canFollow && state.windowFollowing), this.stoppingWindowFollow);
     ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
     const caps = (hello && hello.caps) || {};
+    ui.setInputLimits(isController && live ? state : null, isController && live ? this.conn?.legacyInputNotes : null, caps.takeover === true);
     const windowButton = ui.$('btn-windows');
     const pointerButton = ui.$('btn-preview-pointer');
     if (pointerButton) {
@@ -716,6 +749,8 @@ class App {
 
   onVisibility() {
     const hidden = this.win.document.hidden;
+    this.ui.clearTransientToasts();
+    this.conn?.localInputKinds.clear();
     if (hidden) {
       if (!this.stoppingWindowFollow && (this.windowFollow || (this.isController && this.state?.windowFollowing))) {
         this.clearWindowFollow();

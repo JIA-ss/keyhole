@@ -38,6 +38,7 @@ public final class Hub: FrameSourceDelegate {
                 _ = sink?.setMode(.background)
             }
             controlEpoch &+= 1
+            bindLegacySinkNotes()
             windowTickets.removeAll()
             for preview in Array(clients.values) where preview.preview != nil {
                 close(preview, code: WSCloseCode.policyViolation, reason: "preview ended")
@@ -100,14 +101,16 @@ public final class Hub: FrameSourceDelegate {
                 self.broadcastState()
             }
         }
-        // Refusals the sink decides after `submit` returned go to whoever controls now.
-        sink?.onNote = { [weak self] kind, why in
-            guard let self else { return }
-            self.queue.async {
-                guard let controller = self.controller, let client = self.clients[controller] else { return }
-                self.note(client, kind: kind, why: why, now: self.clock.monotonic())
+        if let scoped = sink as? ScopedInputNotes {
+            scoped.onScopedNote = { [weak self, weak scoped] epoch, kind, why in
+                guard let self else { return }
+                self.queue.async {
+                    guard scoped?.inputEpoch == epoch, let owner = self.controllerRef,
+                          let client = self.clients[owner.connection], client.isActive else { return }
+                    self.note(client, kind: kind, why: why, now: self.clock.monotonic())
+                }
             }
-        }
+        } else { bindLegacySinkNotes() }
         sessionWasOK = source.status.session == .ok
         transferInputWasAvailable = transferInputAvailable
         // Offers and their notes go to the connection that controlled when the clipboard changed,
@@ -124,6 +127,19 @@ public final class Hub: FrameSourceDelegate {
     }
 
     // MARK: Facts for the router
+
+    /// A custom sink using the original callback can capture this handler before dispatching its work.
+    private func bindLegacySinkNotes() {
+        guard let sink, !(sink is ScopedInputNotes) else { return }
+        let owner = controllerRef
+        sink.onNote = { [weak self] kind, why in
+            guard let self, let owner else { return }
+            self.queue.async {
+                guard self.controllerRef == owner, let client = self.clients[owner.connection], client.isActive else { return }
+                self.note(client, kind: kind, why: why, now: self.clock.monotonic())
+            }
+        }
+    }
 
     public var clientCount: Int { clients.count }
 
@@ -883,6 +899,10 @@ public final class Hub: FrameSourceDelegate {
     public func broadcastState() {
         for client in clients.values where client.isActive {
             var state = stateMessage(requestClass: client.requestClass, controller: controllerStatus(for: client))
+            if state.controller == .you, let status = sink?.status {
+                state.backgroundInputOff = status.backgroundInputOff
+                state.takeoverOff = status.takeoverOff
+            }
             if cursorShape != nil && cursorAllowed(client) { state.cursor = cursorShape }
             if client.preview != nil {
                 let canOperate = state.session == .ok && state.target == .visible && state.input == .on &&

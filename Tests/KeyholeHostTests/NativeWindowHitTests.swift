@@ -48,14 +48,16 @@ final class NativeWindowHitTests: XCTestCase {
                        CGPoint(x: 30, y: -232))
     }
 
-    @MainActor func testInputQueueRefusesWhenTheMainThreadIsWaitingForIt() {
-        let finished = DispatchSemaphore(value: 0)
-        let hit = Locked<UInt32?>(123)
-        DispatchQueue.global().async {
-            hit.set(NativeWindowHit.mouseDownWindow(CGPoint(x: 17, y: 19)))
-            finished.signal()
+    func testInputQueueRefusesWhenTheMainThreadIsWaitingForIt() async {
+        await MainActor.run {
+            let finished = DispatchSemaphore(value: 0)
+            let hit = Locked<UInt32?>(123)
+            DispatchQueue.global().async {
+                hit.set(NativeWindowHit.mouseDownWindow(CGPoint(x: 17, y: 19)))
+                finished.signal()
+            }
+            XCTAssertEqual(finished.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertNil(hit.value)
         }
-        XCTAssertEqual(finished.wait(timeout: .now() + .seconds(2)), .success)
-        XCTAssertNil(hit.value)
     }
 }

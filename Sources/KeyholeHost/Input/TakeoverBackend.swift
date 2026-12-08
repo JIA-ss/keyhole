@@ -22,7 +22,7 @@ public enum TakeoverCheck {
         public var note: NoteReason {
             switch self {
             case .aborted, .localActivity, .cursorMoved: return .localUserActive
-            case .notFront: return .sideEffect
+            case .notFront: return .takeoverNotFront
             case .covered: return .outsideTarget
             case .blocked: return .blockedWindow
             }
@@ -152,6 +152,7 @@ public final class TakeoverBackend: InputBackend {
     public var disabled: Bool { restoreFailed.value }
     /// `true` while a burst is active (the status item would turn red).
     public var onActiveChange: ((Bool) -> Void)?
+    var onRestoreFailure: (() -> Void)?
 
     public init(background: InputBackend, poster: EventPoster, factory: EventFactory, activation: Activation, probe: SystemProbe,
                 abortFlag: Locked<Bool>, snapshot: @escaping () -> WindowSnapshot, group: @escaping () -> Set<pid_t>,
@@ -200,17 +201,20 @@ public final class TakeoverBackend: InputBackend {
 
     private func begin(_ p: ResolvedPointer) throws {
         guard burst == nil else { return }
-        guard !disabled else { throw BackendRefusal(.sideEffect, "takeover is off after a failed restore") }
+        guard !disabled else { throw BackendRefusal(.takeoverRestoreFailed, "takeover is off after a failed restore") }
         // Step 1: never while someone is using the Mac.
         let now = clock.monotonic()
         guard localIdle(now: now) >= options.idleSeconds else { throw BackendRefusal(.localUserActive) }
         // Step 2: what to put back afterwards.
-        let saved = Burst(savedCursor: probe.cursorPosition(), previousPid: probe.frontPid(), lastWarp: nil,
+        guard let previousPid = probe.frontPid() else {
+            throw BackendRefusal(.takeoverNotFront, "the current front application could not be verified")
+        }
+        let saved = Burst(savedCursor: probe.cursorPosition(), previousPid: previousPid, lastWarp: nil,
                           lastRemote: now, lastOwnPost: now, held: nil)
         abortFlag.set(false)
         // Step 3: the activation ladder.
         if activation.activate(pid: p.pid, windowId: p.windowId) == .failed {
-            throw BackendRefusal(.sideEffect, "the target could not be activated")
+            throw BackendRefusal(.takeoverNotFront, "the target could not be activated")
         }
         burst = saved
         burst?.lastOwnPost = clock.monotonic()
@@ -285,6 +289,7 @@ public final class TakeoverBackend: InputBackend {
         if !localUserActive, let previous = ended.previousPid, !group().contains(previous) {
             if activation.activate(pid: previous, windowId: nil) == .failed {
                 restoreFailed.set(true)
+                onRestoreFailure?()
                 log.warn("takeover: the previous application could not be restored; takeover is off for this run")
             }
         }
@@ -294,7 +299,7 @@ public final class TakeoverBackend: InputBackend {
 
     private func guarded(_ p: ResolvedPointer) throws {
         if let failure = check(p) {
-            end(localUserActive: failure == .localActivity || failure == .cursorMoved || failure == .aborted ||
+            end(localUserActive: failure == .localActivity || failure == .cursorMoved || failure == .aborted || failure == .notFront ||
                 burst.map { localUserTookOver($0, now: clock.monotonic()) } == true)
             throw BackendRefusal(failure.note, "takeover check failed")
         }
@@ -383,8 +388,8 @@ public final class TakeoverBackend: InputBackend {
             throw BackendRefusal(.localUserActive)
         }
         guard probe.frontPid().map(group().contains) ?? false else {
-            end(localUserActive: false)
-            throw BackendRefusal(.sideEffect, "the target is not frontmost")
+            end(localUserActive: true)
+            throw BackendRefusal(.takeoverNotFront, "the target is not frontmost")
         }
         guard let built = factory.key(vk: vk, down: down, flags: flags, isRepeat: isRepeat, pid: route.pid) else {
             throw BackendRefusal(.noPermission, "event could not be built")

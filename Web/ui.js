@@ -111,7 +111,27 @@ export const STRINGS = {
     'note.newline_removed': 'Line breaks and tabs were removed from the text.',
     'note.text_rejected': 'That text cannot be sent.',
     'note.drag_unsupported': 'Dragging is not supported for this app.',
-    'note.side_effect': 'An input method was turned off because it disturbed the Mac.',
+    'note.side_effect': 'The Mac reported an input restriction. See Input status for details.',
+    'note.background_profile_off': 'The target app’s Mac input configuration disables this background action.',
+    'note.background_focus_changed': 'The foreground app changed on the Mac. This background input is paused. See Input status.',
+    'note.takeover_not_front': 'The target app was not confirmed in front. This takeover action was refused.',
+    'note.takeover_restore_failed': 'Keyhole could not restore the previous Mac app. Takeover is disabled for this service run.',
+    'input.limits': 'Input status',
+    'input.close': 'Close',
+    'input.pointer': 'mouse clicks and dragging',
+    'input.wheel': 'scrolling',
+    'input.key': 'keys and shortcuts',
+    'input.text': 'text entry',
+    'input.mode': 'takeover',
+    'input.legacy_pointer': 'mouse input, including scrolling',
+    'input.separator': ', ',
+    'input.profile': 'This app’s Mac configuration disables background delivery for {types}.',
+    'input.quarantine': 'The Mac service previously paused background delivery for {types} after a foreground change. Restart this app’s Keyhole service on the Mac to reset the protection.',
+    'input.alternative': 'For mouse clicks or scrolling, the controller can explicitly select Takeover while the Mac is idle.',
+    'input.takeover_off': 'Takeover is disabled because restoring the previous Mac app failed. Restart the app’s Keyhole service on the Mac to reset it.',
+    'input.legacy': 'The Mac service previously reported a restriction for {types}. This server did not provide the cause or say whether it is still active.',
+    'input.notice_focus': 'The foreground app changed on the Mac. Background delivery for {types} is paused. See Input status.',
+    'input.notice_profile': 'The Mac configuration for this app disables background delivery for {types}.',
     'note.rate': 'Too fast: some input was dropped.',
     'note.input_overflow': 'Input queue is full: some input was dropped.',
     'note.secure_input': 'A password field on the Mac is blocking this.',
@@ -273,7 +293,27 @@ export const STRINGS = {
     'note.newline_removed': '文本中的换行和制表符已被移除。',
     'note.text_rejected': '该文本无法发送。',
     'note.drag_unsupported': '此应用不支持拖动。',
-    'note.side_effect': '一种输入方式因干扰了 Mac 已被关闭。',
+    'note.side_effect': 'Mac 服务报告了一项输入限制。可在工具栏的「输入状态」查看。',
+    'note.background_profile_off': 'Mac 上这个应用的配置未启用这类后台输入。',
+    'note.background_focus_changed': 'Mac 前台应用发生了变化，服务已暂停这类后台输入。可在「输入状态」查看。',
+    'note.takeover_not_front': '未能确认目标应用在 Mac 前台，这一次接管操作未送出。',
+    'note.takeover_restore_failed': '未能还原 Mac 原先的前台应用，本次服务运行已停用接管。',
+    'input.limits': '输入状态',
+    'input.close': '关闭',
+    'input.pointer': '鼠标点击和拖动',
+    'input.wheel': '滚动',
+    'input.key': '按键和快捷键',
+    'input.text': '文字输入',
+    'input.mode': '接管',
+    'input.legacy_pointer': '鼠标操作（包括滚动）',
+    'input.separator': '、',
+    'input.profile': 'Mac 上这个应用的配置未启用{types}的后台投递。',
+    'input.quarantine': 'Mac 服务此前检测到前台应用切换，已暂停{types}的后台投递。重启 Mac 上这个应用对应的 Keyhole 服务可清除这次暂停。',
+    'input.alternative': '需要点击或滚动时，控制者也可以在 Mac 空闲时主动切到接管模式。',
+    'input.takeover_off': '服务此前未能还原 Mac 原先的前台应用，本次运行已停用接管。重启 Mac 上这个应用对应的 Keyhole 服务可恢复。',
+    'input.legacy': 'Mac 服务此前报告过输入限制，涉及{types}。这个服务版本没有提供原因，也没有说明限制是否仍在生效。',
+    'input.notice_focus': 'Mac 前台应用发生了变化，已暂停{types}的后台投递。可在「输入状态」查看恢复方法。',
+    'input.notice_profile': 'Mac 上这个应用的配置未启用{types}的后台投递。',
     'note.rate': '操作过快，部分输入已丢弃。',
     'note.input_overflow': '输入队列已满，部分输入已丢弃。',
     'note.secure_input': 'Mac 上的密码输入框阻止了此操作。',
@@ -419,6 +459,23 @@ export function formatStats(t, { fps, kbps, rttMs, latencyMs }) {
   return parts.join(' · ');
 }
 
+export function describeInputLimits(t, state, legacyKinds, takeoverAvailable) {
+  const off = state?.backgroundInputOff || {};
+  const kinds = ['pointer', 'wheel', 'key', 'text'];
+  const lines = [];
+  for (const [reason, message] of [['background_focus_changed', 'input.quarantine'], ['background_profile_off', 'input.profile']]) {
+    const names = kinds.filter(k => off[k] === reason).map(k => t('input.' + k));
+    if (names.length) lines.push(t(message, { types: names.join(t('input.separator')) }));
+  }
+  if (state?.takeoverOff === 'takeover_restore_failed') lines.push(t('input.takeover_off'));
+  else if (takeoverAvailable && state?.mode === 'background' && (off.pointer || off.wheel)) lines.push(t('input.alternative'));
+  if (!lines.length && legacyKinds?.size) {
+    const names = [...legacyKinds].map(k => t(k === 'pointer' ? 'input.legacy_pointer' : 'input.' + k));
+    lines.push(t('input.legacy', { types: names.join(t('input.separator')) }));
+  }
+  return lines;
+}
+
 const TOAST_MS = 4000;
 const MAX_TOASTS = 3;
 
@@ -523,6 +580,17 @@ export class UI {
 
   setStats(values) {
     this.$('stats').textContent = values ? formatStats(this.t, values) : '';
+  }
+
+  setInputLimits(state, legacyKinds, takeoverAvailable) {
+    const lines = describeInputLimits(this.t, state, legacyKinds, takeoverAvailable);
+    this.$('btn-input-limits').hidden = !lines.length;
+    this.$('input-limits-description').textContent = lines.join('\n\n');
+    if (!lines.length && this.$('dlg-input-limits').open) this.$('dlg-input-limits').close();
+  }
+
+  clearTransientToasts() {
+    for (const text of this.toasts.keys()) this.dropToast(text);
   }
 
   setPlaceholder(visible, key = 'placeholder.waiting') {
@@ -756,6 +824,12 @@ export class UI {
 
   // A server `note`: why the last input was not delivered, or why a copy on the Mac is not offered.
   note(m) {
+    if (['pointer', 'wheel', 'key', 'text'].includes(m.kind) &&
+        (m.why === 'background_focus_changed' || m.why === 'background_profile_off')) {
+      this.toast(this.t(m.why === 'background_focus_changed' ? 'input.notice_focus' : 'input.notice_profile',
+        { types: this.t('input.' + m.kind) }));
+      return;
+    }
     const own = `note.${m.kind}_${m.why}`; // a reason that reads differently for this kind (clip + rate)
     if (Object.hasOwn(STRINGS.en, own)) {
       this.toast(this.t(own));

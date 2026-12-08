@@ -14,6 +14,8 @@ public struct InputSinkStatus: Sendable, Equatable {
     public var drag: Bool
     public var windowMatched: Bool?
     public var windowFollowing: Bool
+    public var backgroundInputOff: [String: NoteReason] = [:]
+    public var takeoverOff: NoteReason?
 
     public init(permitted: Bool, state: InputState, mode: InputMode = .background, hover: Bool = false, drag: Bool = false,
                 windowMatched: Bool? = nil, windowFollowing: Bool = false) {
@@ -70,6 +72,12 @@ public protocol InputSink: AnyObject {
     /// once, on any queue: `nil` when the uploads were on the pasteboard and both events of the
     /// Cmd+V were delivered, the reason otherwise.
     func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void)
+}
+
+/// Notes emitted after dispatch carry the originating input generation across the input and net queues.
+public protocol ScopedInputNotes: AnyObject {
+    var inputEpoch: UInt64 { get }
+    var onScopedNote: ((UInt64, NoteKind, NoteReason) -> Void)? { get set }
 }
 
 extension InputSink {

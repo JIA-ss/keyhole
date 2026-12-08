@@ -17,6 +17,7 @@
   <span id="badge-role" class="badge" hidden></span>
   <span id="badge-codec" class="badge" hidden></span>
   <span id="stats" class="stats"></span>
+  <button id="btn-input-limits" type="button" hidden data-i18n="input.limits">Input status</button>
   <span class="spacer"></span>
   <button id="btn-control" type="button" hidden></button>
   <button id="btn-mode" type="button" hidden data-i18n-title="tip.mode"></button>
@@ -45,6 +46,11 @@
   <p id="placeholder" class="placeholder" data-i18n="placeholder.waiting">Waiting for the first picture…</p>
   <div id="drop-overlay" class="drop-overlay" hidden><span data-i18n="up_drop">Drop files here to send them to the Mac</span></div>
 </main>
+<dialog id="dlg-input-limits" aria-labelledby="input-limits-heading">
+  <h2 id="input-limits-heading" data-i18n="input.limits">Input status</h2>
+  <p id="input-limits-description"></p>
+  <form method="dialog"><button data-i18n="input.close">Close</button></form>
+</dialog>
 <div id="banners" class="banners"></div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
 <dialog id="dlg-windows">

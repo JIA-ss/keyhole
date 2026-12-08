@@ -92,6 +92,12 @@ export KEYHOLE_STATE_DIR="$HOME/Library/Application Support/Keyhole-Telegram"
 
 服务的空闲会话默认 10 分钟过期，心跳和提醒都不会延长登录时间。需要更长后台监听时，可以按实例设置已有的 `--idle-timeout-min`，例如 `--idle-timeout-min 480`。这样会同时延长该实例闲置控制会话的有效期。`--session-hours` 仍限制绝对有效期。
 
+## 打开窗口时看到输入限制
+
+按 F10 打开工具栏。有输入限制时，「输入状态」会列出受影响的是点击、滚动、按键还是文字。Mac 服务观测到前台应用切换后暂停的后台输入，可以通过重启这个应用对应的 Keyhole 服务恢复。由目标配置关闭的输入需要在 Mac 上修改对应配置。接管时一次未能确认目标在前台，可以等 Mac 空闲后再操作。真实的还原失败会停用这一轮服务的接管。
+
+旧版 Mac 服务只报告通用原因。新版页面会把这类历史提示放进「输入状态」。打开或从托盘恢复窗口时，不会把旧提示显示成刚发生的一次操作。
+
 ## 构建与测试
 
 需要 Windows x64、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。运行时需要 Microsoft Edge WebView2 Runtime。

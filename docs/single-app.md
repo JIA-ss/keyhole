@@ -23,6 +23,10 @@ Keyhole 的发布单位是一个 Mac 应用。Mac 为每个目标运行一个服
 
 ## 与 OpenUU v0.9.3 对照
 
+macOS 的 Dock 可登记一张全屏窗口。独立子窗和接管模式会在这种情况下查询系统鼠标实际命中的窗口编号，并核对目标进程和窗口。即使能看到被其他应用完全盖住的独立预览，也只有命中目标的点击才能送达。[Apple 鼠标命中规则](https://developer.apple.com/documentation/appkit/nswindow/windownumber(at:belowwindowwithwindownumber:))
+
+若刚打开就看到旧版「干扰了 Mac」提示，可从 F10 工具栏查看「输入状态」。新版服务分别报告目标配置、前台切换保护和接管失败。运行期保护属于 Mac 上该应用的服务实例。[输入限制与恢复](../platform/windows/README.md#打开窗口时看到输入限制)
+
 对照对象是 OpenUU 已发布的单应用模式。表中「已有」指 Keyhole 原有能力，「新增」指本次改动。「待补」列出会影响同一使用场景的具体差异。[OpenUU v0.9.3 单应用清单](https://github.com/onekb/OpenUU/blob/v0.9.3/README.md#single-app-window-mode)
 
 | 场景 | Keyhole 的行为 | 与 OpenUU 的差异 |
