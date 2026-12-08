@@ -493,6 +493,55 @@ test('IME composition commits exactly once; paste travels as text', opts, async 
   await page.close();
 });
 
+test('IME preedit follows the picture across resize, stays inside the viewport and commits once', opts, async () => {
+  const page = await newPage({ width: 1000, height: 750 });
+  try {
+    const c = await open(page);
+    await showJpeg(page, c, { w: 800, h: 530, k: 1 });
+    const before = await rectOf(page);
+    const nx = .62, ny = .55;
+    await page.click(before.left + before.width * nx, before.top + before.height * ny);
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 400, deviceScaleFactor: 1.25, mobile: false });
+    await page.waitFor('document.getElementById("screen").getBoundingClientRect().width < 500');
+    c.messages.length = 0;
+    await page.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 });
+    const picture = await rectOf(page), field = await rectOf(page, 'ime');
+    near(field.left, picture.left + picture.width * nx, 1);
+    near(field.top, picture.top + picture.height * ny, 1);
+    await page.send('Input.insertText', { text: '中' });
+    await c.waitFor(m => m.t === 'text', { includePast: true });
+    assert.deepEqual(input(c), [{ t: 'text', s: '中' }]);
+
+    await page.click(picture.left + picture.width - 1, picture.top + picture.height - 1);
+    c.messages.length = 0;
+    const long = 'chang'.repeat(32);
+    await page.send('Input.imeSetComposition', { text: long, selectionStart: long.length, selectionEnd: long.length });
+    const longField = await rectOf(page, 'ime'), viewport = await rectOf(page, 'viewport');
+    assert.ok(longField.left >= viewport.left - 1 && longField.left + longField.width <= viewport.left + viewport.width + 1);
+    assert.ok(longField.top >= viewport.top - 1 && longField.top + longField.height <= viewport.top + viewport.height + 1);
+    assert.deepEqual(await page.eval('[(document.getElementById("viewport")).scrollLeft, (document.getElementById("viewport")).scrollTop]'), [0, 0]);
+    assert.deepEqual(input(c), []);
+
+    // Manual 1:1 zoom can scroll past the clicked point. Keep the local field visible
+    // without scrolling the picture back, and restore its anchor when the user scrolls back.
+    await page.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+    await page.eval('document.getElementById("btn-actual").click()');
+    const actual = await rectOf(page);
+    await page.click(actual.left + 100, actual.top + 74);
+    await page.eval('document.getElementById("viewport").scrollTo(250, 120)');
+    await page.waitFor('Math.abs(document.getElementById("ime").getBoundingClientRect().left - document.getElementById("viewport").getBoundingClientRect().left) < 1');
+    await page.send('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 });
+    const scroll = () => page.eval('[(document.getElementById("viewport")).scrollLeft, (document.getElementById("viewport")).scrollTop]');
+    assert.deepEqual(await scroll(), [250, 120]);
+    near((await rectOf(page, 'ime')).top, viewport.top, 1);
+    await page.eval('document.getElementById("viewport").scrollTo(0, 0)');
+    await page.waitFor(`Math.abs(document.getElementById("ime").getBoundingClientRect().left - ${actual.left + 100}) < 1`);
+    near((await rectOf(page, 'ime')).top, actual.top + 74, 1);
+  } finally {
+    await page.close();
+  }
+});
+
 test('view-only server and watching clients send no input; take control asks first', opts, async () => {
   const page = await newPage();
   let c = await open(page, { hello: { caps: { input: false } }, state: { input: 'view_only', controller: false } });

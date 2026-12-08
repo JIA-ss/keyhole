@@ -21,6 +21,7 @@ import uuid
 
 from PIL import Image
 import win32con
+import win32file
 import win32gui
 
 from borderless import Page, REPO, available_port_pair, stop, target_socket, until, window
@@ -90,15 +91,17 @@ def open_profile(executable, profile, env):
     subprocess.run([executable, "--profile", profile["id"]], env=env, check=True, timeout=10)
 
 
-def verify_attention(hwnd_a, hwnd_b, origin_b, page_b):
+def has_tray(hwnd):
     class Identifier(ctypes.Structure):
         _fields_ = [("size", wintypes.DWORD), ("window", wintypes.HWND), ("icon_id", wintypes.UINT),
                     ("guid", ctypes.c_byte * 16)]
 
-    def has_tray(hwnd):
-        identifier = Identifier(ctypes.sizeof(Identifier), hwnd, 1)
-        rect = wintypes.RECT()
-        return ctypes.windll.shell32.Shell_NotifyIconGetRect(ctypes.byref(identifier), ctypes.byref(rect)) >= 0
+    identifier = Identifier(ctypes.sizeof(Identifier), hwnd, 1)
+    rect = wintypes.RECT()
+    return ctypes.windll.shell32.Shell_NotifyIconGetRect(ctypes.byref(identifier), ctypes.byref(rect)) >= 0
+
+
+def verify_attention(hwnd_a, hwnd_b, origin_b, page_b):
 
     # A has a permanent tray entry; B uses close-to-disconnect and creates its
     # first entry only when the background app actually has new activity.
@@ -128,7 +131,66 @@ def verify_attention(hwnd_a, hwnd_b, origin_b, page_b):
     print("attention: B created its tray while minimized; notification activation resumed B; closing B removed only its entry")
 
 
-def run(executable, root, attention=False):
+def verify_preferences(manager, config_file, profile, hwnd, page, reopen):
+    def save(fit, tray, *, address=None, expect_error=False):
+        name = json.dumps("编辑 " + profile["name"])
+        manager.evaluate(f"document.querySelector('button[aria-label=' + JSON.stringify({name}) + ']').click()")
+        assert manager.evaluate("document.getElementById('editor').open")
+        manager.evaluate("document.getElementById('fit-window').checked=" + json.dumps(fit) +
+                         ";document.getElementById('close-to-tray').checked=" + json.dumps(tray))
+        if address is not None:
+            manager.evaluate("document.getElementById('address').value=" + json.dumps(address))
+        manager.evaluate("document.getElementById('save').click()")
+        if expect_error:
+            until(lambda: manager.evaluate("!document.getElementById('editor-error').hidden"),
+                  "save failure shown in editor")
+            manager.evaluate("new Promise(resolve => { document.getElementById('editor').addEventListener("
+                             "'close', () => resolve(true), {once:true}); document.getElementById('cancel-edit').click(); })")
+        else:
+            until(lambda: manager.evaluate("!document.getElementById('editor').open"), "saved preferences")
+        stored = next(p for p in json.loads(config_file.read_text(encoding="utf-8"))["profiles"]
+                      if p["id"] == profile["id"])
+        return stored
+
+    until(lambda: has_tray(hwnd), "initial permanent tray icon")
+    assert abs(page.evaluate("innerWidth / innerHeight") - 1.6) > 0.02
+    saved = save(True, False)
+    assert saved["fit_window"] and not saved["close_to_tray"]
+    assert win32gui.IsWindow(hwnd), "Saving local preferences destroyed the window"
+    until(lambda: not has_tray(hwnd), "permanent icon removed")
+    until(lambda: abs(page.evaluate("innerWidth / innerHeight") - 1.6) < 0.01,
+          "existing window immediately fitted to the 1280×800 frame")
+
+    # Deny replacement of the isolated fixture settings to exercise the commit failure path.
+    lock = win32file.CreateFile(str(config_file), win32con.GENERIC_READ, win32con.FILE_SHARE_READ,
+                                None, win32con.OPEN_EXISTING, win32con.FILE_ATTRIBUTE_NORMAL, 0)
+    try:
+        saved = save(False, True, expect_error=True)
+        assert saved["fit_window"] and not saved["close_to_tray"]
+        assert win32gui.IsWindow(hwnd) and not has_tray(hwnd)
+    finally:
+        lock.Close()
+
+    saved = save(False, True)
+    assert not saved["fit_window"] and saved["close_to_tray"], "Retry did not persist the new tray preference"
+    assert win32gui.IsWindow(hwnd), "Retry closed the original window"
+    until(lambda: has_tray(hwnd), "new permanent icon registered")
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    until(lambda: not win32gui.IsWindowVisible(hwnd), "window hidden using updated preference")
+    save(False, False)
+    assert has_tray(hwnd), "Hidden window lost its shell recovery entry"
+    before_resume = drawn(page)
+    reopen()
+    until(lambda: win32gui.IsWindowVisible(hwnd) and not has_tray(hwnd), "window restored and temporary icon removed")
+    until(lambda: drawn(page) > before_resume, "same WebView resumed decoding")
+    assert win32gui.IsWindow(hwnd)
+    print("preferences: window survived edits, write failure and hidden tray policy change")
+    # A different path on the same origin must still use the full close/reconfigure path.
+    saved = save(False, False, address=profile["url"] + "login")
+    assert saved["url"].endswith("/login") and not win32gui.IsWindow(hwnd)
+
+
+def run(executable, root, attention=False, preferences=False):
     exe = shutil.copy(executable, root)
     local, roaming = root / "Local", root / "Roaming"
     env = dict(os.environ, APPDATA=str(roaming), LOCALAPPDATA=str(local),
@@ -155,6 +217,21 @@ def run(executable, root, attention=False):
         win32gui.SetWindowPos(hwnd_a, 0, 10, 25, 400, 300, flags)
         win32gui.SetWindowPos(hwnd_b, 0, 430, 25, 400, 300, flags)
         page_b = login(local, b, origin_b, pass_b, resources)
+        if preferences:
+            b_frames = drawn(page_b)
+            socket = until(lambda: target_socket(local / "KeyholeClient/ManagerWebView2",
+                                                 "http://khmanager.localhost"), "manager WebView")
+            resources.callback(socket.close)
+            manager = Page(socket)
+            until(lambda: manager.evaluate("document.querySelector('button[aria-label^=\"编辑 \"]') !== null"),
+                  "manager app rows ready")
+            verify_preferences(manager, config / "profiles.json", a, hwnd_a, page_a,
+                               lambda: open_profile(exe, a, env))
+            until(lambda: drawn(page_b) > b_frames, "B still playing during edits to A")
+            for origin in (origin_a, origin_b):
+                assert report(origin)["wsConnections"] == 1 and report(origin)["logins"]["ok"] == 1
+            print("preferences: both streams kept one login and one WebSocket; an address edit closed only A")
+            return
         b_offset = len(report(origin_b)["events"])
         a_frames, b_frames = drawn(page_a), drawn(page_b)
         until(lambda: drawn(page_a) > a_frames and drawn(page_b) > b_frames, "both visible streams drawing")
@@ -197,9 +274,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--attention", action="store_true", help="exercise real per-app shell notifications")
+    parser.add_argument("--preferences", action="store_true", help="exercise live edits and disk failure")
     args = parser.parse_args()
     test_root = Path(tempfile.mkdtemp(prefix="keyhole-multi-pause-"))
     try:
-        run(args.executable.resolve(strict=True), test_root, args.attention)
+        run(args.executable.resolve(strict=True), test_root, args.attention, args.preferences)
     finally:
         until(lambda: shutil.rmtree(test_root) is None, "WebView2 releasing the temporary test directory")

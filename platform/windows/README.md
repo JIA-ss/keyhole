@@ -14,6 +14,10 @@
 
 新建的连接默认有独立的应用托盘图标。关掉远端窗口会隐藏到托盘并暂停该窗口的视频，点击图标即可恢复。并排显示的其他应用继续推流。右键应用图标可以断开该连接。关闭管理页后可以从 Keyhole 总托盘重新打开，退出整个客户端请使用总托盘的「退出 Keyhole」。现有连接继续使用各自保存的关闭行为，可在「编辑」中更改。
 
+每个应用会记住普通窗口的位置和大小。最大化后退出，再打开时会恢复最大化状态；点击还原会回到原来的位置。在连接管理页只改「窗口跟随画面比例」或关闭到托盘的偏好，可以直接保存并继续使用当前会话。
+
+用中文输入法时，本地预编辑框跟随你上次点击的画面位置。调整窗口大小或在 1:1 模式下滚动后，正在输入的文字仍会留在可见区域；选定文字后才发送到 Mac。
+
 旧版 Mac 服务未提供图标时使用默认图标。升级旧 Windows 客户端时，会将原有服务地址和窗口偏好导入为第一条连接；首次连接需要重新登录。
 
 ## 一台 Mac 提供多个应用
@@ -68,4 +72,4 @@ cargo build --release --locked --manifest-path platform/windows/Cargo.toml
 
 产物为 `platform/windows/target/release/KeyholeClient.exe`。窗口和 WebView 由 Tao、Wry 承载，网页端的解码、按键和输入法逻辑与浏览器版本共用。Windows DPAPI、ShellLink 和 WebView2 扩展在本目录实现。macOS 主机服务位于仓库根目录的 Swift Package 中。
 
-Windows 图形集成测试在 `tools/verify/` 中，使用真实 EXE、独立的临时配置和合成画面。`borderless.py` 验证拖动把手、等比显示和 F10/F11。`multi_window_pause.py <exe> --attention` 验证双窗口各自暂停、恢复和托盘提醒。`login.py` 验证凭据提交、失败处理与证书错误。运行所需的 Python 包见各脚本开头。
+Windows 图形集成测试在 `tools/verify/` 中，使用真实 EXE、独立的临时配置和合成画面。`borderless.py` 验证拖动把手、等比显示和 F10/F11。`window_placement.py <exe>` 验证最大化、全屏、隐藏和显示器移除后的窗口恢复。`multi_window_pause.py <exe> --attention` 验证双窗口各自暂停、恢复和托盘提醒，使用 `--preferences` 可验证编辑窗口偏好时连接继续播放。`login.py` 验证凭据提交、失败处理与证书错误。运行所需的 Python 包见各脚本开头。

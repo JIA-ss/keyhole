@@ -254,7 +254,9 @@ export class InputController {
     this.composing = false;
     this.swallowNextInput = false;
     this.committed = '';
-    this.lastClick = { x: 0, y: 0 };
+    // Remote points relative to the stream's geometry anchor; independent of client DPI and zoom.
+    this.stage = { ox: 0, oy: 0, w: 1, h: 1 };
+    this.imeAnchor = null;
     this.lastUA = -Infinity;
     this.listeners = [];
   }
@@ -278,6 +280,7 @@ export class InputController {
   // The connection went away: the server has released everything on its side.
   connectionLost() {
     this.dropLocalState();
+    this.imeAnchor = null;
     this.out.clear();
     this.dirty = false;
   }
@@ -300,6 +303,7 @@ export class InputController {
       on(c, type, (e) => e.preventDefault());
     }
     on(c, 'wheel', (e) => this.onWheel(e), { passive: false });
+    on(this.surface, 'scroll', () => this.positionIme(), { passive: true });
 
     on(i, 'keydown', (e) => this.onKeyDown(e));
     on(i, 'keyup', (e) => this.onKeyUp(e));
@@ -388,6 +392,26 @@ export class InputController {
     return normalize(ev.clientX, ev.clientY, this.canvas.getBoundingClientRect());
   }
 
+  layoutChanged(stage) {
+    this.stage = stage;
+    if (this.composing) this.sizeIme();
+    else this.positionIme();
+  }
+
+  positionIme() {
+    const surface = this.surface.getBoundingClientRect();
+    const canvas = this.canvas.getBoundingClientRect();
+    const field = this.ime.getBoundingClientRect();
+    const stage = this.stage;
+    const nx = this.imeAnchor ? (this.imeAnchor.x - stage.ox) / stage.w : 0;
+    const ny = this.imeAnchor ? (this.imeAnchor.y - stage.oy) / stage.h : 0;
+    const x = canvas.left - surface.left + nx * canvas.width;
+    const y = canvas.top - surface.top + ny * canvas.height;
+    // Clamp to the visible scrollport before converting to the absolute textarea's content coordinates.
+    this.ime.style.left = `${this.surface.scrollLeft + Math.max(0, Math.min(x, this.surface.clientWidth - field.width))}px`;
+    this.ime.style.top = `${this.surface.scrollTop + Math.max(0, Math.min(y, this.surface.clientHeight - field.height))}px`;
+  }
+
   // ---- pointer ----
 
   onPointerDown(ev) {
@@ -408,12 +432,11 @@ export class InputController {
     const mods = pointerMods(ev, this.isMac);
     this.grab = { pointerId: ev.pointerId, button: ev.button, mask: ev.button === 0 ? 1 : 2, x: nx, y: ny, n, mods };
     this.pendingMove = null;
-    const s = this.surface.getBoundingClientRect();
-    this.lastClick = { x: ev.clientX - s.left + this.surface.scrollLeft, y: ev.clientY - s.top + this.surface.scrollTop };
+    const stage = this.stage;
+    this.imeAnchor = { x: stage.ox + nx * stage.w, y: stage.oy + ny * stage.h };
     if (!this.composing) {
       // Parked at the click already, so an IME opens its candidate window near it.
-      this.ime.style.left = `${this.lastClick.x}px`;
-      this.ime.style.top = `${this.lastClick.y}px`;
+      this.positionIme();
     }
     try {
       this.canvas.setPointerCapture(ev.pointerId);
@@ -543,16 +566,14 @@ export class InputController {
 
   onCompositionStart() {
     this.composing = true;
-    // Shown at the last click so the user sees the uncommitted string; not moved while composing.
-    this.ime.style.left = `${this.lastClick.x}px`;
-    this.ime.style.top = `${this.lastClick.y}px`;
     this.ime.classList.add('composing');
     this.sizeIme();
   }
   sizeIme() {
     if (!this.composing) return;
     this.ime.style.width = '2em';
-    this.ime.style.width = `${Math.max(32, this.ime.scrollWidth + 8)}px`;
+    this.ime.style.width = `${Math.min(this.surface.clientWidth, Math.max(32, this.ime.scrollWidth + 8))}px`;
+    this.positionIme();
   }
   onCompositionEnd(ev) {
     this.composing = false;
@@ -567,6 +588,7 @@ export class InputController {
     }, 0);
     this.ime.classList.remove('composing');
     this.ime.style.width = '';
+    this.positionIme();
   }
   onInput(ev) {
     if (ev.isComposing || this.composing) return;

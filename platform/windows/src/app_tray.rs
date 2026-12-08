@@ -391,6 +391,10 @@ impl AppTray {
         self.hook.update(false, false, true)
     }
 
+    pub fn has_attention(&self) -> bool {
+        self.attention.unread
+    }
+
     pub fn advance(&mut self, now: Instant) -> Result<()> {
         if let Some(badge) = self.attention.step(now) {
             self.hook.update(badge, false, false)?;

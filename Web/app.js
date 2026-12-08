@@ -401,10 +401,11 @@ class App {
   applyLayout(r) {
     if (!r) return;
     this.viewport.classList.toggle('scroll', this.layout.manual); // scrollbars only for a user-chosen scale
-    const sig = `${r.left},${r.top},${r.width},${r.height}`;
+    const sig = `${r.left},${r.top},${r.width},${r.height},${this.layout.geom.g},${this.layout.vw},${this.layout.vh}`;
     if (sig === this.rectSig) return;
     this.rectSig = sig;
     applyRect(this.canvas, r);
+    this.input.layoutChanged(this.layout.geom);
   }
 
   // A frame was drawn: the layout follows the geometry of exactly that frame.

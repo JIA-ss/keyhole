@@ -182,6 +182,9 @@
       }
     }
     function scheduleFit() { clearTimeout(timer); timer = setTimeout(fit, 120); }
+    function requestFit() { previous = ''; scheduleFit(); }
+    addEventListener('keyhole-refit', requestFit);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) requestFit(); });
     new ResizeObserver(() => {
       // Hiding the toolbar changes the viewport without a browser resize event.
       const app = window.__keyhole?.app;

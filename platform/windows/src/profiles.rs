@@ -28,6 +28,10 @@ pub struct Placement {
     pub width: u32,
     pub height: u32,
     pub maximized: bool,
+    /// New records round-trip the native restore rectangle in workspace coordinates.
+    /// Older records use an outer screen origin and a client-area size.
+    #[serde(default)]
+    pub workspace_bounds: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,7 +123,7 @@ fn read_optional(file: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn normalized_url(text: &str) -> Result<Url> {
+pub(crate) fn normalized_url(text: &str) -> Result<Url> {
     let text = text.trim();
     ensure!(!text.is_empty(), "请填写服务地址");
     ensure!(

@@ -4,6 +4,7 @@ mod app_tray;
 mod icons;
 mod instance;
 mod manager;
+mod placement;
 mod profiles;
 mod remote;
 
@@ -51,6 +52,8 @@ struct Connection {
     window: Window,
     view_visible: bool,
     profile: Profile,
+    last_maximized: bool,
+    before_fullscreen: Option<Placement>,
     generation: u64,
     closing: Option<Instant>,
     after_close: Option<Event>,
@@ -86,9 +89,41 @@ impl Connection {
     }
 
     fn hide_to_tray(&mut self) -> Result<()> {
+        self.update_maximized();
         self.set_view_visible(false)?;
         self.window.set_visible(false);
         Ok(())
+    }
+
+    fn update_maximized(&mut self) {
+        if self.window.fullscreen().is_none()
+            && !self.window.is_minimized()
+            && self.window.is_visible()
+        {
+            self.last_maximized = placement::is_maximized(&self.window);
+        }
+    }
+
+    fn saved_placement(&self) -> Option<Placement> {
+        if self.window.fullscreen().is_some() {
+            self.before_fullscreen.clone()
+        } else {
+            placement::capture(&self.window, self.last_maximized)
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if self.window.fullscreen().is_some() {
+            self.window.set_fullscreen(None);
+            if let Some(saved) = self.before_fullscreen.take() {
+                placement::restore(&self.window, &saved);
+            }
+        } else {
+            self.update_maximized();
+            self.before_fullscreen = self.saved_placement();
+            self.window
+                .set_fullscreen(Some(Fullscreen::Borderless(self.window.current_monitor())));
+        }
     }
 }
 
@@ -247,7 +282,7 @@ impl App {
             .with_decorations(!p.borderless)
             .with_window_icon(icons::window_icon(Some(&p)))
             .with_inner_size(LogicalSize::new(1080., 720.));
-        if let Some(s) = &p.window {
+        if let Some(s) = p.window.as_ref().filter(|s| !s.workspace_bounds) {
             let visible = target.available_monitors().any(|m| {
                 let pos = m.position();
                 let size = m.size();
@@ -282,6 +317,11 @@ impl App {
             None
         };
         activate(&window, &web);
+        if let Some(s) = p.window.as_ref().filter(|s| s.workspace_bounds) {
+            // Apply the restore state after Tao has finished its initial visibility transition.
+            placement::restore(&window, s);
+        }
+        let last_maximized = placement::is_maximized(&window);
         self.connections.insert(
             id.to_owned(),
             Connection {
@@ -290,6 +330,8 @@ impl App {
                 window,
                 view_visible: true,
                 profile: p,
+                last_maximized,
+                before_fullscreen: None,
                 closing: None,
                 after_close: None,
                 forget_session: false,
@@ -305,21 +347,8 @@ impl App {
         };
         ensure!(c.closing.is_none(), "窗口正在关闭。");
         if let Some(saved) = self.store.profiles.iter_mut().find(|p| p.id == id) {
-            if !c.window.is_minimized() && c.window.fullscreen().is_none() {
-                if !c.window.is_maximized() {
-                    if let Ok(pos) = c.window.outer_position() {
-                        let size = c.window.inner_size();
-                        saved.window = Some(Placement {
-                            x: pos.x,
-                            y: pos.y,
-                            width: size.width,
-                            height: size.height,
-                            maximized: false,
-                        });
-                    }
-                } else if let Some(s) = &mut saved.window {
-                    s.maximized = true;
-                }
+            if let Some(latest) = c.saved_placement() {
+                saved.window = Some(latest);
             }
         }
         c.closing = Some(Instant::now() + Duration::from_secs(8));
@@ -419,8 +448,28 @@ impl App {
                 !self.cleaning.contains_key(id),
                 "正在清理连接，请稍后再试。"
             );
-            if self.connections.contains_key(id) {
-                return self.close(id, Some(Event::Manager(action)));
+            if let Some(c) = self.connections.get(id) {
+                ensure!(c.closing.is_none(), "窗口正在关闭。");
+                let keep_open = match &action {
+                    Action::Save {
+                        name,
+                        url,
+                        remember_login,
+                        remember_password,
+                        password,
+                        ..
+                    } => {
+                        profiles::normalized_url(url)?.as_str() == c.profile.url
+                            && name.trim() == c.profile.name
+                            && *remember_login == c.profile.remember_login
+                            && *remember_password == c.profile.remember_password
+                            && password.as_deref().is_none_or(str::is_empty)
+                    }
+                    _ => false,
+                };
+                if !keep_open {
+                    return self.close(id, Some(Event::Manager(action)));
+                }
             }
         }
         let completed = match &action {
@@ -449,6 +498,16 @@ impl App {
                 close_to_tray,
             } => {
                 let old = id.as_deref().and_then(|k| self.profile(k).ok()).cloned();
+                let live = id.as_deref().and_then(|key| self.connections.get_mut(key));
+                // Prepare the shell entry first. A failed disk commit drops this temporary entry
+                // without changing the live connection's settings, geometry or visibility.
+                let new_tray =
+                    match &live {
+                        Some(c) if close_to_tray && c.tray.is_none() => Some(
+                            app_tray::AppTray::new(&c.profile, &c.window, self.proxy.clone())?,
+                        ),
+                        _ => None,
+                    };
                 let saved = self.store.upsert_with_preferences(
                     id.as_deref(),
                     &name,
@@ -459,6 +518,25 @@ impl App {
                     Some(fit_window),
                     Some(close_to_tray),
                 )?;
+                if let Some(c) = live {
+                    if let Some(tray) = new_tray {
+                        c.tray = Some(tray);
+                    } else if !close_to_tray
+                        && c.window.is_visible()
+                        && !c.tray.as_ref().is_some_and(|tray| tray.has_attention())
+                    {
+                        c.tray = None;
+                    }
+                    c.profile.close_to_tray = close_to_tray;
+                    let refit = fit_window && !c.profile.fit_window;
+                    c.profile.fit_window = fit_window;
+                    if refit && c.view_visible {
+                        // A resize or the next document load will retry if Chromium is recovering.
+                        let _ = c
+                            .web
+                            .evaluate_script("window.dispatchEvent(new Event('keyhole-refit'))");
+                    }
+                }
                 if let Some(old) = old {
                     if !profiles::same_origin(&old.url, &self.profile(&saved)?.url) {
                         icons::forget(&old)?;
@@ -534,13 +612,8 @@ impl App {
             }
             Event::Closed(id, generation) => self.closed(&id, generation, false)?,
             Event::Fullscreen(id) => {
-                if let Some(c) = self.connections.get(&id) {
-                    c.window.set_fullscreen(
-                        c.window
-                            .fullscreen()
-                            .is_none()
-                            .then(|| Fullscreen::Borderless(c.window.current_monitor())),
-                    );
+                if let Some(c) = self.connections.get_mut(&id) {
+                    c.toggle_fullscreen();
                 }
             }
             Event::Drag(ref id) | Event::GripDrag(ref id) => {
@@ -558,7 +631,7 @@ impl App {
                     if c.closing.is_none()
                         && local_drag_pressed(&c.window, false)
                         && c.window.fullscreen().is_none()
-                        && !c.window.is_maximized()
+                        && !placement::is_maximized(&c.window)
                     {
                         c.window.drag_resize_window(direction)?;
                     }
@@ -574,7 +647,7 @@ impl App {
                         && c.closing.is_none()
                         && c.profile.fit_window
                         && c.window.fullscreen().is_none()
-                        && !c.window.is_maximized()
+                        && !placement::is_maximized(&c.window)
                         // A resize derived from the old fullscreen or monitor dimensions
                         // may arrive after the native window has already been restored.
                         && now.width.abs_diff(viewport.width) <= 1
@@ -730,6 +803,7 @@ fn run() -> Result<()> {
                 {
                     let visible =
                         c.closing.is_none() && c.window.is_visible() && !c.window.is_minimized();
+                    c.update_maximized();
                     c.set_view_visible(visible)
                 } else {
                     Ok(())

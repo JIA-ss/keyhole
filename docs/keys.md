@@ -78,6 +78,10 @@ A key that went down always gets its up: releases are not subject to these rules
 
 ## Text rules
 
+During IME composition the viewer keeps the preedit text near the last point clicked in the
+remote picture. Resizing the viewer or scrolling in 1:1 mode repositions that text within the
+visible viewport. Keyhole receives no caret coordinates from the remote application.
+
 Removed from text: control characters, line breaks and tabs, U+2028/U+2029, the private-use range
 U+F700 to U+F8FF (AppKit reads those as function keys), lone surrogates. Text that is empty
 afterwards is refused. Long text is typed in pieces of at most 16 UTF-16 units, never splitting a
@@ -88,8 +92,9 @@ character.
 Ctrl+W, Ctrl+T, Ctrl+N, Ctrl+Tab, Alt+F4, Alt+Tab, the Windows key and whatever else the browser or
 the operating system on your side reserves. They act on your computer and never reach the Mac.
 
-## Not tested
+## Verification
 
-Only headless Chrome was driven, with synthetic key and IME events. No real Windows IME, no
-Firefox, no physical non-US keyboard. And no key has ever been delivered to a real application yet:
-see the status table in the README.
+Browser regression tests exercise composition with synthetic IME events. The manual run against
+native WeChat 4.x covered Chinese text in its search field, Backspace and Escape. See the
+[native application measurements](deviations.md#measured-with-a-real-target-wechat-4x-for-macos-qt-after-the-first-release).
+A physical non-US keyboard and the Windows IME candidate popup still need hands-on verification.

@@ -205,6 +205,8 @@ function rig({ enabled = true, caps = {}, isMac = false, geom = 5 } = {}) {
   const ime = new FakeElement();
   ime.ownerWindow = w;
   const surface = new FakeElement({ left: 0, top: 40, width: 1000, height: 600 });
+  surface.clientWidth = 1000;
+  surface.clientHeight = 600;
   const sent = [];
   const hints = [];
   const st = { buffered: 0, geom };
@@ -472,6 +474,21 @@ test('keyboard: when input is off, keys are swallowed locally and nothing is sen
   r.ime.fire('input', { isComposing: false });
   assert.equal(r.ime.value, '');
   assert.deepEqual(r.sent, []);
+});
+
+test('IME: a geometry expansion preserves the clicked remote point; reconnect resets the anchor', () => {
+  const r = rig();
+  r.input.layoutChanged({ ox: 0, oy: 0, w: 800, h: 400 });
+  assert.deepEqual([r.ime.style.left, r.ime.style.top], ['100px', '10px']); // no click yet
+  r.canvas.fire('pointerdown', P({ clientX: 300, clientY: 150 }));
+  r.canvas.fire('pointerup', P({ clientX: 300, clientY: 150, buttons: 0 }));
+  r.canvas.rect.left = 0;
+  r.canvas.rect.width = 1000;
+  r.input.layoutChanged({ ox: -100, oy: 0, w: 1000, h: 400 });
+  assert.deepEqual([r.ime.style.left, r.ime.style.top], ['300px', '110px']);
+  r.input.connectionLost();
+  r.input.layoutChanged({ ox: 0, oy: 0, w: 800, h: 400 });
+  assert.deepEqual([r.ime.style.left, r.ime.style.top], ['0px', '10px']);
 });
 
 test('IME: Chrome event order commits exactly once', () => {
