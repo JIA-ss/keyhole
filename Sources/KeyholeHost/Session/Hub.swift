@@ -1054,8 +1054,13 @@ public final class Hub: FrameSourceDelegate {
             self?.queue.async { [weak self, weak client] in
                 guard let self, let client, client.isActive else { return }
                 client.previewGesturePending = false
-                if let why { self.note(client, kind: .pointer, why: why, now: self.clock.monotonic()) }
-                else { client.wakePreview() }
+                if let why {
+                    self.log.debug("window preview gesture refused", ["why": why])
+                    self.note(client, kind: .pointer, why: why, now: self.clock.monotonic())
+                } else {
+                    self.log.debug("window preview gesture posted")
+                    client.wakePreview()
+                }
             }
         }
     }

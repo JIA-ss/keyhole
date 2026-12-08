@@ -2,7 +2,7 @@
 // absent from the ordinary stream and must still be present in the independent preview.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -31,11 +31,12 @@ test('an obscured standard window has independent pixels and only receives an ex
     const fixture = await startFixture({ executable, frame: [100, 100, 640, 480], lifetime: 70, log: eventLog });
     cleanup.push(() => fixture.stop());
     const secondary = (await fixture.cmd('second covered 200 200 240 120')).second.window;
+    assert.ok(Number.isInteger(secondary), 'fixture must return the native window number');
     const port = await freePort();
     const proxy = await startProxy({ targetPort: port, proto: 'https' });
     cleanup.push(() => proxy.close());
     const server = await startServer({ port, testHooks: false, testPattern: false, target: `pid:${fixture.pid}`,
-      args: ['--behind-proxy', '--allowed-host', `127.0.0.1:${proxy.port}`] });
+      args: ['--behind-proxy', '--allowed-host', `127.0.0.1:${proxy.port}`, '--log-level', 'debug'] });
     cleanup.push(() => server.stop());
     const origin = `https://127.0.0.1:${proxy.port}`;
     const login = await fetch(proxy.origin + '/login', { method: 'POST', redirect: 'manual',
@@ -71,10 +72,11 @@ test('an obscured standard window has independent pixels and only receives an ex
     assert.equal((await child.nextJson('hello')).caps.windowPreview, true);
     const independent = await picture(child);
     assert.ok(countColour(independent, purple) > independent.width * independent.height * 0.65);
-    const g = (await child.nextJson('geom')).g;
+    const latestGeometry = () => frameHeader(child.messages.filter(m => m.binary).at(-1).binary).geomId;
     child.send({ t: 'act', a: 'windowPointer' });
     await child.next(m => m.text && JSON.parse(m.text).t === 'state' && JSON.parse(m.text).previewPointer === true);
     const click = () => {
+      const g = latestGeometry();
       for (const down of [true, false]) child.send({ t: 'b', btn: 0, n: 1, down, g, x: 0.5, y: 0.5, mods: 0 });
     };
     const fixtureEvents = async () => (await readFile(eventLog, 'utf8')).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
@@ -82,18 +84,41 @@ test('an obscured standard window has independent pixels and only receives an ex
     click();
     assert.equal((await child.nextJson('note')).why, 'blocked_window');
     assert.equal((await fixtureEvents()).slice(beforeCovered).filter(e => e.type === 'leftMouseDown').length, 0);
-    await fixture.cmd('second front');
+    const front = await fixture.cmd('second front');
+    assert.equal(front.second.window, secondary);
+    const diagnostic = async () => {
+      const state = await fixture.cmd('preview-status');
+      const after = (await fixtureEvents()).slice(beforeCovered);
+      const text = child.messages.filter(m => m.json).map(m => m.json);
+      const logs = (await Promise.all((await readdir(server.logDir)).map(f => readFile(path.join(server.logDir, f), 'utf8')))).join('\n');
+      return JSON.stringify({
+        main: state.window, secondary, ownerAtCenter: state.ownerAtSecondCenter, active: state.active, key: state.key,
+        remoteState: text.filter(m => m.t === 'state').map(m => [m.session, m.mode, m.previewPointer]),
+        notes: text.filter(m => m.t === 'note').map(m => [m.kind, m.why]),
+        geometries: text.filter(m => m.t === 'geom').map(m => [m.g, m.w, m.h]), drawnGeometry: latestGeometry(),
+        captureClosed: child.closed,
+        hostGestures: [...(logs + '\n' + server.stderr()).matchAll(/window preview gesture (posted|refused)/g)].map(m => m[1]),
+        fixtureEvents: after.filter(e => e.type !== 'mouseMoved').slice(-30).map(e => [e.type, e.window]),
+      });
+    };
+    let ownerAtCenter;
+    for (let tries = 0; tries < 40; tries++) {
+      ownerAtCenter = (await fixture.cmd('preview-status')).ownerAtSecondCenter;
+      if (ownerAtCenter === 'secondary') break;
+      await sleep(100);
+    }
+    if (ownerAtCenter !== 'secondary') assert.fail('secondary window never became topmost at the click point: ' + await diagnostic());
     click();
     const received = async type => {
       for (let tries = 0; tries < 40; tries++) {
         if ((await fixtureEvents()).slice(beforeCovered).some(e => e.type === type && e.window === secondary)) return;
         await sleep(100);
       }
-      assert.fail('fixture secondary window did not receive ' + type);
+      assert.fail('fixture secondary window did not receive ' + type + ': ' + await diagnostic());
     };
     await received('leftMouseDown');
     await received('leftMouseUp');
-    child.send({ t: 'w', g, x: 0.5, y: 0.5, dx: 0, dy: 30, mods: 0 });
+    child.send({ t: 'w', g: latestGeometry(), x: 0.5, y: 0.5, dx: 0, dy: 30, mods: 0 });
     await received('scrollWheel');
     await fixture.cmd('second off');
     await child.next(m => m.close, 5000);

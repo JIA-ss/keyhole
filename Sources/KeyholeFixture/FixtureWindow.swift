@@ -540,6 +540,24 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         return ["window": w.windowNumber, "frame": list(cgRect(w.frame)), "level": w.level.rawValue] as [String: Any]
     }
 
+    private func secondPointOwner() -> String {
+        guard let second, second.isVisible else { return "missing" }
+        let frame = cgRect(second.frame)
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return "unknown" }
+        for row in rows {
+            guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.contains(center),
+                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0, (row[kCGWindowLayer as String] as? Int ?? 0) >= 0 else { continue }
+            let id = row[kCGWindowNumber as String] as? Int
+            if id == second.windowNumber { return "secondary" }
+            if id == window.windowNumber { return "main" }
+            return "other"
+        }
+        return "none"
+    }
+
     /// A control's frame in points from the top-left corner of the window frame.
     private func controlFrame(_ view: NSView?) -> [Double]? {
         guard let view else { return nil }
@@ -626,7 +644,7 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         var redraw = true
 
         switch name {
-        case "ping", "state":
+        case "ping", "state", "preview-status":
             redraw = false
         case "move":
             if let x = number(parts, 1), let y = number(parts, 2) {
@@ -806,6 +824,7 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         log.write("command", ["cmd": parts.joined(separator: " "), "ok": error == nil])
         var reply = state()
+        if name == "preview-status" { reply["ownerAtSecondCenter"] = secondPointOwner() }
         reply["cmd"] = name
         reply["id"] = commandCount
         reply["ok"] = error == nil
