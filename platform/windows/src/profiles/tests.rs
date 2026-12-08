@@ -90,6 +90,32 @@ fn profiles_own_data_and_cold_start_cleans_only_ephemeral_or_dangling_data() -> 
 }
 
 #[test]
+fn snooze_is_durable_per_profile_and_failed_resume_keeps_its_deadline() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut store = load(root.path())?;
+    let a = store.upsert(None, "WeChat", "one.example", false, None, false)?;
+    store.upsert(None, "Claude", "two.example", false, None, false)?;
+    let deadline = unix_seconds() + 3600;
+    store.set_snoozed_until(&a, Some(deadline))?;
+    let mut store = load(root.path())?;
+    assert_eq!(store.profiles[0].snoozed_until, Some(deadline));
+    assert_eq!(store.profiles[1].snoozed_until, None);
+    let old = store.config_dir.clone();
+    store.config_dir = old.join("profiles.json"); // A file cannot host a child config file.
+    assert!(store.set_snoozed_until(&a, None).is_err());
+    assert_eq!(store.profiles[0].snoozed_until, Some(deadline));
+    store.config_dir = old;
+    store.upsert(Some(&a), "Renamed", "one.example", true, None, false)?;
+    assert_eq!(load(root.path())?.profiles[0].snoozed_until, Some(deadline));
+    store.set_snoozed_until(&a, None)?;
+    assert!(load(root.path())?
+        .profiles
+        .iter()
+        .all(|p| p.snoozed_until.is_none()));
+    Ok(())
+}
+
+#[test]
 fn refuses_unsafe_generation_ids_without_deleting_any_data() -> Result<()> {
     let root = TempDir::new()?;
     let mut store = load(root.path())?;

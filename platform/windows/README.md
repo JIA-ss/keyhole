@@ -6,7 +6,9 @@
 
 1. 启动 `KeyholeClient.exe`，点击「添加应用」。填写名称和 Keyhole 服务的 HTTPS 地址。只填域名会自动补上 HTTPS。
 2. 点击「打开」。登录后，窗口和应用列表会显示 Mac 上该应用的原图标。同一个连接再次打开时会激活已有窗口。
-3. 需要一键打开时，在应用列表点击「桌面快捷方式」。快捷方式保存连接 ID，可以在客户端运行中或关闭时直接打开对应的应用。创建前请将 exe 放在打算长期使用的位置。
+3. 点击该连接的「加入开始菜单」。以后按 Win 键搜索连接名称（例如“微信”），或在开始菜单的「所有应用 → Keyhole」里打开它。喜欢桌面入口时，也可点「桌面快捷方式」。两个入口可以同时使用，均只携带连接 ID。应用已经打开时，会激活原有窗口。
+
+如果电脑上也装了同名应用，可以把连接命名为「微信（Mac）」，在开始菜单里就能直接区分。修改连接名称后，客户端会同步更新自己创建的入口。
 
 「保留此连接的登录状态」会保留当前服务的会话 Cookie；服务端的过期和撤销规则仍生效。「记住 Keyhole 服务密码」是单独的选项，仅支持 HTTPS。密码使用当前 Windows 用户的 DPAPI 加密，并绑定连接 ID 和服务来源。打开连接遇到登录页时客户端尝试登录一次；密码失效可以手动登录或在「编辑」里替换。这里填写的是 Keyhole 服务密码。
 
@@ -50,6 +52,8 @@ cp -p .build/release/keyhole "$KEYHOLE_STATE_DIR/bin/keyhole"
 
 在希望发提醒的 Mac 实例启动参数里加上 `--notify-badges`，并允许该实例使用 macOS 辅助功能。只要 Windows 保持登录和连接，即使窗口已隐藏、视频已暂停，Mac 也会检查目标应用的 Dock 角标。当未读数增加或从无标记变成有标记时，Windows 显示该应用名和「有新动态」，对应托盘图标短暂闪烁，随后保留红点。打开窗口会清除本地提醒。横幅的展示遵循 Windows 通知设置。
 
+右键某个应用的托盘图标，选择「静音提醒 1 小时」。这段时间内，该应用的后台新动态只留静态红点，Windows 不弹系统通知，图标也不闪。其他应用继续正常提醒。可以从同一菜单提前恢复，重启客户端仍按原定时间到期。恢复时不补发静音期间的通知。
+
 该提醒只有一个事件，不包含发送者、消息正文或未读数量。只弹 macOS 系统横幅、从不改变 Dock 角标的应用，需要通过应用自己的通知钩子触发同一事件。在钩子中设置与服务一致的 `KEYHOLE_STATE_DIR`，运行 `keyhole notify` 即可。首次连接只记录当前角标，断线期间的事件不会补发。
 
 要先验证托盘链路，可在 Windows 登录后把 Telegram 窗口藏到托盘，然后在 Mac 的另一个终端运行下面的命令。成功后应只有 Telegram 的图标闪烁，点击提醒会恢复该窗口。
@@ -73,3 +77,5 @@ cargo build --release --locked --manifest-path platform/windows/Cargo.toml
 产物为 `platform/windows/target/release/KeyholeClient.exe`。窗口和 WebView 由 Tao、Wry 承载，网页端的解码、按键和输入法逻辑与浏览器版本共用。Windows DPAPI、ShellLink 和 WebView2 扩展在本目录实现。macOS 主机服务位于仓库根目录的 Swift Package 中。
 
 Windows 图形集成测试在 `tools/verify/` 中，使用真实 EXE、独立的临时配置和合成画面。`borderless.py` 验证拖动把手、等比显示和 F10/F11。`window_placement.py <exe>` 验证最大化、全屏、隐藏和显示器移除后的窗口恢复。`multi_window_pause.py <exe> --attention` 验证双窗口各自暂停、恢复和托盘提醒，使用 `--preferences` 可验证编辑窗口偏好时连接继续播放。`login.py` 验证凭据提交、失败处理与证书错误。运行所需的 Python 包见各脚本开头。
+
+`start_menu.py` 在临时目录生成应用快捷方式，并由 Windows Shell 验证首次启动和再次唤回窗口。`snooze.py` 验证两个应用的提醒独立，以及手动恢复、重启和到期恢复。

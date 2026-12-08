@@ -198,7 +198,7 @@ test('transfer: server vectors parse to the documented values', () => {
 // same block (TransferWireTests.testTheVectorsAreTheSpecificationsBlock).
 test('transfer: the vectors are the specification\'s block, both ways', () => {
   const spec = readFileSync(new URL('../docs/transfer.md', import.meta.url), 'utf8');
-  const block = spec.slice(spec.indexOf('### T4.5 Wire vectors')).split('\n').slice(0, 20);
+  const block = spec.slice(spec.indexOf('### T4.5 Wire vectors')).split(/\r?\n/).slice(0, 20);
   const client = block.filter((l) => l.startsWith('C->S  ')).map((l) => l.slice(6));
   const server = block.filter((l) => l.startsWith('S->C  ')).map((l) => l.slice(6));
   assert.equal(client.length, 2);

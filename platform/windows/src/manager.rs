@@ -21,6 +21,9 @@ pub enum Action {
     Shortcut {
         id: String,
     },
+    StartMenu {
+        id: String,
+    },
     Delete {
         id: String,
     },

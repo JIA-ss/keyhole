@@ -1,4 +1,8 @@
-use crate::{icons, profiles::Profile, Event};
+use crate::{
+    icons,
+    profiles::{unix_seconds, Profile},
+    Event,
+};
 use anyhow::{ensure, Context, Result};
 use std::{
     cell::{Cell, RefCell},
@@ -16,6 +20,14 @@ const ICON_ID: u32 = 1; // The shell identity is (remote window HWND, ICON_ID).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const BLINK_INTERVAL: Duration = Duration::from_millis(480);
 const BALLOON_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(super) fn snooze_menu_action(muted: bool) -> (&'static str, &'static str) {
+    if muted {
+        ("resume-alerts", "恢复提醒")
+    } else {
+        ("snooze", "静音提醒 1 小时")
+    }
+}
 
 struct Icon(HICON);
 
@@ -95,7 +107,18 @@ struct Attention {
 }
 
 impl Attention {
-    fn start(&mut self, now: Instant) -> Option<bool> {
+    fn stop_pulsing(&mut self) {
+        self.remaining = 0;
+        self.next = None;
+        self.last_balloon = None;
+    }
+
+    fn start(&mut self, now: Instant, snoozed: bool) -> Option<bool> {
+        if snoozed {
+            let was_unread = self.unread;
+            self.unread = true;
+            return (!was_unread).then_some(false);
+        }
         let notify = self
             .last_balloon
             .is_none_or(|last| now - last >= BALLOON_COOLDOWN);
@@ -136,6 +159,7 @@ struct Hook {
     icons: RefCell<[Icon; 2]>,
     badged: Cell<bool>,
     installed: Cell<bool>,
+    snoozed_until: Cell<Option<u64>>,
     retries: Cell<u8>,
     proxy: EventLoopProxy<Event>,
 }
@@ -154,8 +178,21 @@ impl Hook {
     fn presentation(&self) -> NOTIFYICONDATAW {
         let mut data = self.data(NIF_ICON | NIF_TIP | NIF_SHOWTIP);
         data.hIcon = self.icons.borrow()[usize::from(self.badged.get())].0;
-        write_text(&mut data.szTip, &self.name.borrow());
+        if self.is_snoozed() {
+            write_text(
+                &mut data.szTip,
+                &format!("{} · 提醒已静音", self.name.borrow()),
+            );
+        } else {
+            write_text(&mut data.szTip, &self.name.borrow());
+        }
         data
+    }
+
+    fn is_snoozed(&self) -> bool {
+        self.snoozed_until
+            .get()
+            .is_some_and(|end| unix_seconds() < end)
     }
 
     fn install(&self) {
@@ -247,7 +284,10 @@ impl Hook {
                 DestroyMenu(menu);
                 return;
             }
-            for (i, label) in ["打开窗口", "隐藏到托盘", "断开连接"].iter().enumerate()
+            let (alert_action, alert_label) = snooze_menu_action(self.is_snoozed());
+            for (i, label) in ["打开窗口", "隐藏到托盘", "断开连接", alert_label]
+                .iter()
+                .enumerate()
             {
                 let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 AppendMenuW(menu, MF_STRING, i + 1, wide.as_ptr());
@@ -275,6 +315,7 @@ impl Hook {
                 1 => self.send("open"),
                 2 => self.send("hide"),
                 3 => self.send("disconnect"),
+                4 => self.send(alert_action),
                 _ => (),
             }
         }
@@ -351,6 +392,7 @@ impl AppTray {
             icons: RefCell::new(icon_pair(profile)?),
             badged: Cell::new(false),
             installed: Cell::new(false),
+            snoozed_until: Cell::new(profile.snoozed_until),
             retries: Cell::new(0),
             proxy,
         });
@@ -377,7 +419,7 @@ impl AppTray {
     }
 
     pub fn attention(&mut self) -> Result<()> {
-        if let Some(balloon) = self.attention.start(Instant::now()) {
+        if let Some(balloon) = self.attention.start(Instant::now(), self.hook.is_snoozed()) {
             self.hook.update(true, balloon, false)?;
         }
         Ok(())
@@ -393,6 +435,17 @@ impl AppTray {
 
     pub fn has_attention(&self) -> bool {
         self.attention.unread
+    }
+
+    pub fn set_snoozed_until(&mut self, until: Option<u64>) -> Result<()> {
+        self.hook.snoozed_until.set(until);
+        if self.hook.is_snoozed() {
+            self.attention.stop_pulsing();
+            return self.hook.update(self.attention.unread, false, true);
+        }
+        // A new alert may already have arrived after the deadline. Expiry updates
+        // the tooltip without cancelling that alert or replaying an old one.
+        self.hook.update(self.hook.badged.get(), false, false)
     }
 
     pub fn advance(&mut self, now: Instant) -> Result<()> {
@@ -431,23 +484,43 @@ mod tests {
     fn bounded_flash_ends_on_badge_and_repeated_attention_does_not_restart() {
         let now = Instant::now();
         let mut state = Attention::default();
-        assert_eq!(state.start(now), Some(true));
+        assert_eq!(state.start(now, false), Some(true));
         assert_eq!(state.step(now), None);
         for (i, badge) in [false, true, false, true].into_iter().enumerate() {
             let when = now + BLINK_INTERVAL * (i as u32 + 1);
-            assert_eq!(state.start(when), None);
+            assert_eq!(state.start(when, false), None);
             assert_eq!(state.step(when), Some(badge));
         }
         assert!(state.unread && state.next.is_none());
-        assert_eq!(state.start(now + BALLOON_COOLDOWN), Some(true));
+        assert_eq!(state.start(now + BALLOON_COOLDOWN, false), Some(true));
         state.clear();
         assert!(!state.unread);
         assert_eq!(
-            state.start(now + BALLOON_COOLDOWN + Duration::from_secs(3)),
+            state.start(now + BALLOON_COOLDOWN + Duration::from_secs(3), false),
             Some(false)
         );
         state.clear();
-        assert_eq!(state.start(now + 2 * BALLOON_COOLDOWN), Some(true));
+        assert_eq!(state.start(now + 2 * BALLOON_COOLDOWN, false), Some(true));
+    }
+
+    #[test]
+    fn snooze_leaves_a_static_unread_mark_and_unlocks_only_new_alerts() {
+        let mut state = Attention::default();
+        let now = Instant::now();
+        assert_eq!(state.start(now, false), Some(true));
+        state.stop_pulsing();
+        assert!(state.unread);
+        assert!(state.next.is_none());
+        assert_eq!(state.step(now + BLINK_INTERVAL), None);
+        assert_eq!(state.start(now, true), None);
+        state.clear();
+        assert_eq!(state.start(now, true), Some(false));
+        assert!(state.unread && state.next.is_none());
+        assert_eq!(state.start(now + Duration::from_secs(1), true), None);
+        assert!(state.last_balloon.is_none());
+        // A manual resume less than one cooldown after the earlier balloon
+        // allows the next new event to notify even with an existing unread dot.
+        assert_eq!(state.start(now + Duration::from_secs(2), false), Some(true));
     }
 
     #[test]

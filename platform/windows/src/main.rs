@@ -45,6 +45,7 @@ pub enum Event {
 }
 
 type Target = EventLoopWindowTarget<Event>;
+const SNOOZE_SECONDS: u64 = 60 * 60;
 
 struct Connection {
     tray: Option<app_tray::AppTray>,
@@ -191,6 +192,12 @@ fn local_drag_pressed(window: &Window, from_grip: bool) -> bool {
 
 impl App {
     fn refresh(&self, error: Option<&str>) -> Result<()> {
+        self.refresh_tray()?;
+        let ids: Vec<_> = self.connections.keys().cloned().collect();
+        manager::refresh(&self.manager_web, &self.store.profiles, &ids, error)
+    }
+
+    fn refresh_tray(&self) -> Result<()> {
         let menu = Menu::new();
         menu.append(&MenuItem::with_id("manager", "管理应用…", true, None))?;
         for p in &self.store.profiles {
@@ -207,8 +214,18 @@ impl App {
             let fullscreen = Submenu::new("切换全屏", true);
             let controls = Submenu::new("显示 / 隐藏工具栏（F10）", true);
             let frame = Submenu::new("窗口边框", true);
+            let alerts = Submenu::new("应用提醒", true);
+            let now = profiles::unix_seconds();
             for c in self.connections.values().filter(|c| c.closing.is_none()) {
                 let name = c.profile.name.replace('&', "&&");
+                let muted = c.profile.snoozed_until.is_some_and(|end| now < end);
+                let (action, label) = app_tray::snooze_menu_action(muted);
+                alerts.append(&MenuItem::with_id(
+                    format!("{action}:{}", c.profile.id),
+                    format!("{name} · {label}"),
+                    true,
+                    None,
+                ))?;
                 reconnect.append(&MenuItem::with_id(
                     format!("reload:{}", c.profile.id),
                     &name,
@@ -243,12 +260,54 @@ impl App {
             menu.append(&fullscreen)?;
             menu.append(&controls)?;
             menu.append(&frame)?;
+            menu.append(&alerts)?;
         }
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id("exit", "退出 Keyhole", true, None))?;
         self.tray.set_menu(Some(Box::new(menu)));
-        let ids: Vec<_> = self.connections.keys().cloned().collect();
-        manager::refresh(&self.manager_web, &self.store.profiles, &ids, error)
+        Ok(())
+    }
+
+    fn set_snoozed_until(&mut self, id: &str, until: Option<u64>) -> Result<()> {
+        let Some(c) = self.connections.get_mut(id).filter(|c| c.closing.is_none()) else {
+            return Ok(());
+        };
+        self.store.set_snoozed_until(id, until)?;
+        c.profile.snoozed_until = until;
+        if let Some(tray) = &mut c.tray {
+            tray.set_snoozed_until(until)?;
+        }
+        self.refresh_tray()
+    }
+
+    fn expire_snoozes(&mut self) -> Result<()> {
+        let now = profiles::unix_seconds();
+        let mut expired = false;
+        for c in self.connections.values_mut() {
+            if c.profile.snoozed_until.is_some_and(|end| end <= now) {
+                c.profile.snoozed_until = None;
+                if let Some(tray) = &mut c.tray {
+                    tray.set_snoozed_until(None)?;
+                }
+                expired = true;
+            }
+        }
+        if expired {
+            self.refresh_tray()?;
+        }
+        Ok(())
+    }
+
+    fn next_snooze_tick(&self) -> Option<Instant> {
+        let end = self
+            .connections
+            .values()
+            .filter_map(|c| c.profile.snoozed_until)
+            .min()?;
+        let delay = end
+            .saturating_sub(profiles::unix_seconds())
+            .min(SNOOZE_SECONDS);
+        Some(Instant::now() + Duration::from_secs(delay))
     }
 
     fn show_manager(&self) {
@@ -476,16 +535,20 @@ impl App {
             Action::Save { .. } => Some("save"),
             Action::Delete { .. } => Some("delete"),
             Action::Shortcut { .. } => Some("shortcut"),
+            Action::StartMenu { .. } => Some("start_menu"),
             _ => None,
         };
+        let mut shortcut_warning = None;
         match action {
             Action::Ready => (),
             Action::Open { id } => return self.open(&id, target),
             Action::Shortcut { id } => icons::shortcut(self.profile(&id)?)?,
+            Action::StartMenu { id } => icons::start_menu_shortcut(self.profile(&id)?)?,
             Action::Delete { id } => {
                 let old = self.profile(&id)?.clone();
-                self.store.remove(&id)?;
+                // A locked shell entry can be retried from the same manager row.
                 icons::forget(&old)?;
+                self.store.remove(&id)?;
             }
             Action::Save {
                 id,
@@ -538,8 +601,14 @@ impl App {
                     }
                 }
                 if let Some(old) = old {
-                    if !profiles::same_origin(&old.url, &self.profile(&saved)?.url) {
-                        icons::forget(&old)?;
+                    let updated = self.profile(&saved)?;
+                    if old.name != updated.name || !profiles::same_origin(&old.url, &updated.url) {
+                        if let Err(error) = icons::refresh_shortcuts_after_edit(&old, updated) {
+                            // The connection settings have already committed. Finish the edit
+                            // and show any separate Shell update failure outside the dialog.
+                            shortcut_warning =
+                                Some(format!("连接已保存，更新快捷方式时遇到问题：{error}"));
+                        }
                     }
                 }
             }
@@ -547,6 +616,9 @@ impl App {
         self.refresh(None)?;
         if let Some(action) = completed {
             manager::completed(&self.manager_web, action)?;
+        }
+        if let Some(warning) = shortcut_warning {
+            self.refresh(Some(&warning))?;
         }
         Ok(())
     }
@@ -577,6 +649,10 @@ impl App {
             Event::Tray(key) => {
                 if let Some(id) = key.strip_prefix("open:") {
                     self.open(id, target)?;
+                } else if let Some(id) = key.strip_prefix("snooze:") {
+                    self.set_snoozed_until(id, Some(profiles::unix_seconds() + SNOOZE_SECONDS))?;
+                } else if let Some(id) = key.strip_prefix("resume-alerts:") {
+                    self.set_snoozed_until(id, None)?;
                 } else if let Some(id) = key.strip_prefix("hide:") {
                     if let Some(c) = self.connections.get_mut(id).filter(|c| c.closing.is_none()) {
                         c.hide_to_tray()?;
@@ -713,6 +789,10 @@ fn run() -> Result<()> {
         return Ok(());
     };
     let store = Store::load()?;
+    // Repair the targets of previously added shortcuts when the EXE has moved.
+    for profile in &store.profiles {
+        let _ = icons::sync_shortcuts(profile);
+    }
     let event_loop = EventLoopBuilder::<Event>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let manager_window = WindowBuilder::new()
@@ -836,6 +916,7 @@ fn run() -> Result<()> {
                     .into_iter()
                     .try_for_each(|(id, g)| app.closed(&id, g, true))
                     .and_then(|()| app.retry_cleanup())
+                    .and_then(|()| app.expire_snoozes())
                     .and_then(|()| {
                         let now = Instant::now();
                         app.connections
@@ -858,6 +939,7 @@ fn run() -> Result<()> {
             .values()
             .filter_map(|c| c.closing)
             .chain(app.cleaning.values().map(|s| s.next))
+            .chain(app.next_snooze_tick())
             .chain(
                 app.connections
                     .values()

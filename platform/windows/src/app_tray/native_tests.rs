@@ -96,6 +96,25 @@ fn local_shell_accepts_notification_and_routes_activation_to_its_profile() -> Re
     );
     tray.acknowledge()?;
     assert_eq!(tray.hook.presentation().hIcon, normal);
+    tray.set_snoozed_until(Some(unix_seconds() + 3600))?;
+    tray.attention()?;
+    assert_ne!(tray.hook.presentation().hIcon, normal);
+    assert!(tray.attention.unread && tray.next_tick().is_none());
+    assert!(tray.attention.last_balloon.is_none());
+    tray.set_snoozed_until(None)?;
+    assert!(
+        tray.attention.last_balloon.is_none(),
+        "Resume replayed old activity"
+    );
+    tray.attention()?;
+    assert!(tray.attention.last_balloon.is_some() && tray.next_tick().is_some());
+    tray.set_snoozed_until(Some(unix_seconds() + 3600))?;
+    tray.set_snoozed_until(Some(unix_seconds()))?;
+    assert!(!tray.hook.is_snoozed() && tray.next_tick().is_none());
+    assert!(tray.has_attention() && tray.attention.last_balloon.is_none());
+    tray.attention()?;
+    assert!(tray.attention.last_balloon.is_some() && tray.next_tick().is_some());
+    tray.acknowledge()?;
     unsafe {
         RemoveWindowSubclass(hwnd, Some(watch_balloon), 2);
     }

@@ -122,6 +122,7 @@
         actions.className = 'actions';
         actions.append(
           actionButton(entry.opened ? '显示窗口' : '打开', () => send('open', { id: entry.id }), 'primary', '打开 ' + entry.name),
+          actionButton('加入开始菜单', () => send('start_menu', { id: entry.id }), null, '将 ' + entry.name + ' 加入开始菜单'),
           actionButton('桌面快捷方式', () => send('shortcut', { id: entry.id }), null, '创建 ' + entry.name + ' 的桌面快捷方式'),
           actionButton('编辑', () => edit(entry), null, '编辑 ' + entry.name),
           actionButton('删除', () => remove(entry), 'remove', '删除 ' + entry.name),
@@ -190,8 +191,8 @@
       }
     };
     window.keyholeCompleted = (type) => {
-      if (type === 'shortcut') {
-        message('notice', '已创建桌面快捷方式。');
+      if (type === 'shortcut' || type === 'start_menu') {
+        message('notice', type === 'start_menu' ? '已添加到开始菜单，可按 Win 键搜索应用名称。' : '已创建桌面快捷方式。');
         el('notice').classList.add('success');
       } else if (pending === type) {
         if (type === 'save') editor.close();

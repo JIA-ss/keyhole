@@ -33,7 +33,7 @@ const { Op, acceptKey, encodeWsFrame, closePayload, WsFrameParser, WsMessageAsse
 const { encodeFrame } = await import(pathToFileURL(path.join(WEB, 'proto.js')).href);
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
-const STATIC = ['login.css', 'app.css', 'app.js', 'proto.js', 'video.js', 'layout.js', 'input.js', 'keymap.js', 'winkeys.js', 'ui.js', 'favicon.svg'];
+const STATIC = ['login.css', 'app.css', 'app.js', 'proto.js', 'video.js', 'layout.js', 'input.js', 'keymap.js', 'winkeys.js', 'ui.js', 'transfer.js', 'favicon.svg'];
 const PFX = arg('tls-pfx', '');          // HTTPS like a proxied deployment: cookie "__Host-kh", Secure
 const PFXPASS = arg('tls-pass', '');
 const SCHEME = PFX ? 'https' : 'http';

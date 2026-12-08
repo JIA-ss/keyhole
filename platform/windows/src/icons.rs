@@ -242,9 +242,65 @@ pub fn release_window(window: &tao::window::Window) {
 }
 
 pub fn shortcut(p: &Profile) -> Result<()> {
+    create_shortcut(p, links::Destination::Desktop)
+}
+
+pub fn start_menu_shortcut(p: &Profile) -> Result<()> {
+    create_shortcut(p, links::Destination::StartMenu)
+}
+
+fn create_shortcut(p: &Profile, destination: links::Destination) -> Result<()> {
     let dir = directory(p)?;
     shell_icon(p, &dir)?;
-    links::create(p, &dir, &links::desktop()?, &env::current_exe()?)
+    links::create(
+        p,
+        &dir,
+        &destination.directory()?,
+        destination,
+        &env::current_exe()?,
+        true,
+    )
+}
+
+pub fn sync_shortcuts(p: &Profile) -> Result<()> {
+    let dir = directory(p)?;
+    // A profile update may have committed before refreshing its previously published icon.
+    if let Ok(old_origin) = read_bounded(&dir.join("origin"), 1024) {
+        if old_origin != origin(p)?.as_bytes() {
+            clear_cached_image(&dir)?;
+            shell_icon(p, &dir)?;
+            links::refresh(&dir);
+        }
+    }
+    for destination in links::Destination::ALL {
+        if destination.receipt(&dir).try_exists()? {
+            if !dir.join("icon.ico").try_exists()? {
+                shell_icon(p, &dir)?;
+            }
+            links::create(
+                p,
+                &dir,
+                &destination.directory()?,
+                destination,
+                &env::current_exe()?,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn refresh_shortcuts_after_edit(old: &Profile, new: &Profile) -> Result<()> {
+    ensure!(old.id == new.id, "连接标识不一致");
+    if origin(old)? != origin(new)? {
+        let dir = directory(new)?;
+        if dir.try_exists()? {
+            clear_cached_image(&dir)?;
+            shell_icon(new, &dir)?;
+            links::refresh(&dir);
+        }
+    }
+    sync_shortcuts(new)
 }
 
 pub fn forget(p: &Profile) -> Result<()> {
@@ -252,19 +308,26 @@ pub fn forget(p: &Profile) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    if dir.join("shortcut.json").exists() {
-        links::forget(p, &dir, &links::desktop()?)?;
+    for destination in links::Destination::ALL {
+        if destination.receipt(&dir).try_exists()? {
+            links::forget(p, &dir, &destination.directory()?, destination)?;
+        }
     }
+    clear_cached_image(&dir)?;
+    // Preserve anything else the user put in this cache directory.
+    if dir.read_dir()?.next().is_none() {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn clear_cached_image(dir: &Path) -> Result<()> {
     for file in ["icon.png", "icon.ico", "origin"] {
         match fs::remove_file(dir.join(file)) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
-    }
-    // Preserve anything else the user put in this cache directory.
-    if dir.read_dir()?.next().is_none() {
-        fs::remove_dir(dir)?;
     }
     Ok(())
 }

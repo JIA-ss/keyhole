@@ -5,6 +5,7 @@ use std::{
     env, fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use url::Url;
@@ -19,6 +20,13 @@ fn yes() -> bool {
 }
 fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+pub fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +55,9 @@ pub struct Profile {
     pub borderless: bool,
     #[serde(default)]
     pub close_to_tray: bool,
+    /// Local tray notification preference, in UTC seconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
     #[serde(default)]
     pub icon_path: String,
     #[serde(default)]
@@ -69,6 +80,7 @@ impl Profile {
             fit_window: true,
             borderless: true,
             close_to_tray: true,
+            snoozed_until: None,
             icon_path: String::new(),
             window: None,
             browser_id: new_id(),
@@ -343,6 +355,16 @@ impl Store {
 
     pub fn save(&self) -> Result<()> {
         self.write_profiles(&self.profiles)
+    }
+
+    pub fn set_snoozed_until(&mut self, id: &str, until: Option<u64>) -> Result<()> {
+        let mut next = self.profiles.clone();
+        let profile = next
+            .iter_mut()
+            .find(|p| p.id == id)
+            .context("找不到这个连接")?;
+        profile.snoozed_until = until;
+        self.commit(next)
     }
 
     #[cfg(test)]
