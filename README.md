@@ -142,7 +142,7 @@ Node 26, headless Chrome. Screen Recording, Accessibility and event posting are 
 | Browser client in headless Chrome: pointer, wheel, keyboard and IME capture, both codecs | Caddy, real TLS, a VPN path | Multi-display, other Spaces, native full screen |
 | Input **rules** with a recorder in place of the system call: key and chord policy, window admission, queue, releases | `--bind-all` and LAN binding | Cursor shapes, touch input, multi-line text |
 | Debug and release builds; `swift test`; `node --test e2e/` | | In-process TLS; toolbar controls for frame rate, bitrate, scale |
-| File upload and paste, clipboard out (`--allow-upload`, `--allow-clipboard-out`): against the test app, with real events, on a private named clipboard | File transfer with real target apps (Finder, TextEdit, Qt apps, files inside another app's container, consent prompts for protected folders); pictures over about 8 megapixels pasted into a real app; clipboard writes in Firefox and Safari; uploads and downloads through Caddy or another real proxy; the Windows client (WebView2); the installed app's clipboard privacy setting | |
+| File upload and paste, clipboard out (`--allow-upload`, `--allow-clipboard-out`): against the test app, with real events, on a private named clipboard | File transfer with real target apps (Finder, TextEdit, Qt apps, files inside another app's container, consent prompts for protected folders); pictures over about 8 megapixels pasted into a real app; clipboard writes in Firefox and Safari; uploads and downloads through Caddy or another real proxy; the Windows system clipboard and physical Explorer drag-and-drop; the installed app's clipboard privacy setting | |
 
 Also verified on that host, with real events (tier 3, `scripts/test-input.sh` part 2, 19 tests, and
 `keyhole selftest --input`): click, double click, right click, wheel, keys, an allowed chord,
@@ -290,9 +290,9 @@ macOS ask whether Keyhole may open it. Signing, and what the signing key is wort
   picture; they are uploaded to the Mac and pasted into the app there with a Cmd+V. With
   `--allow-clipboard-out`, what the app copies right after your input (text, a picture, files) is
   offered on the page: text and pictures go to your clipboard, files are links to save. Both
-  directions are explained in [docs/transfer.md](docs/transfer.md). The Windows client currently
-  cancels every download, so **Save** and file links save nothing there; what an embedding host must
-  allow is in section T13 of that file.
+  directions are explained in [docs/transfer.md](docs/transfer.md). In the Windows client, click
+  an offered file name or a PNG’s **Save** button to choose a local path in **Save As**. Windows
+  verification and its limits are recorded in [T13.6](docs/transfer.md#t136-the-windows-client-today).
 
 ## Security model
 

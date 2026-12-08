@@ -127,7 +127,7 @@ flowchart LR
 | 无头 Chrome 里的浏览器客户端：鼠标、滚轮、键盘、输入法采集，两种编码 | Caddy、真实 TLS、VPN 路径 | 多显示器、其他“空间”、原生全屏 |
 | 输入**规则**（用记录器代替真正的系统调用）：按键与组合键策略、窗口准入、队列、按键释放 | `--bind-all` 与绑定局域网地址 | 光标形状、触摸输入、多行文字 |
 | debug 与 release 构建；`swift test`；`node --test e2e/` | | 进程内 TLS；工具栏上的帧率、码率、缩放控件 |
-| 文件上传并粘贴、剪贴板回传（`--allow-upload`、`--allow-clipboard-out`）：针对测试应用，用真实事件，在一块单独命名的剪贴板上 | 对真实目标应用的文件传输（访达、文本编辑、Qt 应用、位于其他应用容器里的文件、受保护文件夹触发的系统询问）；把超过约 800 万像素的图片粘进真实应用；Firefox 和 Safari 写剪贴板的规则；经过 Caddy 等真实代理的上传和下载；Windows 客户端（WebView2）；安装后应用的剪贴板隐私设置 | |
+| 文件上传并粘贴、剪贴板回传（`--allow-upload`、`--allow-clipboard-out`）：针对测试应用，用真实事件，在一块单独命名的剪贴板上 | 对真实目标应用的文件传输（访达、文本编辑、Qt 应用、位于其他应用容器里的文件、受保护文件夹触发的系统询问）；把超过约 800 万像素的图片粘进真实应用；Firefox 和 Safari 写剪贴板的规则；经过 Caddy 等真实代理的上传和下载；Windows 系统剪贴板与从资源管理器实际拖入文件；安装后应用的剪贴板隐私设置 | |
 
 同一台机器上还用真实事件验证过（第 3 层测试 `scripts/test-input.sh` 第二部分共 19 项，以及 `keyhole selftest --input`）：
 单击、双击、右键、滚轮、按键、放行的组合键、英文/中文/emoji 文字，以及文件对话框拦截，都通过后台通道送到了 `KeyholeFixture`，
@@ -253,8 +253,7 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 - 文件和图片（仅当服务端开了 `--allow-upload`）：粘贴或拖到画面上，会先上传到 Mac，再在那边用一次
   Cmd+V 粘进应用。开了 `--allow-clipboard-out` 时，应用在你操作之后马上复制的内容（文字、一张图、文件）
   会出现在页面上：文字和图片放进你的剪贴板，文件是可以保存的链接。两个方向的细节见
-  [docs/transfer.md](docs/transfer.md)。Windows 客户端目前会取消所有下载，所以「保存」和文件链接在那里
-  存不下文件；嵌入页面的程序需要放行什么，见该文件的 T13 节。
+  [docs/transfer.md](docs/transfer.md)。在 Windows 客户端点击接收卡片里的文件名或 PNG 的「保存」，即可在系统「另存为」对话框选择本机路径。Windows 实测范围见 [T13.6](docs/transfer.md#t136-the-windows-client-today)。
 
 ## 安全模型
 

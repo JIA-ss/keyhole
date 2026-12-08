@@ -877,10 +877,9 @@ A native client that shows the Keyhole page in a WebView (the Windows client in
 what such a host must let through for transfer to work, and what the page does when it does not.
 Nothing here changes the server or the wire; the page is the same one a browser loads.
 
-Evidence levels as in T2: **M** measured (headless Chrome against the real server, the last test
-of `e2e/transfer-browser.test.mjs`); **S** read in first-party source or documentation (Wry 0.57
-source, the WebView2 API reference); **U** not measured. **Nothing in this section was run in
-WebView2 or on Windows.**
+Evidence levels as in T2: **M** measured, **S** read in source or documentation, **U** not measured.
+The browser measurements use headless Chrome against the real server. T13.6 records the separate
+Windows WebView2 measurements against a loopback test server.
 
 ### T13.1 Requests the page makes
 
@@ -897,15 +896,14 @@ same-origin check does.
 
 ### T13.2 Downloads
 
-Allow a download when its URL is exactly one of:
+The page uses two kinds of download URL:
 
 - `<origin>/transfer/get/` followed by 43 characters of `[A-Za-z0-9_-]`, with no query and no
   fragment;
 - `blob:<origin>/` followed by anything (object URLs the page made itself).
 
-Cancel every other download, in particular any other origin and any other path of this origin.
-With Wry the place is `with_download_started_handler(|uri, path| ...)`: returning `true` keeps
-WebView2's proposed path, which is the user's download folder and the suggested name **(S)**.
+The Windows client binds the download to a user click on the active offer and a destination
+selected in the native save dialog (T13.6). Other downloads are cancelled.
 
 What arrives (T4.1): `200` with `Content-Type: application/octet-stream` (files) or `image/png`
 (images), `Content-Length`, `Content-Disposition: attachment; filename="<ASCII fallback>";
@@ -919,9 +917,9 @@ but keeps it clickable (Deviations, Review fixes), so a second click a moment la
 file.
 
 **Timing.** The server consumes a token when the response starts (T4.1). WebView2 raises
-`DownloadStarting` once the download exists, with a proposed file name, which is after the request
-was sent *(U for WebView2: inferred from the event's arguments, not measured)*. So a host that
-cancels there has, in all likelihood, used the token up: the file is gone for this offer. The page gets no event for a cancelled download (the DOM
+`DownloadStarting` once the download exists, with a proposed file name. Cancelling at that point
+can consume the token. The Windows client opens Save As *before* starting the GET; cancelling
+there leaves the token unused (**M**, T13.6). The page gets no event for a cancelled download (the DOM
 has none), which is why it marks a single-use link used after its click and shows `clip_used` ("Each
 link works once. If no file was saved, copy it again on the Mac."). Copying again on the Mac makes a
 new offer. **M** for the same order of events in headless Chrome (cancel at the DevTools
@@ -975,14 +973,23 @@ cancelled at their start), with no CSP violation and the WebSocket open througho
 
 ### T13.6 The Windows client today
 
-As of the commit that added it, `platform/windows/src/remote.rs` denies every permission request
-(`with_permission_handler(|_| PermissionResponse::Deny)`), cancels every download
-(`with_download_started_handler(|_, _| false)`), sets no drag-drop handler, and lets through
-same-origin, `blob:` and `data:` requests. With it, by the rules above: uploads by Ctrl+V and by
-drop should work (**U**, not run on Windows); text and image copies depend on WebView2 allowing
-clipboard writes (**U**); **Save** and file links never save a file, and the page says so. To
-enable downloads the host allows the two URL forms of T13.2 in its download handler and nothing
-else; no permission needs to be granted.
+The Windows client uses the page's existing upload and clipboard code. File and image offer
+links open a native **Save As** dialog on a trusted click in the active controller's offer
+card. Confirming the dialog lets WebView2 download that offer to the selected path using
+the current session. The host checks the origin, document, offer and content type again
+before accepting the download. Cancelling the dialog leaves an unused file token available.
+For an image already fetched into a PNG blob, Save uses the cached bytes.
+
+**M (Windows)**: the release EXE and a loopback fixture exchanged a dropped test file and a
+pasted PNG via DOM input, checked upload bytes and the paste acknowledgement, and refused a
+viewer upload. Clicking a file offer, cancelling, and clicking again saved the original bytes.
+Saving a cached PNG reproduced the image without a second GET. A token GET refused with
+`429` could be retried immediately by clicking the same card, with one successful save.
+Withdrawing control while the dialog was open prevented both the GET and the file write.
+Ordinary downloads, cross-origin
+downloads and disabled capabilities were also checked. Clipboard copy retries use a synthetic
+clipboard sink. Physical Explorer drag, system clipboard interoperability and a transfer into
+a real Mac application are separate checks. See [the Windows regression](../platform/windows/tools/verify/transfer.py).
 
 ## Deviations
 
@@ -1045,7 +1052,7 @@ where the implementation is stricter than the text.
 | T12 ownership | The files left open by the server pass (`e2e/transfer.test.mjs`, `e2e/transfer-input.test.mjs`, the additions to `e2e/lib/server.mjs` and `e2e/lib/fixture.mjs`, `scripts/test-input.sh`, the README paragraphs) were written at integration | See the server table |
 | T11.4 run | Part 2 ran on the development host with a development build signed by the local signing identity (which holds the Screen Recording, Accessibility and event-posting grants) and started through a wrapper that makes it responsible for itself. Not run: the installed app under launchd | The grants belong to the signing identity |
 | T5.5 files, T12 strings | A used single-use link (a file, or an image's **Save** on its token) adds the note `clip_used` to its card: "Each link works once. If no file was saved, copy it again on the Mac." (new string key, English and Chinese; card option `usedNote` in `Web/ui.js`) | A browser that refuses the download, or an embedding host that cancels it (T13), uses the token without saving anything, and the page cannot tell; the note gives the way out in both cases |
-| T13 | Added the section for embedding hosts (the Windows client merged upstream). Measured only in headless Chrome: the last test of `e2e/transfer-browser.test.mjs` refuses clipboard writes and cancels every download at its start, against the real server | The page is shared with a WebView host that denies all permissions and cancels all downloads; `platform/windows/` itself was not changed |
+| T13 | At transfer integration, the final test of `e2e/transfer-browser.test.mjs` exercised clipboard refusal and cancelled downloads in headless Chrome against the real server | The Windows host at that revision cancelled every download. T13.6 documents the later Windows adaptation and WebView2 measurements. |
 
 ### Review fixes
 

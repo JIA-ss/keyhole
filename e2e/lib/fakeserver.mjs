@@ -195,6 +195,7 @@ export async function startFakeServer({ webRoot = WEB_ROOT, hostName = '127.0.0.
       maxTransfer: 104857600,
       puts: [], // one per POST /transfer/put: { method, kind, name, query, headers, length, sha256, status, error?, id?, aborted? }
       gets: [], // one per GET /transfer/get/...: { method, status, site }
+      busyGets: 0, // valid downloads to answer with 429 before consuming their token
       refuse: null, // (put) => ({ status, error }) for the checks this server cannot make, or null
       delayMs: 0, // wait this long before answering an accepted upload
       offers: new Map(), // token -> { kind: 'image' | 'files', name, bytes, used }
@@ -266,8 +267,21 @@ export async function startFakeServer({ webRoot = WEB_ROOT, hostName = '127.0.0.
     const fail = (status, error, extra = {}) => {
       rec.status = status;
       rec.error = error;
-      req.resume(); // the real server also discards what a browser is still sending
-      return send(status, 'application/json', JSON.stringify({ error }), { Connection: 'close', ...extra });
+      // Decide from the headers, then discard a bounded amount before Node closes the
+      // connection. Closing immediately can turn the JSON refusal into an XHR error on Windows.
+      let answered = false, discarded = 0;
+      const reply = () => {
+        if (answered) return;
+        answered = true;
+        clearTimeout(timer);
+        if (!res.destroyed) send(status, 'application/json', JSON.stringify({ error }), { Connection: 'close', ...extra });
+      };
+      const timer = setTimeout(reply, 1000);
+      req.on('data', (chunk) => { if ((discarded += chunk.length) >= 1024 * 1024) reply(); });
+      req.once('end', reply);
+      req.once('aborted', () => clearTimeout(timer));
+      req.resume();
+      if (req.readableEnded) reply();
     };
     if (req.method !== 'POST') return fail(405, 'method');
     if (req.headers.origin !== undefined && req.headers.origin !== srv.origin) return fail(403, 'origin');
@@ -324,6 +338,10 @@ export async function startFakeServer({ webRoot = WEB_ROOT, hostName = '127.0.0.
     if (rec.site !== undefined && rec.site !== 'same-origin') return done(403, 'text/plain', 'forbidden');
     const offer = tr.offers.get(m[1]);
     if (!offer || offer.used) return done(404, 'text/plain', 'not found');
+    if (tr.busyGets > 0) {
+      tr.busyGets -= 1;
+      return done(429, 'application/json', JSON.stringify({ error: 'busy' }), { 'Retry-After': '2' });
+    }
     offer.used = true; // consumed when the response starts
     return done(200, offer.kind === 'image' ? 'image/png' : 'application/octet-stream', offer.bytes,
       { 'Content-Disposition': contentDisposition(offer.name) });

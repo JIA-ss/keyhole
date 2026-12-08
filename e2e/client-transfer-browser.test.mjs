@@ -78,7 +78,7 @@ const CLIPBOARD_STUB = `(() => {
   document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));
 })();`;
 
-async function newPage({ lang } = {}) {
+async function newPage({ lang = 'en-US' } = {}) {
   const page = await chrome.newPage();
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   if (lang) await page.send('Emulation.setUserAgentOverride', { userAgent: await page.eval('navigator.userAgent'), acceptLanguage: lang });
@@ -242,7 +242,9 @@ test('paste: one PNG goes as an image; text next to a picture stays text; a refu
   srv.transfer.refuse = () => ({ status: 507, error: 'quota' });
   await pasteFiles(page, [file('x.bin', 'x')]);
   await until(async () => (await toasts(page)).some((t) => t.startsWith('Sending failed')), 'the failure toast');
-  assert.ok((await toasts(page)).includes('Sending failed: 0 of 1 sent. The Mac has no room for more uploads.'));
+  assert.deepEqual((await toasts(page)).filter(text => text.startsWith('Sending failed')), [
+    'Sending failed: 0 of 1 sent. The Mac has no room for more uploads.',
+  ]);
   assert.equal(pastes(c).length, 1);
   await clean(page);
   await page.close();

@@ -9,7 +9,7 @@ use std::{
     path::Path,
     rc::Rc,
 };
-use tao::{event_loop::EventLoopProxy, window::Window};
+use tao::{event_loop::EventLoopProxy, platform::windows::WindowExtWindows, window::Window};
 use url::Url;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -22,6 +22,8 @@ use wry::{
 };
 
 mod cookies;
+mod downloads;
+pub use downloads::SaveOffer;
 
 // Executed only in the top-level frame. The native receiver checks the sending origin again.
 const WINDOW_HOOKS: &str = include_str!("remote/window.js");
@@ -38,6 +40,9 @@ pub fn open(
     let ipc_home = home.clone();
     let id = profile.id.clone();
     let events = proxy.clone();
+    let hwnd = window.hwnd();
+    let downloads = downloads::Downloads::new(&url);
+    let download_ipc = downloads.clone();
     let mut context = WebContext::new(Some(data_dir.to_owned()));
     let web = WebViewBuilder::new_with_web_context(&mut context)
         .with_browser_accelerator_keys(false)
@@ -46,15 +51,20 @@ pub fn open(
         .with_browser_extensions_enabled(false)
         .with_additional_browser_args(browser_flags(&url))
         .with_permission_handler(|_| PermissionResponse::Deny)
-        .with_download_started_handler(|_, _| false)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_initialization_script(WINDOW_HOOKS)
+        .with_initialization_script(downloads.script()?)
         .with_ipc_handler(move |req| {
             if !profiles::same_origin(&ipc_home, &req.uri().to_string()) {
                 return;
             }
             let msg = req.body();
             if msg.len() > ICON_MAX * 4 / 3 + 16 {
+                return;
+            }
+            if req.uri().path() == "/"
+                && download_ipc.handle_click(msg, hwnd, &id, generation, &events)
+            {
                 return;
             }
             if msg == "attention" && req.uri().path() == "/" {
@@ -100,6 +110,7 @@ pub fn open(
         .build(window)
         .context("无法创建 WebView2 窗口，请确认已安装 Edge WebView2 Runtime")?;
     // Install every boundary before issuing the first network request.
+    downloads.install(&web)?;
     let allow_error = Rc::new(ErrorPage {
         address: format!("https://keyhole-error.invalid/{}", uuid::Uuid::new_v4()),
         html: RefCell::new(None),

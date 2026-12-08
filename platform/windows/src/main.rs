@@ -38,6 +38,7 @@ pub enum Event {
     Reconnect(String),
     Icon(String, Vec<u8>),
     Attention(String, u64),
+    SaveOffer(String, u64, remote::SaveOffer),
     Drag(String),
     GripDrag(String),
     Resize(String, tao::window::ResizeDirection),
@@ -751,6 +752,13 @@ impl App {
                             tray.reload_icon(&c.profile)?;
                         }
                         self.refresh(None)?;
+                    }
+                }
+            }
+            Event::SaveOffer(id, generation, offer) => {
+                if let Some(c) = self.connections.get(&id) {
+                    if c.generation == generation && c.closing.is_none() && c.view_visible {
+                        offer.choose(&c.window, &c.web)?;
                     }
                 }
             }

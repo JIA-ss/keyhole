@@ -22,6 +22,17 @@
 
 旧版 Mac 服务未提供图标时使用默认图标。升级旧 Windows 客户端时，会将原有服务地址和窗口偏好导入为第一条连接；首次连接需要重新登录。
 
+### 文件、图片与剪贴板
+
+两个方向由 Mac 服务分别开启，默认都关闭。Windows 和浏览器共用服务端的传输页面，使用当前连接的登录会话和控制权。
+
+| 方向 | Mac 启动参数 | Windows 操作 |
+| --- | --- | --- |
+| Windows → Mac | `--allow-upload` | 在目标应用中点好要粘贴的位置，再把文件拖到远端画面，或用 Ctrl+V 粘贴图片。上传结束后，页面显示 Mac 是否接受了粘贴。 |
+| Mac → Windows | `--allow-clipboard-out` | 在远端目标应用里执行复制。页面会尝试把文字或图片写入 Windows 剪贴板，未成功时提供「复制」或「保存」按钮。文件会出现在接收卡片里，点击文件名可选择本机保存位置。 |
+
+要用 Windows 的 Ctrl+C 触发 Mac 的 Cmd+C，还需要该实例开启 `--allow-copy`。上传文件和截图不需要额外开启 `--allow-paste`。单个文件的默认上限为 100 MiB，实际限制以服务器下发的配置为准。旧服务、只读服务以及没有控制权的连接均不会获得相应的传输权限。[服务端传输说明](../../docs/transfer.md)
+
 ## 一台 Mac 提供多个应用
 
 每个 `keyhole serve` 实例只采集一个目标。要同时提供三个应用，在 Mac 分别启动三个实例，每个实例使用自己的状态目录、监听端口和对外域名。Windows 连接名称只用于识别，服务端的 `--target` 决定实际打开哪个应用。
@@ -79,3 +90,5 @@ cargo build --release --locked --manifest-path platform/windows/Cargo.toml
 Windows 图形集成测试在 `tools/verify/` 中，使用真实 EXE、独立的临时配置和合成画面。`borderless.py` 验证拖动把手、等比显示和 F10/F11。`window_placement.py <exe>` 验证最大化、全屏、隐藏和显示器移除后的窗口恢复。`multi_window_pause.py <exe> --attention` 验证双窗口各自暂停、恢复和托盘提醒，使用 `--preferences` 可验证编辑窗口偏好时连接继续播放。`login.py` 验证凭据提交、失败处理与证书错误。运行所需的 Python 包见各脚本开头。
 
 `start_menu.py` 在临时目录生成应用快捷方式，并由 Windows Shell 验证首次启动和再次唤回窗口。`snooze.py` 验证两个应用的提醒独立，以及手动恢复、重启和到期恢复。
+
+`transfer.py <exe>` 使用真实 WebView2、系统「另存为」对话框和回环服务，校验上传与下载的字节、取消后重试、图片缓存和控制权变化。剪贴板复制测试使用隔离的替身，测试数据都在临时目录。
