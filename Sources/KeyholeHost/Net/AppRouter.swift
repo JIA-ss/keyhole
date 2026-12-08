@@ -16,6 +16,7 @@ public final class AppRouter: HTTPWSServerDelegate {
     public var policy: HostPolicy
     private let config: Config
     private let assets: WebAssets
+    private let targetIcon: Data?
     private let auth: AuthState
     private let hub: Hub
     private let queue: DispatchQueue
@@ -26,10 +27,11 @@ public final class AppRouter: HTTPWSServerDelegate {
     public var hooks: TestHooks?
 
     public init(config: Config, policy: HostPolicy, assets: WebAssets, auth: AuthState, hub: Hub, queue: DispatchQueue,
-                clock: any KeyholeClock, log: Log, audit: AuditLog) {
+                clock: any KeyholeClock, log: Log, audit: AuditLog, targetIcon: Data? = nil) {
         self.config = config
         self.policy = policy
         self.assets = assets
+        self.targetIcon = targetIcon
         self.auth = auth
         self.hub = hub
         self.queue = queue
@@ -210,6 +212,21 @@ public final class AppRouter: HTTPWSServerDelegate {
                 return
             }
             respond(.html(200, page))
+
+        case "/api/app-icon.png":
+            guard isRead else {
+                respond(methodNotAllowed("GET, HEAD"))
+                return
+            }
+            guard current != nil else {
+                respond(.text(401, "sign in first"))
+                return
+            }
+            guard let targetIcon else {
+                respond(.text(404, "app icon unavailable"))
+                return
+            }
+            respond(HTTPResponse(status: 200, headers: [.init("Content-Type", "image/png")], body: targetIcon))
 
         case "/api/status":
             guard isRead else {

@@ -36,6 +36,7 @@ HTTP/1.1, keep-alive, `Content-Length` bodies only. Head at most 16384 bytes, bo
 | `POST /logout` | session | Origin rule; revoke; clear cookie; `303 /login` |
 | `GET /` | session | app page; without session `303 /login` |
 | static files (exact-match table) | none | |
+| `GET /api/app-icon.png` | session | The configured target application's 128 × 128 PNG. Returns `401` before login and `404` when its icon is unavailable. Supports HEAD. |
 | `GET /api/status` | session | `200` JSON `{"state":{...},"clients":n}` (`state` as in the `state` message); `401` without session; `503` `too_many_clients` when the client limit is reached |
 | `GET /ws` | session | upgrade. `401`, `403` (Origin), `426`, `503` (4 clients) |
 | other | — | `404` |

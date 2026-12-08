@@ -7,6 +7,8 @@ Swift, zero third-party dependencies.
 
 [简体中文](README.zh-CN.md)
 
+The [Rust Windows client](platform/windows/README.md) opens multiple Keyhole applications in independent windows, with optional saved credentials and per-app desktop shortcuts.
+
 > **Status: 0.1, early.** Viewing and background input both work on the author's Mac: against the
 > project's own test app (automated), and in a short manual run against the native WeChat 4.x
 > window (tab clicks, wheel, keys, Chinese text into the search field, with the real cursor and the

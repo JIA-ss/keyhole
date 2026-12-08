@@ -271,8 +271,11 @@ public enum ServeCommand {
         let hub = Hub(config: config, queue: queue, clock: clock, auth: authState, source: source, sink: sink,
                       log: log, audit: audit, target: target)
         let bindAddresses = config.bindAll ? SystemState.interfaceAddresses() : nil
+        let targetIcon = config.testPattern ? nil : TargetIcon.png(runningPID: resolved?.mainPid,
+                                                                   bundleID: resolved?.bundleId ?? identity.bundleId)
         let router = AppRouter(config: config, policy: config.hostPolicy(bindAddresses: bindAddresses), assets: plan.assets,
-                               auth: authState, hub: hub, queue: queue, clock: clock, log: log, audit: audit)
+                               auth: authState, hub: hub, queue: queue, clock: clock, log: log, audit: audit,
+                               targetIcon: targetIcon)
         let server = HTTPWSServer(bind: config.bindAll ? nil : config.bind, port: config.port,
                                   trustedProxies: config.trustedProxies, maxWebSockets: config.maxClients,
                                   queue: queue, clock: clock, log: log)

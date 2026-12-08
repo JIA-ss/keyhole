@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 import KeyholeCore
 @testable import KeyholeHost
 
@@ -12,11 +13,11 @@ final class AppRouterTests: XCTestCase {
         let loopback = PeerAddress("127.0.0.1")!
         private var nextConnection: ConnectionID = 100
 
-        init(_ arguments: [String] = [], lan: Bool = false, bindAddresses: [PeerAddress]? = nil) {
+        init(_ arguments: [String] = [], lan: Bool = false, bindAddresses: [PeerAddress]? = nil, targetIcon: Data? = nil) {
             hub = HubHarness(arguments, lan: lan)
             router = AppRouter(config: hub.config, policy: hub.config.hostPolicy(bindAddresses: bindAddresses),
                                assets: WebAssets(), auth: hub.auth, hub: hub.hub, queue: hub.queue, clock: hub.clock,
-                               log: .disabled, audit: AuditLog(sink: hub.auditSink, clock: hub.clock))
+                               log: .disabled, audit: AuditLog(sink: hub.auditSink, clock: hub.clock), targetIcon: targetIcon)
         }
 
         /// Sends one request on its own connection and waits for the reply.
@@ -136,6 +137,42 @@ final class AppRouterTests: XCTestCase {
         XCTAssertEqual(page.status, 200)
         XCTAssertTrue(page.text.contains(#"<canvas id="screen""#))
         XCTAssertEqual(h.response(Fixtures.get("/", headers: ["Cookie: kh=not-a-session"])).status, 303)
+    }
+
+    func testTargetIconIsPrivateAndSupportsGetAndHead() {
+        let path = "/api/app-icon.png"
+        let png = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        let h = Harness(targetIcon: png)
+        XCTAssertEqual(h.response(Fixtures.get(path)).status, 401)
+        let cookie = h.login()
+        let get = h.response(Fixtures.get(path, headers: ["Cookie: \(cookie)"]))
+        XCTAssertEqual(get.status, 200)
+        XCTAssertEqual(get.value(of: "Content-Type"), "image/png")
+        XCTAssertEqual(get.value(of: "Cache-Control"), "no-store")
+        XCTAssertEqual(get.body, png)
+
+        let head = h.response(Fixtures.request("HEAD \(path) HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nCookie: \(cookie)\r\n\r\n"))
+        XCTAssertEqual(head.status, 200)
+        let headers = String(decoding: head.serialize(forHead: true), as: UTF8.self)
+        XCTAssertTrue(headers.contains("Content-Length: \(png.count)\r\n"))
+        XCTAssertTrue(headers.hasSuffix("\r\n\r\n"))
+        let post = h.response(Fixtures.post(path, body: "", headers: ["Cookie: \(cookie)"]))
+        XCTAssertEqual(post.status, 405)
+        XCTAssertEqual(post.value(of: "Allow"), "GET, HEAD")
+
+        let missing = Harness()
+        XCTAssertEqual(missing.response(Fixtures.get(path)).status, 401)
+        let missingCookie = missing.login()
+        XCTAssertEqual(missing.response(Fixtures.get(path, headers: ["Cookie: \(missingCookie)"])).status, 404)
+    }
+
+    func testInstalledApplicationIconIsA128PixelPNG() throws {
+        let png = try XCTUnwrap(TargetIcon.png(runningPID: nil, bundleID: "com.apple.finder"))
+        XCTAssertEqual(Array(png.prefix(8)), [137, 80, 78, 71, 13, 10, 26, 10])
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
+        XCTAssertEqual(bitmap.pixelsWide, 128)
+        XCTAssertEqual(bitmap.pixelsHigh, 128)
+        XCTAssertNil(TargetIcon.png(runningPID: nil, bundleID: nil))
     }
 
     // MARK: Login

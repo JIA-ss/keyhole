@@ -1,0 +1,670 @@
+#![windows_subsystem = "windows"]
+
+mod icons;
+mod instance;
+mod manager;
+mod profiles;
+mod remote;
+
+use anyhow::{anyhow, ensure, Result};
+use instance::{Command, Instance};
+use manager::Action;
+use profiles::{Placement, Profile, Store};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{Event as TaoEvent, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
+    window::{Fullscreen, Window, WindowBuilder},
+};
+use tray_icon::{
+    menu::{IconMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
+    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
+use wry::WebView;
+
+pub enum Event {
+    Manager(Action),
+    Activation,
+    Launch(Command),
+    Tray(String),
+    Fullscreen(String),
+    Fit(String, u32, u32),
+    Reconnect(String),
+    Icon(String, Vec<u8>),
+    Drag(String),
+    Resize(String, tao::window::ResizeDirection),
+    Closed(String, u64),
+}
+
+type Target = EventLoopWindowTarget<Event>;
+
+struct Connection {
+    web: WebView,
+    window: Window,
+    profile: Profile,
+    generation: u64,
+    closing: Option<Instant>,
+    after_close: Option<Event>,
+    forget_session: bool,
+}
+
+// WebView2 can keep files open briefly after its last controller is dropped.
+// Keep the profile unavailable until cleanup succeeds, including during quit.
+struct Cleanup {
+    profile: Profile,
+    next: Instant,
+    deadline: Instant,
+    after: Option<Event>,
+}
+
+struct App {
+    manager_web: WebView,
+    manager_window: Window,
+    tray: TrayIcon,
+    store: Store,
+    instance: Instance,
+    proxy: EventLoopProxy<Event>,
+    connections: HashMap<String, Connection>,
+    cleaning: HashMap<String, Cleanup>,
+    exiting: bool,
+    next_generation: u64,
+}
+
+fn activate(window: &Window, web: &WebView) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+    let _ = web.focus();
+}
+
+fn local_drag_pressed(window: &Window) -> bool {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MENU},
+        WindowsAndMessaging::GetForegroundWindow,
+    };
+    unsafe {
+        GetForegroundWindow() as isize == window.hwnd()
+            && GetAsyncKeyState(i32::from(VK_MENU)) < 0
+            && GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0
+    }
+}
+
+impl App {
+    fn refresh(&self, error: Option<&str>) -> Result<()> {
+        let menu = Menu::new();
+        menu.append(&MenuItem::with_id("manager", "管理应用…", true, None))?;
+        for p in &self.store.profiles {
+            menu.append(&IconMenuItem::with_id(
+                format!("open:{}", p.id),
+                p.name.replace('&', "&&"),
+                true,
+                icons::menu_icon(p),
+                None,
+            ))?;
+        }
+        if !self.connections.is_empty() {
+            let reconnect = Submenu::new("重新连接", true);
+            let fullscreen = Submenu::new("切换全屏", true);
+            let controls = Submenu::new("显示 / 隐藏工具栏（F10）", true);
+            let frame = Submenu::new("窗口边框", true);
+            for c in self.connections.values().filter(|c| c.closing.is_none()) {
+                let name = c.profile.name.replace('&', "&&");
+                reconnect.append(&MenuItem::with_id(
+                    format!("reload:{}", c.profile.id),
+                    &name,
+                    true,
+                    None,
+                ))?;
+                fullscreen.append(&MenuItem::with_id(
+                    format!("fullscreen:{}", c.profile.id),
+                    &name,
+                    true,
+                    None,
+                ))?;
+                controls.append(&MenuItem::with_id(
+                    format!("tools:{}", c.profile.id),
+                    &name,
+                    true,
+                    None,
+                ))?;
+                let mode = if c.profile.borderless {
+                    "显示边框"
+                } else {
+                    "切换无边框"
+                };
+                frame.append(&MenuItem::with_id(
+                    format!("frame:{}", c.profile.id),
+                    format!("{name} · {mode}"),
+                    true,
+                    None,
+                ))?;
+            }
+            menu.append(&reconnect)?;
+            menu.append(&fullscreen)?;
+            menu.append(&controls)?;
+            menu.append(&frame)?;
+        }
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&MenuItem::with_id("exit", "退出 Keyhole", true, None))?;
+        self.tray.set_menu(Some(Box::new(menu)));
+        let ids: Vec<_> = self.connections.keys().cloned().collect();
+        manager::refresh(&self.manager_web, &self.store.profiles, &ids, error)
+    }
+
+    fn show_manager(&self) {
+        activate(&self.manager_window, &self.manager_web);
+    }
+
+    fn profile(&self, id: &str) -> Result<&Profile> {
+        self.store
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow!("这个连接已删除。"))
+    }
+
+    fn open(&mut self, id: &str, target: &Target) -> Result<()> {
+        ensure!(
+            !self.cleaning.contains_key(id),
+            "浏览器正在清理，请稍后重新打开。"
+        );
+        if let Some(c) = self.connections.get(id) {
+            ensure!(c.closing.is_none(), "窗口正在关闭，请稍后重新打开。");
+            activate(&c.window, &c.web);
+            return Ok(());
+        }
+        let p = self.profile(id)?.clone();
+        if !p.remember_login {
+            profiles::clear_data(&p)?;
+        }
+        let mut builder = WindowBuilder::new()
+            .with_title(&p.name)
+            .with_visible(false)
+            .with_decorations(!p.borderless)
+            .with_window_icon(icons::window_icon(Some(&p)))
+            .with_inner_size(LogicalSize::new(1080., 720.));
+        if let Some(s) = &p.window {
+            let visible = target.available_monitors().any(|m| {
+                let pos = m.position();
+                let size = m.size();
+                i64::from(s.x) + i64::from(s.width) > i64::from(pos.x) + 40
+                    && i64::from(s.y) >= i64::from(pos.y) - 20
+                    && i64::from(s.x) < i64::from(pos.x) + i64::from(size.width) - 40
+                    && i64::from(s.y) < i64::from(pos.y) + i64::from(size.height) - 40
+            });
+            if visible {
+                builder = builder
+                    .with_position(PhysicalPosition::new(s.x, s.y))
+                    .with_inner_size(PhysicalSize::new(
+                        s.width.clamp(240, 8192),
+                        s.height.clamp(160, 8192),
+                    ));
+            }
+            builder = builder.with_maximized(s.maximized);
+        }
+        let window = builder.build(target)?;
+        let web = remote::open(&window, &p, &profiles::data_dir(&p)?, self.proxy.clone())?;
+        icons::identify_window(&p, &window)?;
+        activate(&window, &web);
+        self.next_generation += 1;
+        self.connections.insert(
+            id.to_owned(),
+            Connection {
+                web,
+                window,
+                profile: p,
+                closing: None,
+                after_close: None,
+                forget_session: false,
+                generation: self.next_generation,
+            },
+        );
+        self.refresh(None)
+    }
+
+    fn close(&mut self, id: &str, after: Option<Event>) -> Result<()> {
+        let Some(c) = self.connections.get_mut(id) else {
+            return Ok(());
+        };
+        ensure!(c.closing.is_none(), "窗口正在关闭。");
+        if let Some(saved) = self.store.profiles.iter_mut().find(|p| p.id == id) {
+            if !c.window.is_minimized() && c.window.fullscreen().is_none() {
+                if !c.window.is_maximized() {
+                    if let Ok(pos) = c.window.outer_position() {
+                        let size = c.window.inner_size();
+                        saved.window = Some(Placement {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width,
+                            height: size.height,
+                            maximized: false,
+                        });
+                    }
+                } else if let Some(s) = &mut saved.window {
+                    s.maximized = true;
+                }
+            }
+        }
+        c.closing = Some(Instant::now() + Duration::from_secs(8));
+        c.after_close = after;
+        c.window.set_visible(false);
+        let proxy = self.proxy.clone();
+        let key = id.to_owned();
+        let generation = c.generation;
+        if remote::prepare_close(&c.web, &c.profile, move || {
+            let _ = proxy.send_event(Event::Closed(key, generation));
+        })
+        .is_err()
+        {
+            c.forget_session = true;
+            let _ = self
+                .proxy
+                .send_event(Event::Closed(id.to_owned(), generation));
+        }
+        Ok(())
+    }
+
+    fn closed(&mut self, id: &str, generation: u64, timed_out: bool) -> Result<()> {
+        if !self
+            .connections
+            .get(id)
+            .is_some_and(|c| c.closing.is_some() && c.generation == generation)
+        {
+            return Ok(());
+        }
+        let c = self.connections.remove(id).unwrap();
+        drop(c.web);
+        icons::release_window(&c.window);
+        drop(c.window);
+        if !c.profile.remember_login || c.forget_session || timed_out {
+            let now = Instant::now();
+            self.cleaning.insert(
+                id.to_owned(),
+                Cleanup {
+                    profile: c.profile,
+                    after: c.after_close,
+                    next: now,
+                    deadline: now + Duration::from_secs(10),
+                },
+            );
+            self.retry_cleanup()
+        } else {
+            self.finish_close(c.after_close)
+        }
+    }
+
+    fn finish_close(&self, after: Option<Event>) -> Result<()> {
+        self.store.save()?;
+        if !self.exiting {
+            if let Some(event) = after {
+                let _ = self.proxy.send_event(event);
+            }
+            self.refresh(None)?;
+        }
+        Ok(())
+    }
+
+    fn retry_cleanup(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let due: Vec<_> = self
+            .cleaning
+            .iter()
+            .filter(|(_, s)| s.next <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            let s = self.cleaning.get_mut(&id).unwrap();
+            match profiles::clear_data(&s.profile) {
+                Ok(()) => {
+                    let s = self.cleaning.remove(&id).unwrap();
+                    self.finish_close(s.after)?;
+                }
+                Err(_) if now < s.deadline => s.next = now + Duration::from_millis(200),
+                Err(err) => {
+                    self.cleaning.remove(&id);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, action: Action, target: &Target) -> Result<()> {
+        let affected = match &action {
+            Action::Delete { id } | Action::Save { id: Some(id), .. } => Some(id.clone()),
+            _ => None,
+        };
+        if let Some(id) = &affected {
+            ensure!(
+                !self.cleaning.contains_key(id),
+                "正在清理连接，请稍后再试。"
+            );
+            if self.connections.contains_key(id) {
+                return self.close(id, Some(Event::Manager(action)));
+            }
+        }
+        let completed = match &action {
+            Action::Save { .. } => Some("save"),
+            Action::Delete { .. } => Some("delete"),
+            Action::Shortcut { .. } => Some("shortcut"),
+            _ => None,
+        };
+        match action {
+            Action::Ready => (),
+            Action::Open { id } => return self.open(&id, target),
+            Action::Shortcut { id } => icons::shortcut(self.profile(&id)?)?,
+            Action::Delete { id } => {
+                let old = self.profile(&id)?.clone();
+                self.store.remove(&id)?;
+                icons::forget(&old)?;
+            }
+            Action::Save {
+                id,
+                name,
+                url,
+                remember_login,
+                remember_password,
+                password,
+                fit_window,
+                close_to_tray,
+            } => {
+                let old = id.as_deref().and_then(|k| self.profile(k).ok()).cloned();
+                let saved = self.store.upsert_with_preferences(
+                    id.as_deref(),
+                    &name,
+                    &url,
+                    remember_login,
+                    password.as_deref(),
+                    remember_password,
+                    Some(fit_window),
+                    Some(close_to_tray),
+                )?;
+                if let Some(old) = old {
+                    if !profiles::same_origin(&old.url, &self.profile(&saved)?.url) {
+                        icons::forget(&old)?;
+                    }
+                }
+            }
+        }
+        self.refresh(None)?;
+        if let Some(action) = completed {
+            manager::completed(&self.manager_web, action)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: Event, target: &Target) -> Result<()> {
+        if self.exiting && !matches!(event, Event::Closed(..)) {
+            return Ok(());
+        }
+        match event {
+            Event::Manager(action) => self.action(action, target)?,
+            Event::Launch(Command::Open(id)) => self.open(&id, target)?,
+            Event::Launch(Command::Manager) => self.show_manager(),
+            Event::Activation => {
+                for launch in self.instance.drain()? {
+                    self.handle(Event::Launch(launch), target)?;
+                }
+            }
+            Event::Tray(id) if id == "manager" => self.show_manager(),
+            Event::Tray(id) if id == "exit" => {
+                self.exiting = true;
+                self.manager_window.set_visible(false);
+                for key in self.connections.keys().cloned().collect::<Vec<_>>() {
+                    if self.connections[&key].closing.is_none() {
+                        self.close(&key, None)?;
+                    }
+                }
+            }
+            Event::Tray(key) => {
+                if let Some(id) = key.strip_prefix("open:") {
+                    self.open(id, target)?;
+                } else if let Some(id) = key.strip_prefix("reload:") {
+                    self.handle(Event::Reconnect(id.to_string()), target)?;
+                } else if let Some(id) = key.strip_prefix("fullscreen:") {
+                    self.handle(Event::Fullscreen(id.to_string()), target)?;
+                } else if let Some(id) = key.strip_prefix("tools:") {
+                    if let Some(c) = self.connections.get(id) {
+                        activate(&c.window, &c.web);
+                        c.web.evaluate_script("window.keyholeToggleToolbar?.()")?;
+                    }
+                } else if let Some(id) = key.strip_prefix("frame:") {
+                    if let Some(c) = self.connections.get_mut(id) {
+                        c.profile.borderless = !c.profile.borderless;
+                        c.window.set_decorations(!c.profile.borderless);
+                        if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
+                            p.borderless = c.profile.borderless;
+                        }
+                        self.store.save()?;
+                        self.refresh(None)?;
+                    }
+                }
+            }
+            Event::Closed(id, generation) => self.closed(&id, generation, false)?,
+            Event::Fullscreen(id) => {
+                if let Some(c) = self.connections.get(&id) {
+                    c.window.set_fullscreen(
+                        c.window
+                            .fullscreen()
+                            .is_none()
+                            .then(|| Fullscreen::Borderless(c.window.current_monitor())),
+                    );
+                }
+            }
+            Event::Drag(id) => {
+                if let Some(c) = self.connections.get(&id) {
+                    if c.closing.is_none()
+                        && local_drag_pressed(&c.window)
+                        && c.window.fullscreen().is_none()
+                    {
+                        c.window.drag_window()?;
+                    }
+                }
+            }
+            Event::Resize(id, direction) => {
+                if let Some(c) = self.connections.get(&id) {
+                    if c.closing.is_none()
+                        && local_drag_pressed(&c.window)
+                        && c.window.fullscreen().is_none()
+                        && !c.window.is_maximized()
+                    {
+                        c.window.drag_resize_window(direction)?;
+                    }
+                }
+            }
+            Event::Fit(id, w, h) => {
+                if let Some(c) = self.connections.get(&id) {
+                    if c.closing.is_none()
+                        && c.profile.fit_window
+                        && c.window.fullscreen().is_none()
+                        && !c.window.is_maximized()
+                        && (120..=8192).contains(&w)
+                        && (88..=8192).contains(&h)
+                    {
+                        c.window.set_inner_size(LogicalSize::new(w, h));
+                    }
+                }
+            }
+            Event::Reconnect(id) => {
+                if self
+                    .connections
+                    .get(&id)
+                    .is_some_and(|c| c.closing.is_none())
+                {
+                    self.close(&id, Some(Event::Launch(Command::Open(id.clone()))))?;
+                }
+            }
+            Event::Icon(id, bytes) => {
+                if let Some(c) = self.connections.get(&id) {
+                    if c.closing.is_none() && icons::store_icon(&c.profile, &bytes)? {
+                        c.window
+                            .set_window_icon(icons::window_icon(Some(&c.profile)));
+                        self.refresh(None)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = instance::command(&args)?;
+    let Some(instance) = Instance::acquire(&command)? else {
+        return Ok(());
+    };
+    let store = Store::load()?;
+    let event_loop = EventLoopBuilder::<Event>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let manager_window = WindowBuilder::new()
+        .with_title("Keyhole · 应用连接")
+        .with_window_icon(icons::window_icon(None))
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(940., 630.))
+        .with_min_inner_size(LogicalSize::new(480., 400.))
+        .build(&event_loop)?;
+    let manager_web = manager::open(&manager_window, proxy.clone())?;
+    let tray = TrayIconBuilder::new()
+        .with_icon(icons::tray_icon()?)
+        .with_tooltip("Keyhole · 应用连接")
+        .with_menu_on_left_click(false)
+        .build()?;
+    let mp = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        let _ = mp.send_event(Event::Tray(e.id.0));
+    }));
+    let tp = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if matches!(
+            e,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+        ) {
+            let _ = tp.send_event(Event::Tray("manager".into()));
+        }
+    }));
+    instance.listen(proxy.clone())?;
+    let mut app = App {
+        manager_web,
+        manager_window,
+        tray,
+        store,
+        instance,
+        proxy: proxy.clone(),
+        connections: HashMap::new(),
+        cleaning: HashMap::new(),
+        exiting: false,
+        next_generation: 0,
+    };
+    app.refresh(None)?;
+    let _ = proxy.send_event(Event::Launch(command));
+    event_loop.run(move |event, target, flow| {
+        let result = match event {
+            TaoEvent::UserEvent(e) => app.handle(e, target),
+            TaoEvent::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } if window_id == app.manager_window.id() => {
+                if app.connections.is_empty() {
+                    app.handle(Event::Tray("exit".into()), target)
+                } else {
+                    app.manager_window.set_visible(false);
+                    Ok(())
+                }
+            }
+            TaoEvent::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } => {
+                if let Some((id, c)) = app
+                    .connections
+                    .iter()
+                    .find(|(_, c)| c.window.id() == window_id)
+                {
+                    if c.profile.close_to_tray {
+                        c.window.set_visible(false);
+                        Ok(())
+                    } else {
+                        let id = id.clone();
+                        app.close(&id, None)
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            TaoEvent::WindowEvent {
+                event: WindowEvent::Focused(true),
+                window_id,
+                ..
+            } => {
+                if let Some(c) = app
+                    .connections
+                    .values()
+                    .find(|c| c.window.id() == window_id)
+                {
+                    let _ = c.web.focus();
+                }
+                Ok(())
+            }
+            TaoEvent::NewEvents(_) => {
+                let expired: Vec<_> = app
+                    .connections
+                    .iter()
+                    .filter(|(_, c)| c.closing.is_some_and(|t| Instant::now() >= t))
+                    .map(|(id, c)| (id.clone(), c.generation))
+                    .collect();
+                expired
+                    .into_iter()
+                    .try_for_each(|(id, g)| app.closed(&id, g, true))
+                    .and_then(|()| app.retry_cleanup())
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            app.show_manager();
+            let _ = app.refresh(Some(&e.to_string()));
+        }
+        *flow = if app.exiting && app.connections.is_empty() && app.cleaning.is_empty() {
+            ControlFlow::Exit
+        } else if let Some(t) = app
+            .connections
+            .values()
+            .filter_map(|c| c.closing)
+            .chain(app.cleaning.values().map(|s| s.next))
+            .min()
+        {
+            ControlFlow::WaitUntil(t)
+        } else {
+            ControlFlow::Wait
+        };
+    })
+}
+
+fn main() {
+    if let Err(e) = run() {
+        let message: Vec<_> = format!("Keyhole 无法启动。\n\n{e:#}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let title: Vec<_> = "Keyhole".encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                0x10,
+            );
+        }
+    }
+}

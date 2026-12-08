@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keyhole · 应用连接</title>
+  <style>/* MANAGER_CSS */</style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand"><span aria-hidden="true" class="keyhole"></span>Keyhole</div>
+      <div class="heading"><h1>应用连接</h1><button class="primary" id="add" disabled>＋ 添加应用</button></div>
+    </header>
+    <div id="notice" role="alert" hidden></div>
+    <div id="list" role="list" aria-label="应用连接"></div>
+    <div class="empty" id="empty" hidden><h2>添加第一个应用</h2><p>填写 Mac 上的 Keyhole 服务地址，即可从这里打开远端应用。</p></div>
+  </main>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form id="editor-form" autocomplete="off">
+      <h2 id="editor-title">添加应用</h2>
+      <label class="field" for="name">应用名称</label>
+      <input id="name" list="suggestions" maxlength="120" required placeholder="例如 微信、Telegram 或 Claude">
+      <datalist id="suggestions"><option value="微信"></option><option value="Telegram"></option><option value="Claude"></option></datalist>
+      <label class="field" for="address">Keyhole 服务地址</label>
+      <input id="address" spellcheck="false" autocapitalize="none" required placeholder="https://example.com">
+      <p class="hint">请填写对应的 Keyhole 地址。这个连接显示的应用由 Mac 服务端的目标设置决定。</p>
+      <fieldset>
+        <legend>登录</legend>
+        <label class="check"><input type="checkbox" id="remember-login">保留此连接的登录状态</label>
+        <label class="check"><input type="checkbox" id="remember-password">记住 Keyhole 服务密码</label>
+        <div id="password-area" hidden>
+          <label class="field" for="password">服务密码</label>
+          <input type="password" id="password" autocomplete="new-password" maxlength="1024">
+          <p class="hint" id="password-hint"></p>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>窗口</legend>
+        <p class="hint">远端窗口默认无边框。F10 显示工具栏，F11 切换全屏。按住 Alt 拖动可移动窗口。</p>
+        <label class="check"><input type="checkbox" id="fit-window">窗口跟随画面比例</label>
+        <label class="check"><input type="checkbox" id="close-to-tray">关闭窗口时隐藏到托盘</label>
+      </fieldset>
+      <p class="error" id="editor-error" role="alert" hidden></p>
+      <footer><button type="button" id="cancel-edit">取消</button><button class="primary" type="submit" id="save">保存</button></footer>
+    </form>
+  </dialog>
+  <dialog id="deletion" aria-labelledby="delete-title">
+    <h2 id="delete-title">删除应用连接？</h2>
+    <p id="delete-message"></p>
+    <p class="error" id="delete-error" role="alert" hidden></p>
+    <footer><button type="button" id="cancel-delete" autofocus>取消</button><button class="danger" id="confirm-delete">删除连接</button></footer>
+  </dialog>
+</body>
+</html>
