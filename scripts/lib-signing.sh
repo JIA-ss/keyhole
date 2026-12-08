@@ -44,5 +44,6 @@ run_with_timeout() {
 
 # requirement_for <bundle id> <sha1 of the leaf certificate, hex>
 requirement_for() {
-  printf 'identifier "%s" and certificate leaf = H"%s"' "$1" "$2"
+  # codesign prints the hash in lower case; compare in that form.
+  printf 'identifier "%s" and certificate leaf = H"%s"' "$1" "$(printf '%s' "$2" | tr 'A-F' 'a-f')"
 }
