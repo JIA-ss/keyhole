@@ -1040,12 +1040,21 @@ test('opening or restoring the viewer never presents an old input warning as a n
     assert.equal(await page.eval("document.querySelectorAll('#toasts .toast').length"), 0);
     c.sendJSON({ t: 'state', target: 'visible', session: 'ok', perm: { capture: true, input: true }, capture: 'running',
       input: 'on', mode: 'background', controller: true, viewers: 0,
-      backgroundInputOff: { wheel: 'background_focus_changed', text: 'background_profile_off' } });
+      backgroundInputOff: { pointer: 'background_focus_changed', wheel: 'background_focus_changed', text: 'background_profile_off' } });
     await page.waitFor("document.querySelector('#input-limits-description').textContent.includes('重启 Mac')");
     const status = await text(page, 'input-limits-description');
     assert.match(status, /前台应用切换.*滚动/);
     assert.match(status, /应用的配置未启用文字输入/);
     assert.doesNotMatch(status, /没有提供原因/);
+    await page.click(rect.left + 80, rect.top + 80);
+    await settle(page);
+    await page.eval("document.getElementById('toolbar').hidden = true");
+    c.sendJSON({ t: 'note', kind: 'pointer', why: 'background_focus_changed', n: 1 });
+    await page.waitFor("!!document.querySelector('#toasts .toast button')");
+    const clicksBeforeRecovery = c.of('b').length;
+    await page.clickOn('#toasts .toast button');
+    await page.waitFor("document.querySelector('#dlg-input-limits').open");
+    assert.equal(c.of('b').length, clicksBeforeRecovery, 'opening local recovery options must not click the Mac');
   } finally {
     await page.close();
   }

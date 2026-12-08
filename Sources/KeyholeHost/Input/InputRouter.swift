@@ -108,8 +108,12 @@ public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, 
     public struct Reactions {
         /// Puts the real cursor back.
         public var warpCursor: (CGPoint) -> Void = { _ in }
-        /// Brings the previous front process back.
-        public var revertFront: (pid_t) -> Void = { _ in }
+        /// Brings the previous front process back. A custom callback cannot confirm the outcome.
+        public var revertFront: (pid_t) -> Void = { _ in } {
+            didSet { restoreObservedFront = nil }
+        }
+        /// The live backend verifies the observed front PID and the result of its activation step.
+        var restoreObservedFront: ((_ previous: pid_t, _ observed: pid_t) -> Activation.Outcome)?
         /// The primer moved the cursor: remember it for this host.
         public var primerLeaked: () -> Void = {}
 
@@ -196,6 +200,15 @@ public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, 
     private var keyRoutes: [UInt16: KeyRoute] = [:]
     private var draining = false
     private var tickCount = 0
+
+    // At most one confirmed restore per action kind. Each pending observation captures its
+    // starting index, so only restores during that observation can affect its comparison.
+    private struct ConfirmedFrontRestore {
+        let before: SideEffectSample
+        let hidIdle: TimeInterval
+        let restoredPid: pid_t
+    }
+    private var frontRestores: [ConfirmedFrontRestore] = []
 
     public var text = TextInjector()
     /// The transfer feature (docs/transfer.md): told before input is posted, and asked to put
@@ -886,15 +899,36 @@ public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, 
 
     private func observe(_ monitor: SideEffectMonitor?, before: SideEffectSample?, kind: ActionKind, epoch: UInt64, announce: Bool) {
         guard let monitor, let before else { return }
+        let firstRestore = frontRestores.count
         for delay in SideEffectMonitor.checkDelays {
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.jobs.epoch == epoch, self.shared.value.mode == .background else { return }
-                self.handle(monitor.check(since: before), kind: kind, epoch: epoch, announce: announce)
+                let now = monitor.reading()
+                let elapsed = now.sample.at - before.at
+                guard elapsed >= 0, now.hidIdle >= elapsed else { return }
+                var baseline = before
+                var changedBeforeRestore = false
+                for restore in self.frontRestores.dropFirst(firstRestore) {
+                    guard let old = baseline.frontPid, let displaced = restore.before.frontPid else { break }
+                    let changes = SideEffectMonitor.evaluate(before: baseline, after: restore.before, hidIdleSeconds: restore.hidIdle)
+                    if changes.contains(.frontChanged(from: old, to: displaced)) { changedBeforeRestore = true }
+                    // Compare subsequent focus against the app Keyhole actually restored. Keep
+                    // the original time and cursor for local HID and cursor-leak checks.
+                    baseline.frontPid = restore.restoredPid
+                }
+                let effects = SideEffectMonitor.evaluate(before: baseline, after: now.sample, hidIdleSeconds: now.hidIdle)
+                self.handle(effects, observed: now.sample, hidIdle: now.hidIdle, kind: kind, epoch: epoch, announce: announce)
+                if changedBeforeRestore, now.sample.frontPid != nil, self.backgroundOff.value[kind] == nil {
+                    // The overlap also saw another change before the successful restoration.
+                    // Quarantine it without undoing that restoration.
+                    self.shared.withLock { $0.stats.sideEffects += 1 }
+                    self.quarantineFocusChange(kind, epoch: epoch, announce: announce)
+                }
             }
         }
     }
 
-    private func handle(_ effects: [SideEffect], kind: ActionKind, epoch: UInt64, announce: Bool) {
+    private func handle(_ effects: [SideEffect], observed: SideEffectSample, hidIdle: TimeInterval, kind: ActionKind, epoch: UInt64, announce: Bool) {
         guard jobs.epoch == epoch, shared.value.mode == .background else { return }
         for effect in effects {
             shared.withLock { $0.stats.sideEffects += 1 }
@@ -904,14 +938,29 @@ public final class InputRouter: InputSink, WindowGestureSink, ScopedInputNotes, 
                 reactions.warpCursor(from)
                 reactions.primerLeaked()
                 log.warn("side effect: the real cursor moved; the primer move is now off")
-            case .frontChanged(let from, _):
+            case .frontChanged(let from, let to):
                 guard backgroundOff.value[kind] == nil else { continue }
-                reactions.revertFront(from)
-                disable(kind, reason: .backgroundFocusChanged)
-                if announce { report(kind.noteKind, .backgroundFocusChanged, epoch: epoch) }
-                log.warn("front application changed after background input; background action disabled", ["kind": kind.noteKind])
+                let outcome: Activation.Outcome
+                if let restore = reactions.restoreObservedFront {
+                    outcome = restore(from, to)
+                } else {
+                    reactions.revertFront(from)
+                    outcome = .failed
+                }
+                guard jobs.epoch == epoch, shared.value.mode == .background else { return }
+                if case .activated = outcome {
+                    frontRestores.append(ConfirmedFrontRestore(before: observed, hidIdle: hidIdle, restoredPid: from))
+                }
+                quarantineFocusChange(kind, epoch: epoch, announce: announce)
             }
         }
+    }
+
+    private func quarantineFocusChange(_ kind: ActionKind, epoch: UInt64, announce: Bool) {
+        guard jobs.epoch == epoch, shared.value.mode == .background else { return }
+        disable(kind, reason: .backgroundFocusChanged)
+        if announce { report(kind.noteKind, .backgroundFocusChanged, epoch: epoch) }
+        log.warn("front application changed after background input; background action disabled", ["kind": kind.noteKind])
     }
 
     // MARK: Pointer
