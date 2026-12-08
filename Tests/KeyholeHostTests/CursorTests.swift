@@ -52,13 +52,19 @@ final class CursorTests: XCTestCase {
         let pointer = ResolvedPointer(pid: 12, windowId: 7, windowRect: rect, global: position, local: position)
         let target = WindowRect(id: 7, pid: 12, layer: 0, rect: rect, cls: .standard)
         var windows = WindowSnapshot(takenAt: 0, all: [target], target: [target], displays: [rect])
-        XCTAssertTrue(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows))
-        XCTAssertFalse(TakeoverCheck.ownsCursorWindow(pointer, at: CGPoint(x: 30, y: 30), in: windows))
+        let rawHit: (WindowSnapshot, CGPoint) -> WindowRect? = { TakeoverCheck.topmost(at: $1, in: $0.all) }
+        XCTAssertTrue(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows, hitTest: rawHit))
+        XCTAssertFalse(TakeoverCheck.ownsCursorWindow(pointer, at: CGPoint(x: 30, y: 30), in: windows, hitTest: rawHit))
         for front in [WindowRect(id: 8, pid: 13, layer: 0, rect: rect, cls: .foreign),
                       WindowRect(id: 9, pid: 12, layer: 0, rect: rect, cls: .standard),
                       WindowRect(id: 7, pid: 12, layer: 0, rect: rect, cls: .filePanel)] {
             windows.all = [front, target]
-            XCTAssertFalse(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows))
+            XCTAssertFalse(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows, hitTest: rawHit))
         }
+        let dock = WindowRect(id: 10, pid: 13, layer: 20, rect: rect, cls: .foreign)
+        windows.all = [dock, target]
+        XCTAssertTrue(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows, hitTest: { _, _ in target }))
+        XCTAssertFalse(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows, hitTest: { _, _ in dock }))
+        XCTAssertFalse(TakeoverCheck.ownsCursorWindow(pointer, at: position, in: windows, hitTest: { _, _ in nil }))
     }
 }

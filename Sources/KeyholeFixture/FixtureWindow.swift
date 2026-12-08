@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 /// Colours and layout of the fixture's main window. Everything is in points relative to the top-left
 /// corner of the window content, so a test can compute where each colour must appear in the stream.
@@ -593,12 +594,48 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let top = visibleWindows().first(where: { $0.rect.contains(center) }) else { return ("none", [:]) }
         if top.id == second.windowNumber { return ("secondary", [:]) }
         if top.id == window.windowNumber { return ("main", [:]) }
-        let bundle = NSRunningApplication(processIdentifier: top.pid)?.bundleIdentifier
+        let owner = NSRunningApplication(processIdentifier: top.pid)
+        let bundle = owner?.bundleIdentifier
         let ownerClass: String
         if let bundle, bundle.hasPrefix("com.apple.") { ownerClass = bundle }
         else if bundle != nil { ownerClass = "third-party-app" }
         else { ownerClass = "unbundled-or-system" }
-        return ("other", ["layer": top.layer, "bounds": list(top.rect), "ownerClass": ownerClass])
+        var cover: [String: Any] = ["layer": top.layer, "bounds": list(top.rect), "ownerClass": ownerClass]
+        if bundle == "com.apple.dock" {
+            cover["ownerPID"] = Int(top.pid)
+            cover["systemDockExecutable"] = owner?.executableURL?.standardizedFileURL.path ==
+                "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+        }
+        return ("other", cover)
+    }
+
+    private func nativeHitAtSecondCenter() -> [String: Any] {
+        guard let second, second.isVisible else { return [:] }
+        let appKitPoint = NSPoint(x: second.frame.midX, y: second.frame.midY)
+        let id = NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0)
+        var out: [String: Any] = ["mouseWindow": id]
+        if let row = visibleWindows().first(where: { $0.id == id }) { out["mousePID"] = Int(row.pid) }
+        guard AXIsProcessTrusted() else { out["axStatus"] = "notTrusted"; return out }
+        let point = cgRect(second.frame)
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.2)
+        var hit: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(system, Float(point.midX), Float(point.midY), &hit)
+        out["axStatus"] = status.rawValue
+        guard status == .success, let hit else { return out }
+        var pid: pid_t = 0
+        if AXUIElementGetPid(hit, &pid) == .success { out["axPID"] = Int(pid) }
+        AXUIElementSetMessagingTimeout(hit, 0.2)
+        typealias WindowLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> Int32
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return out }
+        var holder: CFTypeRef?
+        var idAX = CGWindowID(0)
+        let lookup = unsafeBitCast(symbol, to: WindowLookup.self)
+        if AXUIElementCopyAttributeValue(hit, kAXWindowAttribute as CFString, &holder) == .success,
+           let holder, CFGetTypeID(holder) == AXUIElementGetTypeID(),
+           lookup(holder as! AXUIElement, &idAX) == 0 { out["axWindow"] = Int(idAX) }
+        else if lookup(hit, &idAX) == 0 { out["axWindow"] = Int(idAX) }
+        return out
     }
 
     /// A control's frame in points from the top-left corner of the window frame.
@@ -877,6 +914,7 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
             let (owner, cover) = secondPointStatus()
             reply["ownerAtSecondCenter"] = owner
             reply["cover"] = cover
+            reply["inputHit"] = nativeHitAtSecondCenter()
             reply["secondaryKey"] = second?.isKeyWindow ?? false
             if let screen = window.screen { reply["visibleArea"] = list(cgRect(screen.visibleFrame)) }
             if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { reply["systemFrontPID"] = Int(pid) }

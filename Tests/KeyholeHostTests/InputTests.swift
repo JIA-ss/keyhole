@@ -413,28 +413,15 @@ final class BackgroundBackendTests: XCTestCase {
         XCTAssertEqual(backend.id, .bgSkyLight)
     }
 
-    func testScopedClickUsesOnlyTheSelectedWindowsFocusRecordAndPress() throws {
+    func testScopedChromiumClickNeverPrimesOutsideTheWindowOrChangesFocus() throws {
         let (backend, poster, _, sleeps) = make(.init(recipe: .chromium, primer: true))
         XCTAssertThrowsError(try backend.postPreview(.click(count: 1), at: pointer, check: { .notController }))
         XCTAssertTrue(poster.entries.isEmpty)
         try backend.postPreview(.click(count: 1), at: pointer, check: { nil })
-        XCTAssertEqual(poster.entries.count, 3)
-        XCTAssertEqual(poster.entries.first, .record(focus: true, windowId: pointer.windowId))
+        XCTAssertEqual(poster.entries.count, 2)
         XCTAssertEqual(poster.events.map(\.kind), [.mouseDown, .mouseUp])
         XCTAssertTrue(poster.events.allSatisfy { $0.pid == 500 && $0.windowId == 7 && $0.local == pointer.local })
         XCTAssertEqual(sleeps(), [BackgroundBackend.clickGap])
-    }
-
-    func testRevokingTheScopedClickAfterTargetFocusPreventsItsDown() throws {
-        let (backend, poster, _, sleeps) = make()
-        var checks = 0
-        XCTAssertThrowsError(try backend.postPreview(.click(count: 1), at: pointer, check: {
-            checks += 1
-            return checks == 1 ? nil : .notController
-        }))
-        XCTAssertEqual(poster.entries, [.record(focus: true, windowId: pointer.windowId)])
-        XCTAssertTrue(poster.events.isEmpty)
-        XCTAssertTrue(sleeps().isEmpty)
     }
 
     func testAnUpThatComesLateIsNotDelayed() throws {
@@ -1332,7 +1319,10 @@ final class TakeoverTests: XCTestCase {
         XCTAssertTrue(TakeoverCheck.localActivity(hidIdleSeconds: 0.05, sinceOwnPost: 0.30))
     }
 
-    private func make(idle: TimeInterval = 100, snapshot: (() -> WindowSnapshot)? = nil, panelGuard: PanelGuarding? = nil)
+    private func make(idle: TimeInterval = 100, snapshot: (() -> WindowSnapshot)? = nil, panelGuard: PanelGuarding? = nil,
+                      hitTest: @escaping (WindowSnapshot, CGPoint, CGWindowID?) -> WindowRect? = { rows, point, _ in
+                          TakeoverCheck.topmost(at: point, in: rows.all)
+                      })
         -> (TakeoverBackend, RecordingPoster, FakeProbe, ManualClock, Locked<Bool>, RecordingBackend) {
         let poster = RecordingPoster()
         let probe = FakeProbe()
@@ -1347,12 +1337,31 @@ final class TakeoverTests: XCTestCase {
         let backend = TakeoverBackend(
             background: background, poster: poster, factory: EventFactory(skylight: nil), activation: activation, probe: probe,
             abortFlag: abort, snapshot: snapshot ?? { WindowSnapshot(takenAt: 0, all: windows, target: windows, displays: []) },
-            group: { [500] }, options: TakeoverBackend.Options(idleSeconds: 3), clock: clock, panelGuard: panelGuard)
+            group: { [500] }, options: TakeoverBackend.Options(idleSeconds: 3), clock: clock, panelGuard: panelGuard, hitTest: hitTest)
         return (backend, poster, probe, clock, abort, background)
     }
 
     private var pointer: ResolvedPointer {
         ResolvedPointer(pid: 500, windowId: 7, windowRect: target.rect, global: CGPoint(x: 400, y: 400), local: CGPoint(x: 300, y: 200))
+    }
+
+    func testTakeoverUsesConfirmedHitThroughDockAndRejectsUnprovenOrDifferentWindows() throws {
+        let expected = target
+        let dock = WindowRect(id: 80, pid: 58, layer: 20, rect: expected.rect, cls: .foreign)
+        let foreign = WindowRect(id: 81, pid: 600, layer: 0, rect: expected.rect, cls: .foreign)
+        let sibling = WindowRect(id: 82, pid: expected.pid, layer: 0, rect: expected.rect, cls: .standard)
+        let rows = WindowSnapshot(takenAt: 0, all: [dock, expected, foreign, sibling], target: [expected, sibling],
+                                  displays: [expected.rect])
+        let (accepted, poster, _, _, _, _) = make(snapshot: { rows }, hitTest: { _, _, _ in expected })
+        try accepted.hover(pointer, flags: [])
+        XCTAssertTrue(poster.entries.contains { if case .hid(let e) = $0 { return e.kind == .mouseMoved }; return false })
+        for result: WindowRect? in [dock, foreign, sibling, nil] {
+            let (refused, output, _, _, _, _) = make(snapshot: { rows }, hitTest: { _, _, _ in result })
+            XCTAssertThrowsError(try refused.hover(pointer, flags: [])) {
+                XCTAssertEqual(($0 as? BackendRefusal)?.reason, .outsideTarget)
+            }
+            XCTAssertFalse(output.entries.contains { if case .hid = $0 { return true }; return false })
+        }
     }
 
     func testTakeoverRechecksAnUnlistedMenuForEachPressAndRelease() throws {
@@ -1375,6 +1384,29 @@ final class TakeoverTests: XCTestCase {
         guardStub.onPointerClassification = { _, _ in all.insert(foreign, at: 0) }
         XCTAssertThrowsError(try backend.press(point, button: .left, down: true, count: 1, flags: []))
         XCTAssertEqual(poster.events.map(\.kind), [.mouseDown, .mouseUp])
+    }
+
+    func testTakeoverProvidesOnlyFreshPointSpecificMenuProofWhenCrossingDock() throws {
+        let menu = WindowRect(id: 8, pid: 500, layer: 3, rect: CGRect(x: 350, y: 350, width: 150, height: 150), cls: .unknown)
+        let dock = WindowRect(id: 80, pid: 58, layer: 20, rect: target.rect, cls: .foreign)
+        let rows = WindowSnapshot(takenAt: 0, all: [dock, menu, target], target: [menu, target], displays: [target.rect])
+        let guardStub = FakeGuard()
+        guardStub.classes[menu.id] = .popup
+        var provided: [CGWindowID?] = []
+        let (backend, poster, _, _, _, _) = make(snapshot: { rows }, panelGuard: guardStub, hitTest: { _, _, popupID in
+            provided.append(popupID)
+            return popupID == menu.id ? menu : nil
+        })
+        let point = ResolvedPointer(pid: menu.pid, windowId: menu.id, windowRect: menu.rect, global: pointer.global,
+                                    local: CGPoint(x: 50, y: 50), windowClass: .popup)
+        try backend.hover(point, flags: [])
+        XCTAssertEqual(provided, [menu.id, menu.id])
+        XCTAssertTrue(poster.entries.contains { if case .hid(let e) = $0 { return e.kind == .mouseMoved }; return false })
+        guardStub.classes[menu.id] = .filePanel
+        let before = poster.entries.count
+        XCTAssertThrowsError(try backend.hover(point, flags: []))
+        XCTAssertEqual(provided.count, 2)
+        XCTAssertFalse(poster.entries.dropFirst(before).contains { if case .hid = $0 { return true }; return false })
     }
 
     func testOnlyAnUnpressedMoveInTakeoverCanStartAHoverBurst() {

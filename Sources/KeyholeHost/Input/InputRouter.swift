@@ -905,9 +905,8 @@ public final class InputRouter: InputSink, WindowGestureSink, @unchecked Sendabl
             let local = CGPoint(x: x * picture.width, y: y * picture.height)
             let point = CGPoint(x: picture.minX + local.x, y: picture.minY + local.y)
             func topWindow() -> WindowRect? {
-                guard let top = environment.snapshotNow().all.first(where: {
-                    $0.layer >= 0 && WindowRules.isEligible(rect: $0.rect, alpha: $0.alpha) && $0.contains(point)
-                }), top.id == window.id, top.pid == window.pid, top.rect == picture,
+                guard let top = NativeWindowHit.front(in: environment.snapshotNow(), at: point),
+                   top.id == window.id, top.pid == window.pid, top.rect == picture,
                    top.layer == 0, top.cls == .standard else { return nil }
                 return top
             }

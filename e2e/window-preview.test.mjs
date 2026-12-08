@@ -99,7 +99,7 @@ test('an obscured standard window has independent pixels and only receives an ex
       const logs = (await Promise.all((await readdir(server.logDir)).map(f => readFile(path.join(server.logDir, f), 'utf8')))).join('\n');
       return JSON.stringify({
         main: state.window, secondary, frame: state.frame, secondaryFrame: state.second?.frame,
-        ownerAtCenter: state.ownerAtSecondCenter, cover: state.cover,
+        ownerAtCenter: state.ownerAtSecondCenter, cover: state.cover, inputHit: state.inputHit,
         active: state.active, key: state.key, secondaryKey: state.secondaryKey,
         beforeGesture: baseline, afterGesture: systemState(state),
         remoteState: text.filter(m => m.t === 'state').map(m => [m.session, m.mode, m.previewPointer]),
@@ -113,7 +113,12 @@ test('an obscured standard window has independent pixels and only receives an ex
     const waitForTarget = async (frontPID, requireKey) => {
       for (let tries = 0; tries < 50; tries++) {
         const state = await fixture.cmd('preview-status');
-        if (state.ownerAtSecondCenter === 'secondary' && state.systemFrontPID === frontPID && (!requireKey || state.secondaryKey)) return state;
+        if (state.inputHit.mouseWindow === secondary && state.inputHit.mousePID === fixture.pid &&
+            state.systemFrontPID === frontPID && (!requireKey || state.secondaryKey)) {
+          console.log(JSON.stringify({ expected: secondary, fixturePID: fixture.pid, inputHit: state.inputHit,
+            windowServerTop: state.ownerAtSecondCenter, cover: state.cover }));
+          return state;
+        }
         await sleep(100);
       }
       assert.fail('secondary did not reach required z-order and foreground state: ' + await diagnostic());

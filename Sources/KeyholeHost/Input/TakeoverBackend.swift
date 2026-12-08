@@ -36,8 +36,9 @@ public enum TakeoverCheck {
         all.first { $0.contains(point) }
     }
 
-    static func ownsCursorWindow(_ pointer: ResolvedPointer, at position: CGPoint, in windows: WindowSnapshot) -> Bool {
-        guard !cursorMoved(position, since: pointer.global), let top = topmost(at: position, in: windows.all) else { return false }
+    static func ownsCursorWindow(_ pointer: ResolvedPointer, at position: CGPoint, in windows: WindowSnapshot,
+                                 hitTest: (WindowSnapshot, CGPoint) -> WindowRect? = NativeWindowHit.front(in:at:)) -> Bool {
+        guard !cursorMoved(position, since: pointer.global), let top = hitTest(windows, position) else { return false }
         return top.id == pointer.windowId && top.pid == pointer.pid && top.cls.allowsPointer && windows.target.contains(top)
     }
 
@@ -139,6 +140,7 @@ public final class TakeoverBackend: InputBackend {
     private let abortFlag: Locked<Bool>
     /// A fresh snapshot of every on-screen window, front to back.
     private let snapshot: () -> WindowSnapshot
+    private let hitTest: (WindowSnapshot, CGPoint, CGWindowID?) -> WindowRect?
     private let panelGuard: PanelGuarding?
     private let group: () -> Set<pid_t>
     private let options: Options
@@ -153,7 +155,8 @@ public final class TakeoverBackend: InputBackend {
 
     public init(background: InputBackend, poster: EventPoster, factory: EventFactory, activation: Activation, probe: SystemProbe,
                 abortFlag: Locked<Bool>, snapshot: @escaping () -> WindowSnapshot, group: @escaping () -> Set<pid_t>,
-                options: Options, clock: any KeyholeClock, log: Log = .disabled, panelGuard: PanelGuarding? = nil) {
+                options: Options, clock: any KeyholeClock, log: Log = .disabled, panelGuard: PanelGuarding? = nil,
+                hitTest: ((WindowSnapshot, CGPoint, CGWindowID?) -> WindowRect?)? = nil) {
         self.background = background
         self.poster = poster
         self.factory = factory
@@ -161,6 +164,7 @@ public final class TakeoverBackend: InputBackend {
         self.probe = probe
         self.abortFlag = abortFlag
         self.snapshot = snapshot
+        self.hitTest = hitTest ?? NativeWindowHit.front(in:at:provenPopupID:)
         self.panelGuard = panelGuard
         self.group = group
         self.options = options
@@ -217,29 +221,39 @@ public final class TakeoverBackend: InputBackend {
     /// Step 4: the check before every HID post.
     private func check(_ p: ResolvedPointer) -> TakeoverCheck.Failure? {
         guard let burst else { return .aborted }
-        let live = snapshot()
-        var top = TakeoverCheck.topmost(at: p.global, in: live.all)
-        if p.windowClass == .popup {
-            guard let candidate = top, candidate.id == p.windowId, candidate.pid == p.pid,
-                  live.target.contains(candidate) else { return .covered }
-            if candidate.cls == .unknown {
-                guard !WindowRules.needsMask(cls: .unknown, rect: candidate.rect, maskFilePanels: true),
-                      panelGuard?.classifyPointer(candidate, at: p.global) == .popup else { return .blocked }
-                // AX can take time. Recheck z-order, identity and bounds before using the point proof.
-                let fresh = snapshot()
-                guard TakeoverCheck.topmost(at: p.global, in: fresh.all) == candidate,
-                      fresh.target.contains(candidate) else { return .covered }
-                top?.cls = .popup
-            }
+        func evaluate(_ top: WindowRect?, onMissing: TakeoverCheck.Failure = .covered) -> TakeoverCheck.Failure? {
+            let members = group()
+            let verdict = TakeoverCheck.evaluate(
+                abort: abortFlag.value,
+                localActivity: TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(),
+                                                          sinceOwnPost: clock.monotonic() - burst.lastOwnPost),
+                frontIsTarget: probe.frontPid().map(members.contains) ?? false,
+                topmost: top, group: members, cursor: probe.cursorPosition(), lastWarp: burst.lastWarp)
+            return verdict == .covered ? onMissing : verdict
         }
-        let now = clock.monotonic()
-        let members = group()
-        return TakeoverCheck.evaluate(
-            abort: abortFlag.value,
-            localActivity: TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: now - burst.lastOwnPost),
-            frontIsTarget: probe.frontPid().map(members.contains) ?? false,
-            topmost: top,
-            group: members, cursor: probe.cursorPosition(), lastWarp: burst.lastWarp)
+        var live = snapshot()
+        var provenPopupID: CGWindowID?
+        if p.windowClass == .popup, let menu = live.target.first(where: {
+            $0.pid == p.pid && $0.id == p.windowId && $0.cls == .unknown && $0.contains(p.global)
+        }) {
+            guard !WindowRules.needsMask(cls: .unknown, rect: menu.rect, maskFilePanels: true),
+                  panelGuard?.classifyPointer(menu, at: p.global) == .popup else { return evaluate(nil, onMissing: .blocked) }
+            live = snapshot()
+            guard live.target.contains(menu) else { return evaluate(nil) }
+            provenPopupID = menu.id
+        }
+        var top = hitTest(live, p.global, provenPopupID)
+        if let hit = top {
+            guard hit.pid == p.pid, hit.id == p.windowId, live.target.contains(hit) else { return evaluate(nil) }
+            if TakeoverCheck.topmost(at: p.global, in: live.all) != hit {
+                // Looking through a system surface can require a main-thread hit test. Re-read
+                // the stack before the HID post, including any new covering or protected window.
+                let fresh = snapshot()
+                guard fresh.target.contains(hit), hitTest(fresh, p.global, provenPopupID) == hit else { return evaluate(nil) }
+            }
+            if hit.cls == .unknown, hit.id == provenPopupID { top?.cls = .popup }
+        }
+        return evaluate(top)
     }
 
     /// Step 5: warp, then post at the HID tap.
@@ -280,7 +294,8 @@ public final class TakeoverBackend: InputBackend {
 
     private func guarded(_ p: ResolvedPointer) throws {
         if let failure = check(p) {
-            end(localUserActive: failure == .localActivity || failure == .cursorMoved || failure == .aborted)
+            end(localUserActive: failure == .localActivity || failure == .cursorMoved || failure == .aborted ||
+                burst.map { localUserTookOver($0, now: clock.monotonic()) } == true)
             throw BackendRefusal(failure.note, "takeover check failed")
         }
     }
@@ -295,7 +310,7 @@ public final class TakeoverBackend: InputBackend {
             return
         }
         let lastPost = burst.lastOwnPost
-        DispatchQueue.main.async { [group, snapshot, probe, clock, abortFlag] in
+        DispatchQueue.main.async { [group, snapshot, hitTest, probe, clock, abortFlag] in
             func ownsPointer() -> Bool {
                 let members = group()
                 guard !abortFlag.value, !probe.secureInputEnabled(),
@@ -303,7 +318,7 @@ public final class TakeoverBackend: InputBackend {
                       members.contains(pointer.pid), let position = probe.cursorPosition(),
                       !TakeoverCheck.localActivity(hidIdleSeconds: probe.hidIdleSeconds(), sinceOwnPost: clock.monotonic() - lastPost)
                 else { return false }
-                return TakeoverCheck.ownsCursorWindow(pointer, at: position, in: snapshot())
+                return TakeoverCheck.ownsCursorWindow(pointer, at: position, in: snapshot()) { hitTest($0, $1, nil) }
             }
             var shape: TargetCursor?
             if ownsPointer(), let recognized = SystemCursorShape.recognized(), ownsPointer() {
