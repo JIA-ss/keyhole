@@ -54,8 +54,6 @@ pub struct Profile {
     #[serde(default = "yes")]
     pub borderless: bool,
     #[serde(default)]
-    pub always_on_top: bool,
-    #[serde(default)]
     pub close_to_tray: bool,
     /// Local tray notification preference, in UTC seconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,7 +79,6 @@ impl Profile {
             remember_password: false,
             fit_window: true,
             borderless: true,
-            always_on_top: false,
             close_to_tray: true,
             snoozed_until: None,
             icon_path: String::new(),
@@ -367,16 +364,6 @@ impl Store {
             .find(|p| p.id == id)
             .context("找不到这个连接")?;
         profile.snoozed_until = until;
-        self.commit(next)
-    }
-
-    pub fn set_always_on_top(&mut self, id: &str, pinned: bool) -> Result<()> {
-        let mut next = self.profiles.clone();
-        let profile = next
-            .iter_mut()
-            .find(|p| p.id == id)
-            .context("找不到这个连接")?;
-        profile.always_on_top = pinned;
         self.commit(next)
     }
 

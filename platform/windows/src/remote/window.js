@@ -4,19 +4,6 @@
   if (window.top !== window || !['https:', 'http:'].includes(location.protocol)) return;
   const send = message => window.ipc.postMessage(message);
   const postControl = window.chrome?.webview?.postMessage.bind(window.chrome.webview) || send;
-  window.keyholeNativeWindows = true;
-  if (location.pathname === '/' && location.protocol === 'https:') {
-    addEventListener('keyhole-open-window', e => {
-      const ticket = e.detail?.token;
-      if (!e.cancelable || typeof ticket !== 'string' || !/^[a-f0-9]{32}$/.test(ticket)) return;
-      e.preventDefault();
-      const { width, height } = e.detail;
-      const size = Number.isInteger(width) && Number.isInteger(height) &&
-        width >= 1 && width <= 8192 && height >= 1 && height <= 8192 ? width + 'x' + height : '720x540';
-      send('open-preview:' + ticket + '@' + size);
-    });
-    addEventListener('keyhole-close-windows', () => send('close-previews'));
-  }
   let controls = null;
   let previousFocus = null;
   addEventListener('keyhole-attention', () => {
@@ -78,15 +65,13 @@
   let sizingAxis = 'width';
   let grip = null;
   function installGrip() {
-    // Reserve room for all four controls even in a narrow chat window.
-    const gripCenter = 'min(50%, calc(100% - 158px))';
     grip = document.createElement('div');
     grip.id = 'keyhole-window-grip';
     grip.title = '拖动窗口';
     grip.setAttribute('role', 'img');
     grip.setAttribute('aria-label', grip.title);
     Object.assign(grip.style, {
-      position: 'fixed', left: gripCenter, top: '2px', transform: 'translateX(-50%)',
+      position: 'fixed', left: '50%', top: '2px', transform: 'translateX(-50%)',
       width: '52px', height: '16px', display: 'grid', placeItems: 'center',
       zIndex: '2147483646', cursor: 'move', userSelect: 'none', touchAction: 'none',
       transition: 'opacity 140ms', background: 'transparent',
@@ -103,15 +88,14 @@
     controls.setAttribute('role', 'group');
     controls.setAttribute('aria-label', '窗口操作');
     Object.assign(controls.style, {
-      position: 'fixed', left: `calc(${gripCenter} + 28px)`, top: '2px', zIndex: '2147483646',
+      position: 'fixed', left: 'calc(50% + 28px)', top: '2px', zIndex: '2147483646',
       display: 'flex', alignItems: 'center', borderRadius: '6px', overflow: 'hidden',
       background: '#282a2ef5', color: '#fff', boxShadow: '0 1px 4px #0005',
       transition: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'opacity 140ms',
     });
     controls.style.setProperty('-webkit-app-region', 'no-drag');
     for (const [action, label, glyph] of [
-      ['minimize','最小化','\uE921'], ['maximize','最大化或还原','\uE922'],
-      ['pin','窗口置顶','\uE718'], ['close','关闭窗口','\uE8BB'],
+      ['minimize','最小化','\uE921'], ['maximize','最大化或还原','\uE922'], ['close','关闭窗口','\uE8BB'],
     ]) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -139,22 +123,15 @@
       controls.append(button);
     }
     document.body.append(controls);
-    function syncWindowState() {
+    function syncMaximized() {
       const button = controls.querySelector('[data-action=maximize]');
       const expanded = window.keyholeWindowExpanded === true;
       button.textContent = expanded ? '\uE923' : '\uE922';
       button.title = expanded ? '还原窗口' : '最大化';
       button.setAttribute('aria-label', button.title);
-      const pin = controls.querySelector('[data-action=pin]');
-      const pinned = window.keyholeWindowPinned === true;
-      pin.setAttribute('aria-pressed', String(pinned));
-      pin.title = pinned ? '取消置顶' : '窗口置顶';
-      pin.textContent = pinned ? '\uE77A' : '\uE718';
-      pin.style.color = pinned ? '#91d2ff' : 'inherit';
     }
-    addEventListener('keyhole-window-state', syncWindowState);
-    syncWindowState();
-    postControl('__KEYHOLE_WINDOW_COMMAND__state');
+    addEventListener('keyhole-window-state', syncMaximized);
+    syncMaximized();
     let shown;
     function show(value) {
       value ||= controls.contains(document.activeElement);
@@ -173,8 +150,8 @@
     addEventListener('pointermove', e => {
       if (e.pointerType !== 'mouse' || e.buttons) return;
       clearTimeout(intro);
-      const offset = e.clientX - Math.min(innerWidth / 2, innerWidth - 158);
-      show(e.clientY >= 0 && (e.clientY < 12 || e.clientY < 38 && offset > -56 && offset < 168));
+      const offset = e.clientX - innerWidth / 2;
+      show(e.clientY >= 0 && (e.clientY < 12 || e.clientY < 38 && offset > -56 && offset < 140));
     }, true);
     document.documentElement.addEventListener('pointerleave', e => {
       // Crossing into WebView2's native caption child can also produce a leave.

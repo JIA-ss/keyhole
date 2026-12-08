@@ -23,23 +23,10 @@ use wry::{
 
 mod cookies;
 mod downloads;
-mod preview;
 pub use downloads::SaveOffer;
-pub use preview::open_preview;
 
 // Executed only in the top-level frame. The native receiver checks the sending origin again.
 const WINDOW_HOOKS: &str = include_str!("remote/window.js");
-
-fn client_builder<'a>(context: &'a mut WebContext, url: &Url) -> WebViewBuilder<'a> {
-    WebViewBuilder::new_with_web_context(context)
-        .with_browser_accelerator_keys(false)
-        .with_default_context_menus(false)
-        .with_devtools(false)
-        .with_browser_extensions_enabled(false)
-        .with_additional_browser_args(browser_flags(url))
-        .with_permission_handler(|_| PermissionResponse::Deny)
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-}
 
 pub fn open(
     window: &Window,
@@ -63,7 +50,14 @@ pub fn open(
     let downloads = downloads::Downloads::new(&url);
     let download_ipc = downloads.clone();
     let mut context = WebContext::new(Some(data_dir.to_owned()));
-    let web = client_builder(&mut context, &url)
+    let web = WebViewBuilder::new_with_web_context(&mut context)
+        .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false)
+        .with_devtools(false)
+        .with_browser_extensions_enabled(false)
+        .with_additional_browser_args(browser_flags(&url))
+        .with_permission_handler(|_| PermissionResponse::Deny)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_initialization_script(
             WINDOW_HOOKS.replace("__KEYHOLE_WINDOW_COMMAND__", &control_channel),
         )
@@ -85,31 +79,9 @@ pub fn open(
             {
                 return;
             }
-            if req.uri().path() == "/" && profiles::same_origin(&ipc_home, &uri) {
-                if let Some((ticket, size)) = msg
-                    .strip_prefix("open-preview:")
-                    .and_then(|s| s.split_once('@'))
-                    .filter(|(ticket, _)| preview::valid_ticket(ticket))
-                    .and_then(|(ticket, size)| Some((ticket, parse_window_size(size)?)))
-                {
-                    let _ = events.send_event(Event::OpenPreview(
-                        id.clone(),
-                        generation,
-                        ticket.to_owned(),
-                        size,
-                    ));
-                    return;
-                }
-                if msg == "close-previews" {
-                    let _ = events.send_event(Event::ClosePreviews(id.clone(), generation));
-                    return;
-                }
-            }
             if let Some(action) = msg.strip_prefix(&control_channel) {
                 use crate::window_chrome::Command;
                 let cmd = match action {
-                    "state" => Command::ReadState,
-                    "pin" => Command::TogglePin,
                     "minimize" => Command::Minimize,
                     "maximize" => Command::Maximize,
                     "close" => Command::Close,
@@ -173,8 +145,6 @@ pub fn open(
     unsafe {
         web.webview().add_ContentLoading(
             &ContentLoadingEventHandler::create(Box::new(move |_, _| {
-                let _ =
-                    loading_events.send_event(Event::ClosePreviews(loading_id.clone(), generation));
                 let _ =
                     loading_events.send_event(Event::Corners(loading_id.clone(), generation, None));
                 Ok(())

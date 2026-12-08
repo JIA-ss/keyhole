@@ -140,8 +140,8 @@ Node 26, headless Chrome. Screen Recording, Accessibility and event posting are 
 | Geometry changes, idle stream sends nothing, full-display overlay masking | A second display; a target with helper processes | Pasteboard text fallback (`--allow-pasteboard-text`) |
 | Rate adaptation through a throttled test proxy (1 Mbit/s, 100 ms) | Firefox, Safari, any browser on Windows or Linux, a real IME | Second input layer for apps that ignore background events |
 | Browser client in headless Chrome: pointer, wheel, keyboard and IME capture, both codecs | Caddy, real TLS, a VPN path | Multi-display, other Spaces, native full screen |
-| Input **rules** with a recorder in place of the system call: key and chord policy, window admission, queue, releases | `--bind-all` and LAN binding | Background cursor shapes, touch input, multi-line text |
-| Debug and release builds; `swift test`; `node --test e2e/` | | In-process TLS |
+| Input **rules** with a recorder in place of the system call: key and chord policy, window admission, queue, releases | `--bind-all` and LAN binding | Cursor shapes, touch input, multi-line text |
+| Debug and release builds; `swift test`; `node --test e2e/` | | In-process TLS; toolbar controls for frame rate, bitrate, scale |
 | File upload and paste, clipboard out (`--allow-upload`, `--allow-clipboard-out`): against the test app, with real events, on a private named clipboard | File transfer with real target apps (Finder, TextEdit, Qt apps, files inside another app's container, consent prompts for protected folders); pictures over about 8 megapixels pasted into a real app; clipboard writes in Firefox and Safari; uploads and downloads through Caddy or another real proxy; the Windows system clipboard and physical Explorer drag-and-drop; the installed app's clipboard privacy setting | |
 
 Also verified on that host, with real events (tier 3, `scripts/test-input.sh` part 2, 19 tests, and
@@ -356,7 +356,6 @@ reporting in [SECURITY.md](SECURITY.md).
 | `--allow-upload` | the remote user stores files and pictures on your Mac (private folder, quota, kept up to 24 h, quarantine attribute) and pastes them into the app; your clipboard is replaced for about 2 s during each paste, and a Cmd+V you type at the Mac in that time pastes their file |
 | `--transfer-max-mb <n>`, `--transfer-quota-mb <n>` | the largest single file (default 100 MiB, at most 900) and the disk space for stored uploads (default 1024 MiB); refused unless one of the two transfer switches is on |
 | `--allow-chord <chord>` | one more key combination reaches the app, with whatever it does there |
-| `--allow-window-resize` | The active controller may match the target’s standard main window to the local viewer and restore its size. [Single-app controls](docs/single-app.md) |
 | `--allow-takeover` | the controller can select Takeover mode to bring the app forward and send real pointer movement and hover while the Mac is idle. See the confinement limits above |
 | `--unsafe-takeover-hid-keys` | takeover keys go through the system-wide event tap: if focus changes mid-typing, the keys land in another app |
 | `--unsafe-no-panel-guard` | input without file-dialog detection: open and save panels become operable, which is file access |
@@ -374,7 +373,7 @@ and `--wake-display-on-connect`.
 | Input (implemented, unverified) | left click, double click, wheel, keys, allow-listed chords, Unicode and IME text; right click and clipboard chords with their options |
 | Transfer (off by default) | files and pictures from the browser into the app (paste or drop, up to 16 at a time, 100 MiB each by default, a pasted picture up to 32 MiB); text, a picture or files the app copies, back to the browser. One gesture at a time, no folders, no resuming |
 | Roles | one controller, up to 3 more viewers; `--view-only` for a server that never accepts input |
-| Not in 0.1 | audio, dragging out of the stream, continuous clipboard sync, background cursor shapes, background hover, multi-display, other Spaces, native full screen, touch input, multi-line text, in-process TLS |
+| Not in 0.1 | audio, dragging out of the stream, continuous clipboard sync, cursor shapes, background hover, multi-display, other Spaces, native full screen, touch input, multi-line text, in-process TLS |
 | Known app limits (from the design's sources, untested) | no right click on web content of Chromium-based apps and no drag in them; Qt apps (WeChat 4 is one) may not accept background input at all |
 
 | Browser | State |

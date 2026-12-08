@@ -231,22 +231,6 @@ function rig({ enabled = true, caps = {}, isMac = false, geom = 5, upload = true
 }
 const P = (o) => ({ pointerId: 1, button: 0, buttons: 1, ...o });
 
-test('preview pointer never turns a drag, capture loss or blur into a click', () => {
-  for (const cancel of ['pointermove', 'pointercancel', 'blur']) {
-    const r = rig();
-    r.input.detach();
-    r.input.attach({ pointerOnly: true });
-    r.canvas.fire('pointerdown', P({ clientX: 300, clientY: 150 }));
-    if (cancel === 'blur') r.w.fire('blur', {});
-    else r.canvas.fire(cancel, P({ clientX: 340, clientY: 150 }));
-    r.canvas.fire('pointerup', P({ clientX: 300, clientY: 150, buttons: 0 }));
-    assert.deepEqual(r.of('b').map(b => b.down), [true], cancel);
-    assert.deepEqual(r.of('act').at(-1), { t: 'act', a: 'release' });
-    r.ime.fire('keydown', { key: 'x', code: 'KeyX' });
-    assert.equal(r.of('k').length + r.of('text').length, 0);
-  }
-});
-
 test('pointer: down, drag and up with exact normalised coordinates', () => {
   const r = rig();
   const down = r.canvas.fire('pointerdown', P({ clientX: 300, clientY: 150, timeStamp: 1000 }));

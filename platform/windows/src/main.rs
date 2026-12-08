@@ -5,7 +5,6 @@ mod icons;
 mod instance;
 mod manager;
 mod placement;
-mod previews;
 mod profiles;
 mod remote;
 mod window_chrome;
@@ -38,9 +37,6 @@ pub enum Event {
     Tray(String),
     Fullscreen(String),
     WindowControl(String, u64, window_chrome::Command),
-    OpenPreview(String, u64, String, LogicalSize<u32>),
-    ClosePreviews(String, u64),
-    ClosePreview(tao::window::WindowId),
     Corners(String, u64, Option<window_chrome::Corners>),
     Fit(String, LogicalSize<u32>, LogicalSize<u32>),
     Reconnect(String),
@@ -85,7 +81,6 @@ impl Connection {
     fn show(&mut self) -> Result<()> {
         self.set_view_visible(true)?;
         activate(&self.window, &self.web);
-        self.sync_chrome();
         self.acknowledge()?;
         Ok(())
     }
@@ -119,13 +114,8 @@ impl Connection {
     fn sync_chrome(&mut self) {
         self.frame.update(&self.window, self.profile.borderless);
         let expanded = self.window.fullscreen().is_some() || placement::is_maximized(&self.window);
-        let pinned = self.profile.always_on_top;
         let _ = self.web.evaluate_script(&format!(
-            "if(window.keyholeWindowExpanded!=={expanded}||window.keyholeWindowPinned!=={pinned}){{
-                window.keyholeWindowExpanded={expanded};
-                window.keyholeWindowPinned={pinned};
-                window.dispatchEvent(new Event('keyhole-window-state'));
-            }}"
+            "if(window.keyholeWindowExpanded!=={expanded}){{window.keyholeWindowExpanded={expanded};window.dispatchEvent(new Event('keyhole-window-state'));}}"
         ));
     }
 
@@ -169,7 +159,6 @@ struct App {
     instance: Instance,
     proxy: EventLoopProxy<Event>,
     connections: HashMap<String, Connection>,
-    previews: previews::Previews,
     cleaning: HashMap<String, Cleanup>,
     exiting: bool,
     next_generation: u64,
@@ -364,7 +353,6 @@ impl App {
             .with_title(&p.name)
             .with_visible(false)
             .with_decorations(!p.borderless)
-            .with_always_on_top(p.always_on_top)
             .with_window_icon(icons::window_icon(Some(&p)))
             .with_taskbar_icon(icons::taskbar_icon(Some(&p)))
             .with_inner_size(LogicalSize::new(1080., 720.));
@@ -440,7 +428,6 @@ impl App {
             }
         }
         c.closing = Some(Instant::now() + Duration::from_secs(8));
-        self.previews.close_parent(id, c.generation);
         c.after_close = after;
         // Always finish teardown, including after a browser-process failure.
         let _ = c.set_view_visible(false);
@@ -658,24 +645,6 @@ impl App {
             return Ok(());
         }
         match event {
-            Event::OpenPreview(id, generation, ticket, size) => {
-                if let Some(c) = self
-                    .connections
-                    .get(&id)
-                    .filter(|c| c.generation == generation && c.closing.is_none() && c.view_visible)
-                {
-                    self.previews.open(
-                        &c.profile,
-                        generation,
-                        &ticket,
-                        size,
-                        target,
-                        &self.proxy,
-                    )?;
-                }
-            }
-            Event::ClosePreviews(id, generation) => self.previews.close_parent(&id, generation),
-            Event::ClosePreview(id) => self.previews.close(id),
             Event::Manager(action) => self.action(action, target)?,
             Event::Launch(Command::Open(id)) => self.open(&id, target)?,
             Event::Launch(Command::Manager) => self.show_manager(),
@@ -750,14 +719,6 @@ impl App {
                     .filter(|c| c.closing.is_none() && c.generation == generation && c.view_visible)
                 {
                     match cmd {
-                        window_chrome::Command::ReadState => c.sync_chrome(),
-                        window_chrome::Command::TogglePin => {
-                            let pinned = !c.profile.always_on_top;
-                            self.store.set_always_on_top(&id, pinned)?;
-                            c.profile.always_on_top = pinned;
-                            c.window.set_always_on_top(pinned);
-                            c.sync_chrome();
-                        }
                         window_chrome::Command::Minimize => c.window.set_minimized(true),
                         window_chrome::Command::Maximize => {
                             if c.window.fullscreen().is_some() {
@@ -940,7 +901,6 @@ fn run() -> Result<()> {
         instance,
         proxy: proxy.clone(),
         connections: HashMap::new(),
-        previews: previews::Previews::default(),
         cleaning: HashMap::new(),
         exiting: false,
         next_generation: 0,
@@ -963,7 +923,6 @@ fn run() -> Result<()> {
                 window_id,
                 ..
             } => {
-                app.previews.close(window_id);
                 if let Some((id, c)) = app
                     .connections
                     .iter_mut()
@@ -995,7 +954,7 @@ fn run() -> Result<()> {
                     c.sync_chrome();
                     c.set_view_visible(visible)
                 } else {
-                    app.previews.update_visibility(window_id)
+                    Ok(())
                 }
             }
             TaoEvent::WindowEvent {

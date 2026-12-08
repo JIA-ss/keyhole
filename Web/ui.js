@@ -31,6 +31,9 @@ export const STRINGS = {
     'btn.fit': 'Fit',
     'btn.match_window': 'Match Mac window',
     'btn.restore_size': 'Restore Mac size',
+    'btn.window_follow': 'Follow local size',
+    'btn.window_unfollow': 'Stop following and restore',
+    'tip.window_follow': 'Resize this Mac window when you resize the viewer. A local edit on the Mac stops following.',
     'tip.window_size': 'Resize the Mac app’s main window once to fit this view, or restore its previous size.',
     'note.window_size_unavailable': 'The Mac window could not be resized. It may have changed or may have a fixed size.',
     'btn.actual': '1:1',
@@ -190,6 +193,9 @@ export const STRINGS = {
     'btn.fit': '适应窗口',
     'btn.match_window': '匹配 Mac 窗口',
     'btn.restore_size': '还原 Mac 窗口尺寸',
+    'btn.window_follow': '跟随本地大小',
+    'btn.window_unfollow': '停止跟随并还原',
+    'tip.window_follow': '拖动本地窗口边缘时同步调整 Mac 原窗口。在 Mac 手动调整原窗口会停止跟随。',
     'tip.window_size': '将 Mac 应用主窗口调整到当前视图大小一次，或还原之前的尺寸。',
     'note.window_size_unavailable': '无法调整 Mac 窗口。窗口可能已变化或尺寸固定。',
     'btn.actual': '1:1',
@@ -503,11 +509,16 @@ export class UI {
     if (!control.hidden) this.$('quality').value = preset;
   }
 
-  setWindowSize(matched, drawable) {
+  setWindowSize(matched, drawable, followAvailable, following, stopping) {
     const el = this.$('btn-window-size');
-    el.hidden = typeof matched !== 'boolean';
+    el.hidden = typeof matched !== 'boolean' || following;
     el.disabled = !matched && !drawable;
     if (!el.hidden) el.textContent = this.t(matched ? 'btn.restore_size' : 'btn.match_window');
+    const follow = this.$('btn-window-follow');
+    follow.hidden = !followAvailable || (matched && !following);
+    follow.disabled = stopping || (!following && !drawable);
+    follow.textContent = this.t(following ? 'btn.window_unfollow' : 'btn.window_follow');
+    follow.setAttribute('aria-pressed', String(following));
   }
 
   setStats(values) {
@@ -517,7 +528,7 @@ export class UI {
   setPlaceholder(visible, key = 'placeholder.waiting') {
     const el = this.$('placeholder');
     if (visible) el.textContent = this.t(key);
-    if (el.hidden === visible) el.hidden = !visible;
+    el.hidden = !visible;
   }
 
   // Replaces the visible banners with `list` (from bannersFor), keeping elements that stay.

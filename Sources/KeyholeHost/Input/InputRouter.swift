@@ -139,6 +139,7 @@ public final class InputRouter: InputSink, WindowGestureSink, @unchecked Sendabl
         var keysWanted: Set<UInt16> = []
         var lastStatus: InputSinkStatus?
         var windowMatched = false
+        var windowFollowing = false
         var stats = Stats()
         /// Paste jobs that are queued and not yet taken by the `input` queue.
         var pasteTickets: [UInt64: PasteWaiter] = [:]
@@ -154,7 +155,10 @@ public final class InputRouter: InputSink, WindowGestureSink, @unchecked Sendabl
     /// Owned by the input queue. The shared boolean is the net queue's read-only status.
     private var matchedWindow: MatchedWindow? {
         didSet {
-            shared.withLock { $0.windowMatched = matchedWindow != nil }
+            shared.withLock {
+                $0.windowMatched = matchedWindow != nil
+                $0.windowFollowing = matchedWindow?.following == true
+            }
             if (oldValue == nil) != (matchedWindow == nil) { onStatusChange?() }
         }
     }
@@ -255,7 +259,8 @@ public final class InputRouter: InputSink, WindowGestureSink, @unchecked Sendabl
         return InputSinkStatus(permitted: gate.permitted, state: InputGate.inputState(gate), mode: mode,
                                hover: pointerEnabled && usingTakeover,
                                drag: pointerEnabled && (mode == .takeover ? usingTakeover : background.supportsDrag),
-                               windowMatched: options.allowWindowResize && guardAvailable ? shared.value.windowMatched : nil)
+                               windowMatched: options.allowWindowResize && guardAvailable ? shared.value.windowMatched : nil,
+                               windowFollowing: shared.value.windowFollowing)
     }
 
     public func readTargetCursor(_ completion: @escaping (TargetCursor?) -> Void) {
@@ -567,32 +572,56 @@ public final class InputRouter: InputSink, WindowGestureSink, @unchecked Sendabl
             case .restore:
                 completion(self.restoreWindow())
             case .match(let g, let width, let height):
-                completion(self.matchWindow(g: g, width: width, height: height, epoch: epoch))
+                completion(self.matchWindow(g: g, width: width, height: height, epoch: epoch, following: false, start: true))
+            case .follow(let g, let width, let height, let start):
+                let why = self.matchWindow(g: g, width: width, height: height, epoch: epoch, following: true, start: start)
+                if !start, let why, why != .staleGeom, self.matchedWindow?.following == true { _ = self.restoreWindow() }
+                completion(why)
             }
         }
     }
 
-    private func matchWindow(g: UInt32, width: Int, height: Int, epoch: UInt64) -> NoteReason? {
-        guard matchedWindow == nil, let environment, let panelGuard,
-              let geometry = environment.geometry(for: g), let pid = environment.targetGroup?.mainPid,
+    private func matchWindow(g: UInt32, width: Int, height: Int, epoch: UInt64, following: Bool, start: Bool) -> NoteReason? {
+        let receipt = matchedWindow
+        guard start ? receipt == nil : receipt?.following == true, let environment, let panelGuard,
+              let pid = environment.targetGroup?.mainPid,
               let stamp = ProcessStamp.of(pid) else { return .windowSizeUnavailable }
+        if let receipt, !stillMatches(receipt) {
+            matchedWindow = nil
+            return .windowSizeUnavailable
+        }
         let focus = panelGuard.focusVerdict(pid: pid)
+        if let receipt, focus.cls != .standard || focus.windowId != receipt.id {
+            _ = restoreWindow()
+            return .blockedWindow
+        }
+        guard let geometry = environment.geometry(for: g) else {
+            if following { environment.forceRefresh(); return .staleGeom }
+            return .windowSizeUnavailable
+        }
         guard focus.cls == .standard, let id = focus.windowId,
               let pictured = geometry.windows.first(where: { $0.id == id && $0.pid == pid && $0.cls == .standard })
         else { return .blockedWindow }
         let snapshot = environment.snapshotNow()
         guard let live = snapshot.target.first(where: { $0.id == id && $0.pid == pid && $0.cls == .standard && $0.layer == 0 }),
-              live.rect == pictured.rect else { return .staleGeom }
+              live.rect == pictured.rect else {
+            if following { environment.forceRefresh() }
+            return .staleGeom
+        }
         guard let display = WindowTracker.display(holding: [live.rect], displays: snapshot.displays),
               let requested = MatchedWindow.size(width: width, height: height, from: live.rect, on: display)
         else { return .windowSizeUnavailable }
+        if let receipt, !receipt.stillMatches(live, pid: pid, process: stamp) {
+            matchedWindow = nil
+            return .windowSizeUnavailable
+        }
         guard let applied = panelGuard.resizeWindow(pid: pid, id: id, lookup: .focusedMain, expected: live.rect, requested: requested,
             authorized: { self.jobs.epoch == epoch && InputGate.refusal(self.gateState) == nil &&
                 environment.targetGroup?.mainPid == pid && ProcessStamp.of(pid) == stamp }) else { return .windowSizeUnavailable }
-        if applied != live.rect.size {
+        if following || applied != live.rect.size {
             matchedWindow = MatchedWindow(pid: pid, process: stamp, id: id, origin: live.rect.origin,
-                                          original: live.rect.size, applied: applied)
-            environment.forceRefresh()
+                                          original: receipt?.original ?? live.rect.size, applied: applied, following: following)
+            if applied != live.rect.size { environment.forceRefresh() }
         }
         return nil
     }

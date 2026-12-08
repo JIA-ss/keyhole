@@ -11,8 +11,6 @@ use windows_sys::Win32::{
 
 #[derive(Clone, Copy)]
 pub enum Command {
-    ReadState,
-    TogglePin,
     Minimize,
     Maximize,
     Close,

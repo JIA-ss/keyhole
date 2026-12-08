@@ -30,9 +30,9 @@ export function findFixture() {
 // test may touch) and clip (what "Copy" writes: text, image, file, files, concealed, unreadable, none).
 // Resolves with { pid, ready, state, cmd(text), stop() } once the fixture printed its ready line.
 export async function startFixture({
-  role = 'main', frame = [1860, 80, 640, 480], color = null, log = null, lifetime = 300, floating = false, pasteboard = null, clip = null, executable = null,
+  role = 'main', frame = [1860, 80, 640, 480], color = null, log = null, lifetime = 300, floating = false, pasteboard = null, clip = null,
 } = {}) {
-  const bin = executable ?? findFixture();
+  const bin = findFixture();
   if (!bin) throw new Error('KeyholeFixture binary not found: run "swift build" first');
   const args = ['--role', role, '--frame', frame.join(','), '--lifetime', String(lifetime)];
   if (color) args.push('--color', color.join(','));

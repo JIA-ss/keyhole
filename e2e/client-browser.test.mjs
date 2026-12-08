@@ -8,7 +8,7 @@
 // Chrome runs headless with a throwaway profile and is driven through the DevTools protocol.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_STATE, startFakeServer } from './lib/fakeserver.mjs';
+import { startFakeServer } from './lib/fakeserver.mjs';
 import { launchChrome, findChrome } from './lib/cdp.mjs';
 import { FrameType, FrameFlag } from '../Web/proto.js';
 
@@ -57,80 +57,6 @@ async function open(page, { query = '?codec=jpeg', hello = {}, state = {}, serve
   await page.waitFor(`document.getElementById('badge-role').hidden === false`);
   return c;
 }
-
-test('quality control uses host state and writes only when the controller chooses', opts, async () => {
-  const page = await newPage();
-  const hidden = "document.getElementById('quality-control').hidden";
-  const value = "document.getElementById('quality').value";
-  try {
-    const client = await open(page);
-    assert.equal(await page.eval(hidden), true); // an older host has no quality field
-    client.sendJSON({ ...DEFAULT_STATE, quality: 'custom' });
-    await page.waitFor(`!${hidden} && ${value} === 'custom'`);
-    assert.deepEqual(client.of('set').filter((m) => m.quality), []);
-    const selecting = client.waitFor((m) => m.t === 'set' && m.quality === 'saver');
-    await page.eval("const el = document.getElementById('quality'); el.value = 'saver'; el.dispatchEvent(new Event('change'))");
-    assert.equal((await selecting).quality, 'saver');
-    assert.equal(await page.eval(value), 'custom'); // confirmed value until the host responds
-    client.sendJSON({ ...DEFAULT_STATE, quality: 'saver' });
-    await page.waitFor(`${value} === 'saver'`);
-    client.sendJSON({ ...DEFAULT_STATE, quality: 'saver', controller: false });
-    await page.waitFor(hidden);
-    client.sendJSON({ ...DEFAULT_STATE, quality: 'saver', input: 'view_only' });
-    await page.waitFor("window.__keyhole.app.state.input === 'view_only'");
-    assert.equal(await page.eval(hidden), true);
-    client.sendJSON({ ...DEFAULT_STATE, quality: 'detail' });
-    await page.waitFor(`!${hidden} && ${value} === 'detail'`);
-    assert.deepEqual(client.of('set').filter((m) => m.quality).map((m) => m.quality), ['saver']);
-  } finally {
-    await page.close();
-  }
-});
-
-test('Mac window sizing is a controller gesture on a drawn frame, independent of local fit or viewport changes', opts, async () => {
-  const page = await newPage({ dsf: 2 });
-  try {
-    const c = await open(page);
-    const button = "document.getElementById('btn-window-size')";
-    assert.equal(await page.eval(`${button}.hidden`), true);
-    c.sendJSON({ ...DEFAULT_STATE, windowMatched: false });
-    await page.waitFor(`!${button}.hidden && ${button}.disabled`);
-    await showJpeg(page, c);
-    await page.waitFor(`!${button}.disabled`);
-    await page.eval("document.getElementById('btn-fit').click(); window.dispatchEvent(new Event('resize'))");
-    await c.waitFor((m) => m.t === 'set' && m.vw > 0, { includePast: true });
-    assert.equal(c.of('resize').length, 0);
-    const size = await page.eval("[document.getElementById('viewport').offsetWidth, document.getElementById('viewport').offsetHeight]");
-    const match = c.waitFor('resize');
-    await page.eval(`${button}.click()`);
-    assert.deepEqual(await match, { t: 'resize', a: 'match', g: 1, w: size[0], h: size[1] });
-    c.sendJSON({ ...DEFAULT_STATE, windowMatched: true });
-    await page.waitFor(`${button}.textContent === 'Restore Mac size'`);
-    const restore = c.waitFor('resize');
-    await page.eval(`${button}.click()`);
-    assert.deepEqual(await restore, { t: 'resize', a: 'restore' });
-    c.sendJSON({ ...DEFAULT_STATE, windowMatched: false, controller: false });
-    await page.waitFor(`${button}.hidden`);
-  } finally {
-    await page.close();
-  }
-});
-
-test('the real canvas follows takeover cursor changes and resets when control is lost', opts, async () => {
-  const page = await newPage();
-  try {
-    const client = await open(page);
-    const style = "getComputedStyle(document.getElementById('screen')).cursor";
-    for (const [state, expected] of [[{ mode: 'takeover', cursor: 'text' }, 'text'],
-      [{ mode: 'takeover', cursor: 'pointer' }, 'pointer'], [{ mode: 'takeover' }, 'default'],
-      [{ mode: 'takeover', cursor: 'crosshair' }, 'crosshair'], [{ mode: 'takeover', cursor: 'pointer', controller: false }, 'default']]) {
-      client.sendJSON({ ...DEFAULT_STATE, ...state });
-      await page.waitFor(`${style} === '${expected}'`);
-    }
-  } finally {
-    await page.close();
-  }
-});
 
 test('attention reaches the viewer as an event with no message content', opts, async () => {
   const page = await newPage();
@@ -192,7 +118,7 @@ test('page boots under the CSP, says hello and shows the connection state', opts
   const env = await page.eval('({ secure: isSecureContext, vd: typeof VideoDecoder })');
   assert.equal(env.secure, true);
   assert.equal(c.hello.codec, env.vd === 'function' ? 'h264' : 'jpeg');
-  assert.equal(await text(page, 'status-text'), 'Connected · waiting for video');
+  assert.equal(await text(page, 'status-text'), 'Connected');
   assert.equal(await text(page, 'badge-role'), 'In control');
   assert.equal(await text(page, 'target-name'), 'Fixture');
   assert.equal(await page.eval('document.title'), 'Fixture · Keyhole');
@@ -222,7 +148,6 @@ test('JPEG path: picture, backing store, layout, ack and latency', opts, async (
   assert.equal(r.left - v.left, Math.floor((v.width - 320) / 2));
   assert.equal(r.top - v.top, Math.floor((v.height - 200) / 2));
   assert.equal(await page.eval(`document.getElementById('placeholder').hidden`), true);
-  assert.equal(await text(page, 'status-text'), 'Connected');
   assert.equal(await text(page, 'badge-codec'), 'JPEG');
   assert.deepEqual(c.of('ack').map((m) => m.seq), [1]);
 
@@ -243,7 +168,7 @@ test('JPEG path: picture, backing store, layout, ack and latency', opts, async (
   await page.waitFor(`window.__keyhole.stats.drawn >= 3`);
   const lat = await page.eval('window.__keyhole.app.player.latencyMs()');
   assert.ok(lat !== null && lat > -5 && lat < 500, `latency ${lat}`);
-  await page.waitFor(`/Round trip \\d+ ms.*Capture to draw ≈\\d+ ms/.test(document.getElementById('stats').textContent)`, { ms: 4000 });
+  await page.waitFor(`/\\d+ ms/.test(document.getElementById('stats').textContent)`, { ms: 4000 });
   assert.deepEqual(await page.eval('window.__csp'), []);
   await page.close();
 });
@@ -270,34 +195,6 @@ test('MASKED frames show the blocked-window notice; state banners follow the ser
   await page.waitFor(`document.querySelector('#toasts .toast') !== null`);
   assert.equal(await page.eval(`document.querySelector('#toasts .toast').textContent`), 'That shortcut is not allowed.');
   await page.close();
-});
-
-test('browser picture-in-picture mirrors decoded frames and releases the hidden stream when closed', opts, async t => {
-  const page = await newPage({ lang: 'en-US' });
-  try {
-    const client = await open(page);
-    if (!await page.eval('!!window.documentPictureInPicture')) {
-      t.skip('Document Picture-in-Picture unavailable in this browser');
-      return;
-    }
-    await showJpeg(page, client, { w: 240, h: 160, k: 1, color: '#cc0000' });
-    await page.clickOn('#btn-pip');
-    await page.waitFor('!!window.__keyhole.app.pip');
-    const pixels = 'window.__keyhole.app.pip.context.getImageData(120,80,1,1).data';
-    assert.ok(await page.eval(pixels + '[0] > 170'));
-    await page.eval("Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'))");
-    await settle(page);
-    assert.equal(client.of('set').at(-1).paused, false);
-    await showJpeg(page, client, { w: 240, h: 160, k: 1, color: '#0000cc', config: false });
-    assert.ok(await page.eval(pixels + '[2] > 170'));
-    const paused = client.waitFor(m => m.t === 'set' && m.paused === true);
-    await page.eval('window.__keyhole.app.pip.window.close()');
-    await paused;
-    await page.waitFor('window.__keyhole.app.pip === null');
-    assert.deepEqual(page.exceptions, []);
-  } finally {
-    await page.close();
-  }
 });
 
 for (const dsf of [1, 1.25, 2]) {
@@ -971,8 +868,6 @@ test('zh-CN strings are selected by navigator.language', opts, async () => {
   const c = await open(page);
   assert.equal(await page.eval('navigator.language'), 'zh-CN');
   assert.equal(await page.eval('document.documentElement.lang'), 'zh-CN');
-  assert.equal(await text(page, 'status-text'), '已连接，等待画面');
-  await showJpeg(page, c, { w: 320, h: 200, k: 1 });
   assert.equal(await text(page, 'status-text'), '已连接');
   assert.equal(await text(page, 'badge-role'), '控制中');
   assert.equal(await text(page, 'btn-fit'), '适应窗口');

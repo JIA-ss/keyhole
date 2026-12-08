@@ -6,20 +6,10 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { Backoff, closeAction, statusAction, controllerFrom, TOO_MANY_RETRY_MS } from '../Web/app.js';
-import { STRINGS, pickLocale, translator, bannersFor, inputAllowed, serverViewOnly, formatStats, targetCursor } from '../Web/ui.js';
+import { STRINGS, pickLocale, translator, bannersFor, inputAllowed, serverViewOnly, formatStats } from '../Web/ui.js';
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'Web');
 const read = (name) => readFileSync(path.join(WEB, name), 'utf8');
-
-test('only an active takeover controller can display a recognized cursor', () => {
-  const state = { session: 'ok', capture: 'running', mode: 'takeover', input: 'on', cursor: 'text' };
-  assert.equal(targetCursor(state, true), 'text');
-  assert.equal(targetCursor(state, false), '');
-  for (const change of [{ cursor: undefined }, { cursor: 'url(private.png)' }, { mode: 'background' },
-    { session: 'locked' }, { capture: 'paused' }, { input: 'view_only' }]) {
-    assert.equal(targetCursor({ ...state, ...change }, true), '');
-  }
-});
 
 // ---- reconnect ----------------------------------------------------------------------------
 
@@ -124,10 +114,9 @@ test('translator: parameters, fallback to English, unknown keys', () => {
   assert.equal(translator('xx')('btn.fit'), 'Fit');
   assert.equal(en('no.such.key'), 'no.such.key');
   assert.equal(en('toString'), 'toString');
-  assert.equal(formatStats(en, { fps: 29.6, kbps: 2345, rttMs: 15.6, latencyMs: 41.4 }),
-    '30 fps · 2.3 Mbit/s · Round trip 16 ms · Capture to draw ≈41 ms');
+  assert.equal(formatStats(en, { fps: 29.6, kbps: 2345, latencyMs: 41.4 }), '30 fps · 2.3 Mbit/s · 41 ms');
   assert.equal(formatStats(en, { fps: 12, kbps: 640, latencyMs: null }), '12 fps · 640 kbit/s');
-  assert.equal(formatStats(zh, { fps: 12, kbps: NaN, rttMs: 0, latencyMs: 8 }), '12 帧/秒 · 连接往返 0 毫秒 · 采集到绘制 ≈8 毫秒');
+  assert.equal(formatStats(zh, { fps: 12, kbps: NaN, latencyMs: 8 }), '12 帧/秒 · 8 毫秒');
 });
 
 // ---- banners and input rights -------------------------------------------------------------

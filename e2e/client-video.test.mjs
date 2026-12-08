@@ -437,8 +437,6 @@ test('MASKED and latency are reported with the drawn frame', async () => {
   x.player.onBinary(jpeg(2, { ts: 51990 }));
   await tick();
   assert.equal(x.player.masked, false);
-  x.player.reset();
-  assert.equal(x.player.latencyMs(), null, 'a new connection awaits its own capture timestamps');
 });
 
 test('codec switch and reconnect: acks never go backwards; reset detaches the picture from any geometry', async () => {

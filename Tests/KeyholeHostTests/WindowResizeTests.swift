@@ -41,6 +41,42 @@ final class WindowResizeTests: XCTestCase {
         XCTAssertEqual(h.router.status.windowMatched, false)
     }
 
+    func testFollowUsesOneOriginalReceiptAcrossStaleGeometryAndSeveralSizes() {
+        let h = fixture()
+        XCTAssertNil(resize(h, .follow(g: 1, width: 640, height: 480, start: true)))
+        XCTAssertTrue(h.router.status.windowFollowing, "an already fitting window may follow later changes")
+        XCTAssertNil(resize(h, .follow(g: 1, width: 820, height: 620, start: false)))
+        XCTAssertEqual(resize(h, .follow(g: 1, width: 910, height: 700, start: false)), .staleGeom)
+        let live = h.environment.live[0]
+        h.environment.geometries[2] = StageGeometry(stage: live.rect, k: 1, windows: [live])
+        XCTAssertNil(resize(h, .follow(g: 2, width: 910, height: 700, start: false)))
+        XCTAssertEqual(h.environment.live[0].rect.size, CGSize(width: 910, height: 700))
+        h.router.flush(.controllerChanged)
+        h.router.waitUntilIdle()
+        XCTAssertEqual(h.environment.live[0].rect, RouterHarness.window.rect)
+        XCTAssertFalse(h.router.status.windowFollowing)
+        XCTAssertEqual(resize(h, .follow(g: 2, width: 920, height: 720, start: false)), .windowSizeUnavailable)
+    }
+
+    func testFollowStopsAfterOwnerResizeOrFocusSwitch() {
+        let h = fixture()
+        XCTAssertNil(resize(h, .follow(g: 1, width: 800, height: 600, start: true)))
+        h.environment.live[0].rect.size.width = 770
+        let manual = h.environment.live[0]
+        h.environment.geometries[2] = StageGeometry(stage: manual.rect, k: 1, windows: [manual])
+        XCTAssertEqual(resize(h, .follow(g: 2, width: 900, height: 650, start: false)), .windowSizeUnavailable)
+        XCTAssertEqual(h.environment.live[0].rect, manual.rect)
+        XCTAssertFalse(h.router.status.windowFollowing)
+        XCTAssertNil(resize(h, .follow(g: 2, width: 800, height: 600, start: true)))
+        var b = manual
+        b.id += 1
+        h.environment.live.insert(b, at: 0)
+        h.panelGuard.focus = (.standard, b.id)
+        XCTAssertEqual(resize(h, .follow(g: 2, width: 920, height: 650, start: false)), .blockedWindow)
+        XCTAssertEqual(h.environment.live, [b, manual])
+        XCTAssertFalse(h.router.status.windowFollowing)
+    }
+
     func testDisconnectLeavesOwnerEditsAndClosedWindowsAlone() {
         for removed in [false, true] {
             let h = fixture()
