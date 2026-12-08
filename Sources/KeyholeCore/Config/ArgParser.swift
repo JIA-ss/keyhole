@@ -55,6 +55,7 @@ public enum Command: Sendable, Equatable {
     case serve
     case setPassword(lan: Bool, generate: Bool)
     case unlockLogins
+    case notify
     case setup
     case doctor(json: Bool)
     case listApps
@@ -67,6 +68,7 @@ public enum Command: Sendable, Equatable {
         case .serve: return "serve"
         case .setPassword: return "set-password"
         case .unlockLogins: return "unlock-logins"
+        case .notify: return "notify"
         case .setup: return "setup"
         case .doctor: return "doctor"
         case .listApps: return "list-apps"
@@ -128,6 +130,7 @@ public enum ArgParser {
         OptionSpec(name: "unsafe-no-panel-guard", kind: .flag, help: "accept input without file-panel detection; open/save panels become operable"),
         OptionSpec(name: "allow-pasteboard-text", kind: .flag, help: "NOT IMPLEMENTED in this build (accepted, no effect): text fallback through the pasteboard and Cmd+V"),
         OptionSpec(name: "hide-presence", kind: .flag, help: "do not tell clients whether someone is at the Mac"),
+        OptionSpec(name: "notify-badges", kind: .flag, help: "signal unread Dock badge increases or local notify requests to signed-in viewers"),
         OptionSpec(name: "wake-display-on-connect", kind: .flag, help: "NOT IMPLEMENTED in this build (accepted, no effect): wake the display when a client connects"),
         OptionSpec(name: "idle-timeout-min", kind: .int, help: "session idle timeout in minutes (default 10)"),
         OptionSpec(name: "session-hours", kind: .int, help: "absolute session lifetime in hours (default 12)"),
@@ -158,6 +161,7 @@ public enum ArgParser {
           keyhole serve [options]
           keyhole set-password [--lan] [--generate]
           keyhole unlock-logins
+          keyhole notify
           keyhole setup [--request-permissions]   must be started through LaunchServices
           keyhole doctor [--json]        exit 0 ok, 2 permission missing, 3 not self-responsible, 4 config/bind error
           keyhole list-apps
@@ -191,6 +195,9 @@ public enum ArgParser {
         case "unlock-logins":
             _ = try simpleFlags(rest, allowed: [], valued: [])
             return ParsedCommand(command: .unlockLogins)
+        case "notify":
+            _ = try simpleFlags(rest, allowed: [], valued: [])
+            return ParsedCommand(command: .notify)
         case "setup":
             let f = try simpleFlags(rest, allowed: ["request-permissions"], valued: [])
             var extras = ConfigLayer()

@@ -58,6 +58,19 @@ async function open(page, { query = '?codec=jpeg', hello = {}, state = {}, serve
   return c;
 }
 
+test('attention reaches the viewer as an event with no message content', opts, async () => {
+  const page = await newPage();
+  try {
+    const client = await open(page);
+    await page.eval(`window.addEventListener('keyhole-attention', e => { window.__attention = { type: e.type, hasBody: 'detail' in e }; });`);
+    client.sendJSON({ t: 'attention' });
+    await page.waitFor('window.__attention !== undefined');
+    assert.deepEqual(await page.eval('window.__attention'), { type: 'keyhole-attention', hasBody: false });
+  } finally {
+    await page.close();
+  }
+});
+
 const jpegInPage = (page, w, h, color) => page.eval(`(async () => {
   const c = new OffscreenCanvas(${w}, ${h});
   const x = c.getContext('2d');

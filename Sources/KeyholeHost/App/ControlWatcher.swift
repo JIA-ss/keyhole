@@ -33,6 +33,24 @@ public final class ControlWatcher {
     public var onPasswordFileChange: ((StateDirectory.AuthLoad) -> Void)?
     /// Called on `queue`.
     public var onUnlockRequest: (() -> Void)?
+    /// File modification time (wall seconds). No text is read from the request.
+    public var onAttentionRequest: ((TimeInterval) -> Void)?
+
+    static func requestAttention(environment: [String: String]) -> Int32 {
+        let directory = StateDirectory.resolve(environment: environment)
+        do throws(StateDirectory.IOError) {
+            if let lock = try directory.acquireServeLock() {
+                close(lock)
+                CLI.error("no running service for this state directory")
+                return CLI.exitFailure
+            }
+            try StateDirectory.writePrivate(Data(), to: directory.attentionRequestPath)
+            return CLI.exitOK
+        } catch {
+            CLI.error(error.message)
+            return CLI.exitFailure
+        }
+    }
 
     /// - Parameter watchPasswords: `false` when the password came from the environment
     ///   (`--test-password-from-env`): the file is then not what `serve` uses.
@@ -44,6 +62,7 @@ public final class ControlWatcher {
     }
 
     public func start(interval: TimeInterval = 1) {
+        unlink(directory.attentionRequestPath) // never replay a request left by a previous service
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in self?.poll() }
@@ -68,6 +87,16 @@ public final class ControlWatcher {
         if FileManager.default.fileExists(atPath: directory.unlockRequestPath) {
             unlink(directory.unlockRequestPath)
             onUnlockRequest?()
+        }
+        if let onAttentionRequest {
+            // Claim this request before inspecting its timestamp. A concurrent notify can
+            // then create the next marker without losing it to this poll's unlink.
+            let claimed = directory.attentionRequestPath + ".consuming"
+            if rename(directory.attentionRequestPath, claimed) == 0 {
+                let stamp = Stamp.of(claimed)
+                unlink(claimed)
+                if let stamp { onAttentionRequest(TimeInterval(stamp.seconds) + TimeInterval(stamp.nanoseconds) / 1e9) }
+            }
         }
     }
 }

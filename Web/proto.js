@@ -307,6 +307,7 @@ const SERVER_CHECKS = {
   state: (m) => isStr(m.target) && isStr(m.session),
   pong: (m) => isNum(m.c) && isNum(m.s),
   note: (m) => isStr(m.kind) && isStr(m.why),
+  attention: () => true,
   bye: (m) => isStr(m.why),
   err: (m) => isStr(m.code),
 };

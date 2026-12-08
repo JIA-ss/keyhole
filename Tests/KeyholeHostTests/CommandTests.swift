@@ -143,6 +143,25 @@ private extension Result {
 }
 
 final class ControlWatcherTests: XCTestCase {
+    func testLocalAttentionUsesOnlyTheRunningInstancesStateDirectoryAndIsConsumedOnce() throws {
+        let path = Fixtures.temporaryDirectory(self)
+        let directory = StateDirectory(path: path)
+        let env = ["KEYHOLE_STATE_DIR": path]
+        XCTAssertEqual(ControlWatcher.requestAttention(environment: env), CLI.exitFailure)
+        let held = try XCTUnwrap(try directory.acquireServeLock())
+        defer { close(held) }
+        let watcher = ControlWatcher(directory: directory, queue: DispatchQueue(label: "test"), watchPasswords: false)
+        var requests = 0
+        watcher.onAttentionRequest = { _ in requests += 1 }
+        XCTAssertEqual(ControlWatcher.requestAttention(environment: env), CLI.exitOK)
+        XCTAssertEqual(StateDirectory.readSmall(directory.attentionRequestPath), Data())
+        XCTAssertEqual(StateDirectory.mode(of: directory.attentionRequestPath), 0o600)
+        watcher.poll()
+        watcher.poll()
+        XCTAssertEqual(requests, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.attentionRequestPath))
+    }
+
     func testAChangedPasswordFileAndAnUnlockRequestAreNoticedOnce() throws {
         let directory = StateDirectory(path: Fixtures.temporaryDirectory(self))
         try directory.writeAuth(Fixtures.storedAuth())

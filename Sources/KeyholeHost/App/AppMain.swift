@@ -47,6 +47,8 @@ public func keyholeMain(_ arguments: [String]) -> Never {
         exit(SetPasswordCommand.run(lan: lan, generate: generate, environment: environment))
     case .unlockLogins:
         exit(SetPasswordCommand.unlockLogins(environment: environment))
+    case .notify:
+        exit(ControlWatcher.requestAttention(environment: environment))
     case .setup:
         exit(SetupCommand.run(environment: environment, requestPermissions: parsed.flags["request-permissions"] == .bool(true)))
     case .doctor(let json):

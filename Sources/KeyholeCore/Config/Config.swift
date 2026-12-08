@@ -65,6 +65,7 @@ public struct Config: Sendable, Equatable {
 
     // Presence and power
     public var hidePresence = false
+    public var notifyBadges = false
     public var wakeDisplayOnConnect = false
 
     // Sessions
@@ -417,6 +418,7 @@ extension Config {
 
         // Presence, sessions
         c.hidePresence = flag("hide-presence")
+        c.notifyBadges = flag("notify-badges")
         c.wakeDisplayOnConnect = flag("wake-display-on-connect")
         if let v = try int("idle-timeout-min", 1...1440) { c.idleTimeoutMin = v }
         if let v = try int("session-hours", 1...168) { c.sessionHours = v }

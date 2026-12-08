@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod app_tray;
 mod icons;
 mod instance;
 mod manager;
@@ -32,10 +33,12 @@ pub enum Event {
     Launch(Command),
     Tray(String),
     Fullscreen(String),
-    Fit(String, u32, u32),
+    Fit(String, LogicalSize<u32>, LogicalSize<u32>),
     Reconnect(String),
     Icon(String, Vec<u8>),
+    Attention(String, u64),
     Drag(String),
+    GripDrag(String),
     Resize(String, tao::window::ResizeDirection),
     Closed(String, u64),
 }
@@ -43,13 +46,50 @@ pub enum Event {
 type Target = EventLoopWindowTarget<Event>;
 
 struct Connection {
+    tray: Option<app_tray::AppTray>,
     web: WebView,
     window: Window,
+    view_visible: bool,
     profile: Profile,
     generation: u64,
     closing: Option<Instant>,
     after_close: Option<Event>,
     forget_session: bool,
+}
+
+impl Connection {
+    // WebView2 needs its own visibility update when the top-level HWND is
+    // hidden or minimized. The page then sends its existing pause/resume message.
+    fn set_view_visible(&mut self, visible: bool) -> Result<()> {
+        if self.view_visible != visible {
+            self.web.set_visible(visible)?;
+            self.view_visible = visible;
+        }
+        Ok(())
+    }
+
+    fn show(&mut self) -> Result<()> {
+        self.set_view_visible(true)?;
+        activate(&self.window, &self.web);
+        self.acknowledge()?;
+        Ok(())
+    }
+
+    fn acknowledge(&mut self) -> Result<()> {
+        if let Some(tray) = &mut self.tray {
+            tray.acknowledge()?;
+        }
+        if !self.profile.close_to_tray {
+            self.tray = None;
+        }
+        Ok(())
+    }
+
+    fn hide_to_tray(&mut self) -> Result<()> {
+        self.set_view_visible(false)?;
+        self.window.set_visible(false);
+        Ok(())
+    }
 }
 
 // WebView2 can keep files open briefly after its last controller is dropped.
@@ -81,16 +121,36 @@ fn activate(window: &Window, web: &WebView) {
     let _ = web.focus();
 }
 
-fn local_drag_pressed(window: &Window) -> bool {
+fn local_drag_pressed(window: &Window, from_grip: bool) -> bool {
     use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MENU},
-        WindowsAndMessaging::GetForegroundWindow,
+        WindowsAndMessaging::{GetCursorPos, GetForegroundWindow},
     };
     unsafe {
-        GetForegroundWindow() as isize == window.hwnd()
-            && GetAsyncKeyState(i32::from(VK_MENU)) < 0
-            && GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0
+        if GetForegroundWindow() as isize != window.hwnd()
+            || GetAsyncKeyState(i32::from(VK_LBUTTON)) >= 0
+        {
+            return false;
+        }
+        if !from_grip {
+            return GetAsyncKeyState(i32::from(VK_MENU)) < 0;
+        }
+        let Ok(origin) = window.inner_position() else {
+            return false;
+        };
+        let mut pointer = POINT::default();
+        if GetCursorPos(&mut pointer) == 0 {
+            return false;
+        }
+        let scale = window.scale_factor();
+        let x = (f64::from(pointer.x)
+            - f64::from(origin.x)
+            - f64::from(window.inner_size().width) / 2.0)
+            / scale;
+        let y = (f64::from(pointer.y) - f64::from(origin.y)) / scale;
+        x.abs() <= 27.0 && (1.0..=19.0).contains(&y)
     }
 }
 
@@ -173,10 +233,9 @@ impl App {
             !self.cleaning.contains_key(id),
             "浏览器正在清理，请稍后重新打开。"
         );
-        if let Some(c) = self.connections.get(id) {
+        if let Some(c) = self.connections.get_mut(id) {
             ensure!(c.closing.is_none(), "窗口正在关闭，请稍后重新打开。");
-            activate(&c.window, &c.web);
-            return Ok(());
+            return c.show();
         }
         let p = self.profile(id)?.clone();
         if !p.remember_login {
@@ -208,15 +267,28 @@ impl App {
             builder = builder.with_maximized(s.maximized);
         }
         let window = builder.build(target)?;
-        let web = remote::open(&window, &p, &profiles::data_dir(&p)?, self.proxy.clone())?;
-        icons::identify_window(&p, &window)?;
-        activate(&window, &web);
         self.next_generation += 1;
+        let web = remote::open(
+            &window,
+            &p,
+            &profiles::data_dir(&p)?,
+            self.proxy.clone(),
+            self.next_generation,
+        )?;
+        icons::identify_window(&p, &window)?;
+        let tray = if p.close_to_tray {
+            Some(app_tray::AppTray::new(&p, &window, self.proxy.clone())?)
+        } else {
+            None
+        };
+        activate(&window, &web);
         self.connections.insert(
             id.to_owned(),
             Connection {
+                tray,
                 web,
                 window,
+                view_visible: true,
                 profile: p,
                 closing: None,
                 after_close: None,
@@ -252,6 +324,8 @@ impl App {
         }
         c.closing = Some(Instant::now() + Duration::from_secs(8));
         c.after_close = after;
+        // Always finish teardown, including after a browser-process failure.
+        let _ = c.set_view_visible(false);
         c.window.set_visible(false);
         let proxy = self.proxy.clone();
         let key = id.to_owned();
@@ -278,6 +352,7 @@ impl App {
             return Ok(());
         }
         let c = self.connections.remove(id).unwrap();
+        drop(c.tray);
         drop(c.web);
         icons::release_window(&c.window);
         drop(c.window);
@@ -424,13 +499,25 @@ impl App {
             Event::Tray(key) => {
                 if let Some(id) = key.strip_prefix("open:") {
                     self.open(id, target)?;
+                } else if let Some(id) = key.strip_prefix("hide:") {
+                    if let Some(c) = self.connections.get_mut(id).filter(|c| c.closing.is_none()) {
+                        c.hide_to_tray()?;
+                    }
+                } else if let Some(id) = key.strip_prefix("disconnect:") {
+                    if self
+                        .connections
+                        .get(id)
+                        .is_some_and(|c| c.closing.is_none())
+                    {
+                        self.close(id, None)?;
+                    }
                 } else if let Some(id) = key.strip_prefix("reload:") {
                     self.handle(Event::Reconnect(id.to_string()), target)?;
                 } else if let Some(id) = key.strip_prefix("fullscreen:") {
                     self.handle(Event::Fullscreen(id.to_string()), target)?;
                 } else if let Some(id) = key.strip_prefix("tools:") {
-                    if let Some(c) = self.connections.get(id) {
-                        activate(&c.window, &c.web);
+                    if let Some(c) = self.connections.get_mut(id).filter(|c| c.closing.is_none()) {
+                        c.show()?;
                         c.web.evaluate_script("window.keyholeToggleToolbar?.()")?;
                     }
                 } else if let Some(id) = key.strip_prefix("frame:") {
@@ -456,10 +543,10 @@ impl App {
                     );
                 }
             }
-            Event::Drag(id) => {
-                if let Some(c) = self.connections.get(&id) {
+            Event::Drag(ref id) | Event::GripDrag(ref id) => {
+                if let Some(c) = self.connections.get(id) {
                     if c.closing.is_none()
-                        && local_drag_pressed(&c.window)
+                        && local_drag_pressed(&c.window, matches!(event, Event::GripDrag(_)))
                         && c.window.fullscreen().is_none()
                     {
                         c.window.drag_window()?;
@@ -469,7 +556,7 @@ impl App {
             Event::Resize(id, direction) => {
                 if let Some(c) = self.connections.get(&id) {
                     if c.closing.is_none()
-                        && local_drag_pressed(&c.window)
+                        && local_drag_pressed(&c.window, false)
                         && c.window.fullscreen().is_none()
                         && !c.window.is_maximized()
                     {
@@ -477,16 +564,23 @@ impl App {
                     }
                 }
             }
-            Event::Fit(id, w, h) => {
+            Event::Fit(id, size, viewport) => {
                 if let Some(c) = self.connections.get(&id) {
-                    if c.closing.is_none()
+                    let now = c
+                        .window
+                        .inner_size()
+                        .to_logical::<u32>(c.window.scale_factor());
+                    if c.view_visible
+                        && c.closing.is_none()
                         && c.profile.fit_window
                         && c.window.fullscreen().is_none()
                         && !c.window.is_maximized()
-                        && (120..=8192).contains(&w)
-                        && (88..=8192).contains(&h)
+                        // A resize derived from the old fullscreen or monitor dimensions
+                        // may arrive after the native window has already been restored.
+                        && now.width.abs_diff(viewport.width) <= 1
+                        && now.height.abs_diff(viewport.height) <= 1
                     {
-                        c.window.set_inner_size(LogicalSize::new(w, h));
+                        c.window.set_inner_size(size);
                     }
                 }
             }
@@ -500,11 +594,37 @@ impl App {
                 }
             }
             Event::Icon(id, bytes) => {
-                if let Some(c) = self.connections.get(&id) {
+                if let Some(c) = self.connections.get_mut(&id) {
                     if c.closing.is_none() && icons::store_icon(&c.profile, &bytes)? {
                         c.window
                             .set_window_icon(icons::window_icon(Some(&c.profile)));
+                        if let Some(tray) = &mut c.tray {
+                            tray.reload_icon(&c.profile)?;
+                        }
                         self.refresh(None)?;
+                    }
+                }
+            }
+            Event::Attention(id, generation) => {
+                use tao::platform::windows::WindowExtWindows;
+                if let Some(c) = self.connections.get_mut(&id) {
+                    let foreground = unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                    };
+                    if c.closing.is_none()
+                        && c.generation == generation
+                        && !(c.view_visible && foreground as isize == c.window.hwnd())
+                    {
+                        if c.tray.is_none() {
+                            c.tray = Some(app_tray::AppTray::new(
+                                &c.profile,
+                                &c.window,
+                                self.proxy.clone(),
+                            )?);
+                        }
+                        if let Some(tray) = &mut c.tray {
+                            tray.attention()?;
+                        }
                     }
                 }
             }
@@ -575,12 +695,8 @@ fn run() -> Result<()> {
                 window_id,
                 ..
             } if window_id == app.manager_window.id() => {
-                if app.connections.is_empty() {
-                    app.handle(Event::Tray("exit".into()), target)
-                } else {
-                    app.manager_window.set_visible(false);
-                    Ok(())
-                }
+                app.manager_window.set_visible(false);
+                Ok(())
             }
             TaoEvent::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -589,16 +705,32 @@ fn run() -> Result<()> {
             } => {
                 if let Some((id, c)) = app
                     .connections
-                    .iter()
+                    .iter_mut()
                     .find(|(_, c)| c.window.id() == window_id)
                 {
                     if c.profile.close_to_tray {
-                        c.window.set_visible(false);
-                        Ok(())
+                        c.hide_to_tray()
                     } else {
                         let id = id.clone();
                         app.close(&id, None)
                     }
+                } else {
+                    Ok(())
+                }
+            }
+            TaoEvent::WindowEvent {
+                event: WindowEvent::Resized(_),
+                window_id,
+                ..
+            } => {
+                if let Some(c) = app
+                    .connections
+                    .values_mut()
+                    .find(|c| c.window.id() == window_id)
+                {
+                    let visible =
+                        c.closing.is_none() && c.window.is_visible() && !c.window.is_minimized();
+                    c.set_view_visible(visible)
                 } else {
                     Ok(())
                 }
@@ -610,12 +742,14 @@ fn run() -> Result<()> {
             } => {
                 if let Some(c) = app
                     .connections
-                    .values()
+                    .values_mut()
                     .find(|c| c.window.id() == window_id)
                 {
                     let _ = c.web.focus();
+                    c.acknowledge()
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
             TaoEvent::NewEvents(_) => {
                 let expired: Vec<_> = app
@@ -628,6 +762,14 @@ fn run() -> Result<()> {
                     .into_iter()
                     .try_for_each(|(id, g)| app.closed(&id, g, true))
                     .and_then(|()| app.retry_cleanup())
+                    .and_then(|()| {
+                        let now = Instant::now();
+                        app.connections
+                            .values_mut()
+                            .filter_map(|c| c.tray.as_mut())
+                            .filter(|tray| tray.next_tick().is_some_and(|deadline| deadline <= now))
+                            .try_for_each(|tray| tray.advance(now))
+                    })
             }
             _ => Ok(()),
         };
@@ -642,6 +784,11 @@ fn run() -> Result<()> {
             .values()
             .filter_map(|c| c.closing)
             .chain(app.cleaning.values().map(|s| s.next))
+            .chain(
+                app.connections
+                    .values()
+                    .filter_map(|c| c.tray.as_ref()?.next_tick()),
+            )
             .min()
         {
             ControlFlow::WaitUntil(t)

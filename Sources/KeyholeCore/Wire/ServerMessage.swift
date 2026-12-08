@@ -121,6 +121,7 @@ public enum ServerMessage: Sendable, Equatable {
     case state(State)
     case pong(c: Double, s: Double)
     case note(Note)
+    case attention
     case bye(ByeReason)
     case err(code: String, msg: String)
 
@@ -258,6 +259,7 @@ public enum ServerMessage: Sendable, Equatable {
         case .state: return "state"
         case .pong: return "pong"
         case .note: return "note"
+        case .attention: return "attention"
         case .bye: return "bye"
         case .err: return "err"
         }
@@ -328,6 +330,8 @@ public enum ServerMessage: Sendable, Equatable {
                 ("by", n.by.map { .string($0) }))
         case .bye(let why):
             return .obj(("t", .string("bye")), ("why", .string(why.rawValue)))
+        case .attention:
+            return .obj(("t", .string("attention")))
         case .err(let code, let msg):
             return .obj(("t", .string("err")), ("code", .string(code)), ("msg", .string(msg)))
         }

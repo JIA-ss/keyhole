@@ -74,6 +74,23 @@ public final class Hub: FrameSourceDelegate {
 
     public var clientCount: Int { clients.count }
 
+    /// A generic activity hint. Pause applies to video, while expiry, lock and the target's
+    /// permission gates still apply to these messages. A newly authenticated connection cannot
+    /// receive events sampled before its own hello.
+    func notifyAttention(observedAt: TimeInterval) {
+        guard config.notifyBadges, !shuttingDown else { return }
+        let status = source.status
+        guard status.capturePermitted, status.target != .notRunning,
+              status.session == .ok || status.session == .displayAsleep else { return }
+        if let capture = source as? CaptureSource, !capture.sessionAllowsAttention() { return }
+        let now = clock.monotonic()
+        for client in clients.values where client.isActive {
+            guard let helloAt = client.helloAt, helloAt <= observedAt,
+                  auth.sessions.isLive(id: client.session.id, now: now) else { continue }
+            client.send(.attention)
+        }
+    }
+
     /// `true` when the server refuses input from this connection class altogether.
     private func inputRefused(for requestClass: RequestClass) -> InputState? {
         if config.viewOnly || sink == nil { return .viewOnly }
@@ -404,6 +421,7 @@ public final class Hub: FrameSourceDelegate {
             return
         }
         client.hello = hello
+        client.helloAt = now
         client.requestedCodec = hello.codec
         client.codec = effectiveCodec(hello.codec)
         client.vw = hello.vw

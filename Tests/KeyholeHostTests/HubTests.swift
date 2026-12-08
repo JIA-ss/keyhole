@@ -6,6 +6,44 @@ import KeyholeCore
 /// The control protocol as the Hub speaks it (design 5.2, 5.3, 7.3, 10.4), with a recording transport
 /// in place of a socket.
 final class HubTests: XCTestCase {
+    func testAttentionIsPayloadFreeForLiveClientsEvenWhenVideoIsPaused() {
+        let h = HubHarness(["--notify-badges"])
+        let (paused, a) = h.connect()
+        let (_, pending) = h.connect(hello: false)
+        h.hub.received(text: #"{"t":"set","paused":true}"#, from: paused)
+        let sample = h.clock.monotonic()
+        h.clock.advance(by: 1)
+        let (_, newer) = h.connect()
+        h.hub.notifyAttention(observedAt: sample)
+        XCTAssertEqual(a.messages("attention").first?.count, 1)
+        XCTAssertTrue(newer.messages("attention").isEmpty)
+        XCTAssertTrue(pending.messages("attention").isEmpty)
+        h.source.currentStatus.session = .locked
+        h.hub.notifyAttention(observedAt: h.clock.monotonic())
+        XCTAssertEqual(a.messages("attention").count, 1)
+        h.source.currentStatus.session = .offConsole
+        h.hub.notifyAttention(observedAt: h.clock.monotonic())
+        XCTAssertEqual(a.messages("attention").count, 1)
+        h.source.currentStatus.session = .ok
+        h.source.currentStatus.capturePermitted = false
+        h.hub.notifyAttention(observedAt: h.clock.monotonic())
+        XCTAssertEqual(a.messages("attention").count, 1)
+        h.source.currentStatus.capturePermitted = true
+        h.clock.advance(by: WireLimits.sessionIdleTimeout / 2)
+        h.hub.notifyAttention(observedAt: h.clock.monotonic())
+        XCTAssertEqual(a.messages("attention").count, 2)
+        h.clock.advance(by: WireLimits.sessionIdleTimeout / 2 + 1)
+        h.hub.notifyAttention(observedAt: h.clock.monotonic())
+        XCTAssertEqual(a.messages("attention").count, 2, "attention must not extend the idle timeout")
+    }
+
+    func testAttentionIsOptIn() {
+        let h = HubHarness()
+        let (_, client) = h.connect()
+        h.hub.notifyAttention(observedAt: h.clock.monotonic())
+        XCTAssertTrue(client.messages("attention").isEmpty)
+    }
+
     // MARK: hello
 
     func testHelloIsAnsweredWithHelloThenState() {

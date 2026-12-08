@@ -40,7 +40,7 @@ test('immersive controls stay local and fit the full portrait picture', {
     client.sendFrame({ type: FrameType.JPEG, epoch: 1, geomId: 1, payload: Buffer.from(image, 'base64') });
     await page.waitFor('window.__keyhole.stats.drawn > 0 && localMessages.some(s=>s.startsWith("fit:"))');
     assert.deepEqual(await page.eval('[document.getElementById("toolbar").hidden, document.getElementById("viewport").clientHeight === innerHeight]'), [true, true]);
-    const [w, h] = (await page.eval('localMessages.filter(s=>s.startsWith("fit:")).at(-1).slice(4)')).split('x').map(Number);
+    const [w, h] = (await page.eval('localMessages.filter(s=>s.startsWith("fit:")).at(-1).slice(4).split("@")[0]')).split('x').map(Number);
     assert.ok(w <= 1000 && h <= 700 && Math.abs(w - h * 400 / 950) <= 1);
     const rect = await page.eval(`(() => { const r=document.getElementById('screen').getBoundingClientRect();
       return [r.x,r.y,r.right,r.bottom,r.width/r.height] })()`);
@@ -63,16 +63,37 @@ test('immersive controls stay local and fit the full portrait picture', {
     assert.equal(await page.eval('window.keyholeToggleToolbar()'), false);
     await page.key('F11', 'F11', { windowsVirtualKeyCode: 122 });
     const buttonsBefore = client.of('b').length;
+    await page.mouse('mouseMoved', 500, 10);
+    await page.waitFor('document.getElementById("keyhole-window-grip").style.pointerEvents === "auto"');
+    await page.click(500, 10);
     await page.click(500, 350, { modifiers: 1 });
     await page.click(6, 6, { modifiers: 1 });
     await page.click(998, 350, { modifiers: 1 });
-    assert.deepEqual(await page.eval('localMessages.filter(s=>!s.startsWith("fit:"))'), ['fullscreen','drag','resize:nw','resize:e']);
+    assert.deepEqual(await page.eval('localMessages.filter(s=>!s.startsWith("fit:"))'), ['fullscreen','drag-grip','drag','resize:nw','resize:e']);
     // A normal right click still reaches the remote, and orders the earlier remote input.
     await page.click(500, 350, { button: 'right', modifiers: 1 });
     await client.waitFor(m => m.t === 'b' && !m.down, { includePast: true });
     assert.equal(client.of('b').length, buttonsBefore + 2);
     assert.equal(client.of('k').length, 0);
     assert.deepEqual(page.exceptions, []);
+
+    // Simulate a fixed-size, maximized or fullscreen host that will not honor a fit:
+    // resize request. A small remote stage must fill the available height without cropping.
+    const small = await page.eval(`(() => {const c=document.createElement('canvas'); c.width=160; c.height=200;
+      return c.toDataURL('image/jpeg').split(',')[1]})()`);
+    client.sendJSON({ t: 'config', epoch: 2, codec: 'jpeg', w: 160, h: 200 });
+    client.sendJSON({ t: 'geom', g: 2, w: 160, h: 200, k: 1, ox: 0, oy: 0 });
+    client.sendFrame({ type: FrameType.JPEG, seq: 2, epoch: 2, geomId: 2, payload: Buffer.from(small, 'base64') });
+    await page.waitFor(`(() => {const r=document.getElementById('screen').getBoundingClientRect();
+      return Math.abs(r.width-560)<1 && Math.abs(r.height-700)<1 && Math.abs(r.left-220)<1 && Math.abs(r.top)<1})()`);
+    // In a normal window the host accepts the requested aspect ratio. Both dimensions fill the viewport.
+    const size = await page.eval('localMessages.filter(s=>s.startsWith("fit:")).at(-1).slice(4).split("@")[0]');
+    const [fitW, fitH] = size.split('x').map(Number);
+    await page.send('Emulation.setDeviceMetricsOverride', {
+      width: fitW, height: fitH, screenWidth: 1000, screenHeight: 700, deviceScaleFactor: 1, mobile: false,
+    });
+    await page.waitFor(`(() => {const r=document.getElementById('screen').getBoundingClientRect();
+      return Math.abs(r.left)<1 && Math.abs(r.top)<1 && Math.abs(r.right-innerWidth)<1 && Math.abs(r.bottom-innerHeight)<1})()`);
 
     const ordinary = await browser.newPage();
     await ordinary.navigate(server.url('/'));

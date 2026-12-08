@@ -115,6 +115,25 @@ def rect_near(left, right, tolerance=2):
     return max(abs(a - b) for a, b in zip(left, right)) <= tolerance
 
 
+def caption_at(window, point):
+    # Identify the native draggable region belonging to this test's WebView.
+    # WindowFromPoint could see another application's overlapping window.
+    matches = []
+    x, y = point
+    packed = ((y & 0xffff) << 16) | (x & 0xffff)
+
+    def check(child, _):
+        left, top, right, bottom = win32gui.GetWindowRect(child)
+        if win32gui.IsWindowVisible(child) and left <= x < right and top <= y < bottom:
+            _, part = win32gui.SendMessageTimeout(child, win32con.WM_NCHITTEST, 0, packed,
+                                                  win32con.SMTO_ABORTIFHUNG, 500)
+            if part == win32con.HTCAPTION:
+                matches.append(child)
+
+    win32gui.EnumChildWindows(window, check, None)
+    return next(iter(matches), None)
+
+
 def client_insets(hwnd, visible_frame=False):
     if visible_frame:
         bounds = wintypes.RECT()
@@ -206,6 +225,21 @@ def run(executable, root):
         frame = until(fills_window, "edge-to-edge test picture")
         assert rect_near(frame["left"], (23, 142, 87), 6) and rect_near(frame["right"], (221, 93, 49), 6), frame
         original = win32gui.GetWindowRect(remote)
+        css_mid, dpr = page.evaluate("[innerWidth / 2, devicePixelRatio]")
+        grip_point = win32gui.ClientToScreen(remote, (round(css_mid*dpr), round(10*dpr)))
+        def reveal_grip():
+            page.call("Input.dispatchMouseEvent", type="mouseMoved", x=css_mid, y=27)
+            return caption_at(remote, grip_point)
+        grip = until(reveal_grip, "native WebView2 caption hit on the drag handle")
+        assert not caption_at(remote, (grip_point[0], grip_point[1]+round(64*dpr))), "Picture steals normal clicks"
+        # Target only the test HWND. A title-bar double click must operate on
+        # the actual top-level window without moving the user's physical mouse.
+        packed = ((grip_point[1] & 0xffff) << 16) | (grip_point[0] & 0xffff)
+        win32gui.PostMessage(grip, win32con.WM_NCLBUTTONDBLCLK, win32con.HTCAPTION, packed)
+        until(lambda: ctypes.windll.user32.IsZoomed(remote), "grab handle maximizes the top-level window")
+        win32gui.ShowWindow(remote, win32con.SW_RESTORE)
+        until(lambda: rect_near(win32gui.GetWindowRect(remote), original), "grab handle restores the test window")
+        until(fills_window, "edge-to-edge picture after restoration")
         page.key("F10", win32con.VK_F10)
         toolbar_height = until(lambda: picture(page)["toolbar"], "F10 showing the toolbar")
         page.key("F10", win32con.VK_F10)
@@ -214,12 +248,20 @@ def run(executable, root):
         monitor = win32api.GetMonitorInfo(win32api.MonitorFromWindow(remote, win32con.MONITOR_DEFAULTTONEAREST))["Monitor"]
         page.key("F11", win32con.VK_F11)
         until(lambda: rect_near(win32gui.GetWindowRect(remote), monitor), "F11 entering monitor-sized fullscreen")
+        def fullscreen_fit():
+            rendered = picture(page)
+            x, y, w, h = rendered["viewport"]
+            scale = min(w / 1280, h / 800)
+            expected = (x + (w-1280*scale)/2, y + (h-800*scale)/2, 1280*scale, 800*scale)
+            return rendered if rect_near(rendered["canvas"], expected) else None
+        largest = until(fullscreen_fit, "largest complete, centered fullscreen picture")
         page.key("F11", win32con.VK_F11)
         until(lambda: rect_near(win32gui.GetWindowRect(remote), original), "F11 restoring the original window rectangle")
         until(fills_window, "picture after leaving fullscreen")
         print(json.dumps(dict(remote_style=f"{remote_style:#010x}", manager_style=f"{manager_style:#010x}",
                              remote_insets=remote_insets, manager_insets=manager_insets, window=original,
-                             monitor=monitor, frame=frame, toolbar_height=toolbar_height)))
+                             monitor=monitor, frame=frame, fullscreen_canvas=largest["canvas"],
+                             grab_handle="HTCAPTION", toolbar_height=toolbar_height)))
 
 
 if __name__ == "__main__":

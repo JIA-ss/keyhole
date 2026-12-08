@@ -155,6 +155,26 @@ pub fn tray_icon() -> Result<tray_icon::Icon> {
     Ok(tray_icon::Icon::from_rgba(scaled(None, 32)?, 32, 32)?)
 }
 
+/// Keep the application identifiable in both phases of the tray pulse.
+pub fn tray_pixels(profile: &Profile, unread: bool) -> Result<Vec<u8>> {
+    let mut pixels = scaled(Some(profile), 32)?;
+    if unread {
+        for y in 0..14_i32 {
+            for x in 18..32_i32 {
+                let distance = (x - 25).pow(2) + (y - 6).pow(2);
+                let color = match distance {
+                    0..=23 => [226, 46, 62, 255],
+                    24..=36 => [255, 255, 255, 255],
+                    _ => continue,
+                };
+                let offset = (y * 32 + x) as usize * 4;
+                pixels[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+    }
+    Ok(pixels)
+}
+
 pub fn menu_icon(p: &Profile) -> Option<tray_icon::menu::Icon> {
     tray_icon::menu::Icon::from_rgba(scaled(Some(p), 16).ok()?, 16, 16).ok()
 }

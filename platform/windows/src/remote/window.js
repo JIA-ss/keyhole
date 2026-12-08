@@ -3,6 +3,9 @@
 (() => {
   if (window.top !== window || !['https:', 'http:'].includes(location.protocol)) return;
   const send = message => window.ipc.postMessage(message);
+  addEventListener('keyhole-attention', () => {
+    if (location.pathname === '/') send('attention');
+  });
   function focusInput() {
     if (document.hasFocus() && !document.querySelector('dialog[open]') &&
         (!document.activeElement || [document.body, document.documentElement].includes(document.activeElement))) {
@@ -47,17 +50,61 @@
   let localPointer = null;
   let localMouse = false;
   let sizingAxis = 'width';
+  let grip = null;
+  function installGrip() {
+    grip = document.createElement('div');
+    grip.id = 'keyhole-window-grip';
+    grip.title = '拖动窗口';
+    grip.setAttribute('role', 'img');
+    grip.setAttribute('aria-label', grip.title);
+    Object.assign(grip.style, {
+      position: 'fixed', left: '50%', top: '2px', transform: 'translateX(-50%)',
+      width: '52px', height: '16px', display: 'grid', placeItems: 'center',
+      zIndex: '2147483646', cursor: 'move', userSelect: 'none', touchAction: 'none',
+      transition: 'opacity 140ms', background: 'transparent',
+    });
+    const bar = document.createElement('span');
+    Object.assign(bar.style, {
+      width: '32px', height: '4px', borderRadius: '3px', pointerEvents: 'none',
+      background: '#edf1f5', boxShadow: '0 0 0 1px #39414acc, 0 1px 3px #0006',
+    });
+    grip.append(bar);
+    document.body.append(grip);
+    let shown;
+    function show(value) {
+      if (shown === value) return;
+      shown = value;
+      grip.style.opacity = value ? '1' : '0';
+      grip.style.pointerEvents = value ? 'auto' : 'none';
+      grip.style.setProperty('-webkit-app-region', value ? 'drag' : 'no-drag');
+    }
+    show(true);
+    const intro = setTimeout(() => show(false), 2200);
+    addEventListener('pointermove', e => {
+      if (e.pointerType !== 'mouse' || e.buttons) return;
+      clearTimeout(intro);
+      show(e.clientY >= 0 && e.clientY < 38 && Math.abs(e.clientX - innerWidth / 2) < 56);
+    }, true);
+    document.documentElement.addEventListener('pointerleave', e => {
+      // Crossing into WebView2's native caption child can also produce a leave.
+      if (e.clientY <= 0 || e.clientY >= innerHeight || e.clientX <= 0 || e.clientX >= innerWidth) show(false);
+    });
+  }
   addEventListener('pointerdown', e => {
     if (e.pointerType !== 'mouse') return;
     localPointer = null;
     localMouse = false;
-    if (!e.isTrusted || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0 || e.buttons !== 1) return;
-    const edge = resizeEdge(e.clientX, e.clientY);
+    if (!e.isTrusted || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0 || e.buttons !== 1) return;
+    // Older WebView2 runtimes deliver a normal pointer event on the grab handle.
+    // Recent runtimes handle its app-region as a native title bar.
+    const onGrip = grip && e.target === grip;
+    if (!onGrip && !e.altKey) return;
+    const edge = onGrip ? '' : resizeEdge(e.clientX, e.clientY);
     consume(e);
     localPointer = e.pointerId;
     localMouse = true;
     if (edge) sizingAxis = edge.length > 1 ? 'both' : edge === 'n' || edge === 's' ? 'height' : 'width';
-    send(edge ? 'resize:' + edge : 'drag');
+    send(onGrip ? 'drag-grip' : edge ? 'resize:' + edge : 'drag');
   }, true);
   for (const type of ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) {
     addEventListener(type, e => {
@@ -98,6 +145,7 @@
   }
   addEventListener('DOMContentLoaded', () => {
     focusInput();
+    installGrip();
     const canvas = document.getElementById('screen'), viewport = document.getElementById('viewport');
     if (!canvas || !viewport) return;
     const toolbar = document.getElementById('toolbar');
@@ -105,9 +153,17 @@
     if (location.pathname === '/') fetchIcon().catch(() => {});
     let previous = '', timer;
     function fit() {
-      const layout = window.__keyhole?.app?.layout, g = layout?.geom;
+      const app = window.__keyhole?.app, layout = app?.layout;
+      const g = layout?.geom || { w: canvas.width, h: canvas.height };
       const w = viewport.clientWidth, h = viewport.clientHeight;
-      if (!g || g.w < 16 || g.h < 16 || !w || !h || viewport.classList.contains('scroll')) return;
+      if (g.w < 16 || g.h < 16 || !w || !h || viewport.classList.contains('scroll') || layout?.manual) return;
+      // The browser viewer caps automatic zoom at 1 CSS pixel per Mac point. A desktop
+      // window can be intentionally larger (especially fullscreen). Fit the entire stage.
+      if (layout?.geom && app.applyLayout && layout.fit) {
+        const contained = Math.min(w / g.w, h / g.h);
+        layout.maxAutoScale = Math.max(1, contained);
+        if (Math.abs(layout.s - contained) > 0.0005) app.applyLayout(layout.fit());
+      }
       const extraW = innerWidth - w, extraH = innerHeight - h;
       // Embedded Chromium can keep outerWidth/outerHeight at its host size after the
       // WebView resizes. Work-area and viewport measurements use the same CSS units.
@@ -116,12 +172,14 @@
       if (availableW <= 0 || availableH <= 0) return;
       const preferred = sizingAxis === 'height' ? h / g.h :
         sizingAxis === 'both' ? Math.min(w / g.w, h / g.h) : w / g.w;
-      const scale = Math.min(preferred, availableW / g.w, availableH / g.h,
-        layout.maxAutoScale > 0 ? layout.maxAutoScale : Infinity);
+      const scale = Math.min(preferred, availableW / g.w, availableH / g.h);
       const width = Math.round(g.w * scale + extraW), height = Math.round(g.h * scale + extraH);
       if (Math.abs(innerWidth - width) <= 1 && Math.abs(innerHeight - height) <= 1) { previous = ''; return; }
       const request = width + 'x' + height, signature = innerWidth + ',' + innerHeight + ':' + request;
-      if (signature !== previous) { previous = signature; send('fit:' + request); }
+      if (signature !== previous) {
+        previous = signature;
+        send('fit:' + request + '@' + innerWidth + 'x' + innerHeight);
+      }
     }
     function scheduleFit() { clearTimeout(timer); timer = setTimeout(fit, 120); }
     new ResizeObserver(() => {
@@ -130,7 +188,7 @@
       if (app?.onResize && app.layout && (app.layout.vw !== viewport.offsetWidth || app.layout.vh !== viewport.offsetHeight)) app.onResize();
       scheduleFit();
     }).observe(viewport);
-    new MutationObserver(scheduleFit).observe(canvas, { attributes: true, attributeFilter: ['width', 'height'] });
+    new MutationObserver(scheduleFit).observe(canvas, { attributes: true, attributeFilter: ['width', 'height', 'style'] });
     scheduleFit();
   }, { once: true });
 })();

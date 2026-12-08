@@ -72,6 +72,7 @@ public final class CaptureSource: FrameSource {
     private let engine: CaptureEngine
     private let probe: StallProbe
     private let sessionMonitor = SessionMonitor()
+    private lazy var badgeMonitor = DockBadgeMonitor(owner: tracker)
     private let stageController = StageController()
 
     // Shared.
@@ -91,6 +92,22 @@ public final class CaptureSource: FrameSource {
     private weak var delegate: FrameSourceDelegate?
     private var started = false
     private var demand = FrameDemand(fps: 30)
+    enum WindowPollingRate: Int {
+        case standby = 1, active = 5
+
+        init(demand: FrameDemand, viewOnly: Bool) {
+            // The Hub supplies a viewport for any active client, including a paused one.
+            // Pausing video leaves input rights intact on an input-capable server, where
+            // wheel, move and key routing may use the latest published window list.
+            self = demand.isIdle && (demand.viewport == nil || viewOnly) ? .standby : .active
+        }
+
+        var interval: TimeInterval { 1.0 / Double(rawValue) }
+    }
+
+    private var windowPollingRate: WindowPollingRate {
+        WindowPollingRate(demand: demand, viewOnly: config.viewOnly)
+    }
     private var group: TargetGroup?
     private var session = HostSessionState.ok
     private var targetState = TargetState.notRunning
@@ -137,6 +154,13 @@ public final class CaptureSource: FrameSource {
     /// Called on the `tracker` queue with the pids of the new target group, before the windows are
     /// classified again (the panel guard keeps its own copy of the group).
     public var onGroupChange: (([pid_t]) -> Void)?
+    /// Called on the tracker queue for a new unread indicator observed while a client was online.
+    var onBadgeIncrease: ((TimeInterval) -> Void)?
+
+    func sessionAllowsAttention() -> Bool {
+        let current = sessionMonitor.poll()
+        return current == .ok || current == .displayAsleep
+    }
 
     public init(config: Config, clock: any KeyholeClock, log: Log, audit: AuditLog? = nil,
                 classifier: WindowClassifying = UnguardedClassifier()) {
@@ -203,24 +227,29 @@ public final class CaptureSource: FrameSource {
         }
         let resolver = self.resolver
         DispatchQueue.main.async { resolver.startWatching() }
-        session = sessionMonitor.poll()
-        refreshTarget(windowTracker.snapshotNow())
-        windowTracker.startTimer(queue: tracker) { [weak self] snapshot in self?.tick(snapshot) }
+        refreshSessionAndTarget()
+        windowTracker.startTimer(queue: tracker, interval: windowPollingRate.interval) { [weak self] snapshot in
+            self?.tick(snapshot)
+        }
     }
 
     public func update(demand: FrameDemand) {
         tracker.async {
             let wasIdle = self.demand.isIdle
+            let previousRate = self.windowPollingRate
             self.demand = demand
+            guard self.started else { return }
+            let rate = self.windowPollingRate
+            if rate != previousRate { self.windowTracker.setTimerInterval(rate.interval) }
             // A stream given up on is tried again for the next viewer.
             if demand.isIdle {
                 self.stallFailed = false
                 self.userStopped = false
             }
-            if wasIdle, !demand.isIdle {
-                // Someone is watching again: look now instead of waiting for the timer.
-                self.session = self.sessionMonitor.poll()
-                self.refreshTarget(self.windowTracker.snapshotNow())
+            if rate != previousRate || (wasIdle && !demand.isIdle) {
+                // Start each cadence with current session, target and window facts. A returning
+                // viewer must not start capture using a snapshot taken during standby.
+                self.refreshSessionAndTarget()
             } else {
                 self.reconcile()
             }
@@ -238,6 +267,7 @@ public final class CaptureSource: FrameSource {
     public func stop() {
         tracker.async {
             self.started = false
+            if self.config.notifyBadges { self.badgeMonitor.reset() }
             self.windowTracker.stopTimer()
             self.sessionMonitor.stop()
             self.engine.stop()
@@ -298,11 +328,19 @@ public final class CaptureSource: FrameSource {
 
     // MARK: Tracker queue
 
+    private func refreshSessionAndTarget() {
+        tickCount = 0
+        session = sessionMonitor.poll()
+        refreshTarget(windowTracker.snapshotNow())
+    }
+
     private func tick(_ snapshot: WindowSnapshot) {
         guard started else { return }
         tickCount += 1
         var snapshot = snapshot
-        if tickCount % 5 == 0 {
+        // Keep the one-second session/target check at either window polling rate.
+        if tickCount >= windowPollingRate.rawValue {
+            tickCount = 0
             session = sessionMonitor.poll()
             snapshot = resolveGroup(snapshot)
         }
@@ -390,6 +428,20 @@ public final class CaptureSource: FrameSource {
         let permitted = SCKShim.permitted
         // Locked or off the console: the stream stops. A sleeping display only refuses input.
         let sessionAllows = session == .ok || session == .displayAsleep
+        if config.notifyBadges {
+            let selected: DockBadgeMonitor.Target?
+            if demand.viewport != nil, permitted, sessionAllows, let group, let bundle = group.bundleId {
+                selected = .init(pid: group.mainPid, bundleID: bundle, lockGeneration: sessionMonitor.lockGeneration)
+            } else {
+                selected = nil
+            }
+            let sampledAt = clock.monotonic()
+            badgeMonitor.poll(selected, now: sampledAt, stillEligible: { [weak self] in
+                guard let self, self.started, self.demand.viewport != nil, SCKShim.permitted,
+                      selected?.lockGeneration == self.sessionMonitor.lockGeneration else { return false }
+                return self.sessionAllowsAttention()
+            }, onIncrease: { [weak self] in self?.onBadgeIncrease?(sampledAt) })
+        }
         let stage = stageController.stage
         let wanted = !demand.isIdle && permitted && sessionAllows && group != nil && stage != nil && !stallFailed && !userStopped
 

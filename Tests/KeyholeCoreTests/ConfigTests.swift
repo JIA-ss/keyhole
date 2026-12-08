@@ -37,6 +37,8 @@ final class ArgParserTests: XCTestCase {
         XCTAssertEqual(try ArgParser.parse(["set-password", "--lan"]).command, .setPassword(lan: true, generate: false))
         XCTAssertEqual(try ArgParser.parse(["set-password", "--generate", "--lan"]).command, .setPassword(lan: true, generate: true))
         XCTAssertEqual(try ArgParser.parse(["unlock-logins"]).command, .unlockLogins)
+        XCTAssertEqual(try ArgParser.parse(["notify"]).command, .notify)
+        XCTAssertThrowsError(try ArgParser.parse(["notify", "private text"]))
         XCTAssertEqual(try ArgParser.parse(["setup"]).command, .setup)
         XCTAssertEqual(try ArgParser.parse(["doctor"]).command, .doctor(json: false))
         XCTAssertEqual(try ArgParser.parse(["doctor", "--json"]).command, .doctor(json: true))
@@ -103,7 +105,7 @@ final class ArgParserTests: XCTestCase {
                         "max-fps", "max-kbps", "max-scale", "encoder", "annexb", "jpeg-quality", "jpeg-fps", "jpeg-max-edge",
                         "allow-right-click", "allow-pointer-mods", "allow-paste", "allow-copy", "allow-chord", "allow-takeover",
                         "takeover-idle-sec", "unsafe-takeover-hid-keys", "unsafe-no-panel-guard", "allow-pasteboard-text",
-                        "hide-presence", "wake-display-on-connect", "idle-timeout-min", "session-hours", "max-clients",
+                        "hide-presence", "notify-badges", "wake-display-on-connect", "idle-timeout-min", "session-hours", "max-clients",
                         "web-root", "log-level", "log-dir", "test-hooks", "test-password-from-env"]
         XCTAssertEqual(ArgParser.serveOptions.map(\.name), expected)
         XCTAssertEqual(Set(ArgParser.serveOptions.map(\.name)).count, expected.count)
@@ -426,6 +428,9 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(store.idleTimeout, 300)
         XCTAssertEqual(store.absoluteLifetime, 7200)
         XCTAssertEqual(store.maxSessions, 8)
+        XCTAssertEqual(try config(["--target", "X"]).sessionStore().idleTimeout, 600)
+        XCTAssertEqual(try config(["--target", "X", "--idle-timeout-min", "1440"]).sessionStore().idleTimeout, 86400)
+        XCTAssertThrowsError(try config(["--target", "X", "--idle-timeout-min", "1441"]))
     }
 
     func testRiskFlags() throws {
@@ -455,11 +460,13 @@ final class ConfigTests: XCTestCase {
     }
 
     func testMiscellaneousOptions() throws {
-        let c = try config(["--target", "X", "--no-helpers", "--annexb", "--hide-presence", "--wake-display-on-connect",
+        let c = try config(["--target", "X", "--no-helpers", "--annexb", "--hide-presence", "--notify-badges", "--wake-display-on-connect",
                             "--web-root", "Web", "--log-dir", "logs", "--jpeg-max-edge", "1280", "--max-clients", "2"])
         XCTAssertTrue(c.noHelpers)
         XCTAssertTrue(c.annexB)
         XCTAssertTrue(c.hidePresence)
+        XCTAssertTrue(c.notifyBadges)
+        XCTAssertFalse(try config(["--target", "X"]).notifyBadges)
         XCTAssertTrue(c.wakeDisplayOnConnect)
         XCTAssertEqual(c.webRoot, "Web")
         XCTAssertEqual(c.logDir, "logs")

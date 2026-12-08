@@ -66,8 +66,7 @@ public struct WindowSnapshot: Sendable, Equatable {
 }
 
 /// `snapshotNow()` reads the window list synchronously (design section 8): per forwarded frame, per
-/// button down and from a 5 Hz timer when no frames arrive. No permission is needed for pid, layer,
-/// bounds and alpha.
+/// button down and from a tracker timer. No permission is needed for pid, layer, bounds and alpha.
 public final class WindowTracker {
     /// `kCGStatusWindowLevel`: menu-bar status items. A target's status item is not part of what is
     /// streamed; it would stretch the stage from the menu bar to the window. Overlays on this layer
@@ -103,17 +102,22 @@ public final class WindowTracker {
         return snapshot
     }
 
-    /// Calls `handler` with a fresh snapshot five times per second on `queue`.
+    /// Calls `handler` with a fresh snapshot at the specified interval on `queue`.
     public func startTimer(queue: DispatchQueue, interval: TimeInterval = 0.2, handler: @escaping (WindowSnapshot) -> Void) {
         stopTimer()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(20))
+        self.timer = timer
+        setTimerInterval(interval)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             handler(self.snapshotNow())
         }
         timer.resume()
-        self.timer = timer
+    }
+
+    /// Change the existing timer on its owning queue when viewer demand changes.
+    func setTimerInterval(_ interval: TimeInterval) {
+        timer?.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(20))
     }
 
     public func stopTimer() {

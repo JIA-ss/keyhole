@@ -58,7 +58,7 @@
       rememberPassword.checked = entry?.remember_password ?? false;
       password.value = '';
       el('fit-window').checked = entry?.fit_window ?? true;
-      el('close-to-tray').checked = entry?.close_to_tray ?? false;
+      el('close-to-tray').checked = entry?.close_to_tray ?? true;
       message('editor-error', null);
       passwordHint();
       editor.showModal();

@@ -31,6 +31,7 @@ pub fn open(
     profile: &Profile,
     data_dir: &Path,
     proxy: EventLoopProxy<Event>,
+    generation: u64,
 ) -> Result<WebView> {
     let url = Url::parse(&profile.url)?;
     let home = profile.url.clone();
@@ -56,10 +57,14 @@ pub fn open(
             if msg.len() > ICON_MAX * 4 / 3 + 16 {
                 return;
             }
-            if msg == "fullscreen" {
+            if msg == "attention" && req.uri().path() == "/" {
+                let _ = events.send_event(Event::Attention(id.clone(), generation));
+            } else if msg == "fullscreen" {
                 let _ = events.send_event(Event::Fullscreen(id.clone()));
             } else if msg == "drag" {
                 let _ = events.send_event(Event::Drag(id.clone()));
+            } else if msg == "drag-grip" {
+                let _ = events.send_event(Event::GripDrag(id.clone()));
             } else if let Some(edge) = msg.strip_prefix("resize:") {
                 use tao::window::ResizeDirection::*;
                 let direction = match edge {
@@ -75,13 +80,12 @@ pub fn open(
                 };
                 let _ = events.send_event(Event::Resize(id.clone(), direction));
             } else if let Some(size) = msg.strip_prefix("fit:") {
-                if let Some((w, h)) = size
-                    .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                if let Some((target, viewport)) =
+                    size.split_once('@').and_then(|(target, viewport)| {
+                        Some((parse_window_size(target)?, parse_window_size(viewport)?))
+                    })
                 {
-                    if (128..=8192).contains(&w) && (96..=8192).contains(&h) {
-                        let _ = events.send_event(Event::Fit(id.clone(), w, h));
-                    }
+                    let _ = events.send_event(Event::Fit(id.clone(), target, viewport));
                 }
             } else if let Some(data) = msg.strip_prefix("icon:") {
                 if req.uri().path() == "/" {
@@ -119,6 +123,12 @@ pub fn open(
     )?;
     web.load_url(&home)?;
     Ok(web)
+}
+
+fn parse_window_size(value: &str) -> Option<tao::dpi::LogicalSize<u32>> {
+    let (width, height) = value.split_once('x')?;
+    let size = tao::dpi::LogicalSize::new(width.parse().ok()?, height.parse().ok()?);
+    ((1..=8192).contains(&size.width) && (1..=8192).contains(&size.height)).then_some(size)
 }
 
 const ICON_MAX: usize = 128 * 1024;
@@ -203,6 +213,11 @@ fn configure(
         }
         if let Ok(s) = settings.cast::<ICoreWebView2Settings6>() {
             s.SetIsSwipeNavigationEnabled(false)?;
+        }
+        if let Ok(s) = settings.cast::<ICoreWebView2Settings9>() {
+            // Windowed WebView2 translates the small app-region in window.js into
+            // native title-bar hit tests. On older runtimes the handle uses IPC.
+            let _ = s.SetIsNonClientRegionSupportEnabled(true);
         }
         if let Ok(s) = settings.cast::<ICoreWebView2Settings8>() {
             s.SetIsReputationCheckingRequired(false)?;

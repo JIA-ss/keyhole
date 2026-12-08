@@ -348,6 +348,34 @@ final class FrameStoreTests: XCTestCase {
 // MARK: - Windows, stall policy, session state, target kind
 
 final class WindowTrackerTests: XCTestCase {
+    func testUnreadBadgeChangesAndUnavailableReadReset() {
+        var badge = DockBadgeBaseline()
+        XCTAssertFalse(badge.observe(DockBadge(label: "12")))
+        XCTAssertFalse(badge.observe(.count(5)))
+        XCTAssertTrue(badge.observe(.count(6)))
+        XCTAssertFalse(badge.observe(.count(6)))
+        XCTAssertFalse(badge.observe(nil))
+        XCTAssertFalse(badge.observe(.count(20)))
+        XCTAssertFalse(badge.observe(DockBadge(label: "0")))
+        XCTAssertTrue(badge.observe(DockBadge(label: "•")))
+        XCTAssertFalse(badge.observe(.mark))
+        XCTAssertFalse(badge.observe(.count(3))) // no comparable count for the dot
+        XCTAssertEqual(DockBadge(label: "99+"), .count(99))
+    }
+
+    func testWindowPollingRateTracksVideoDemandAndPreservesPausedInput() {
+        var demand = FrameDemand(fps: 30)
+        XCTAssertEqual(CaptureSource.WindowPollingRate(demand: demand, viewOnly: false).interval, 1)
+        demand.viewport = (vw: 1280, vh: 720, dpr: 1)
+        XCTAssertEqual(CaptureSource.WindowPollingRate(demand: demand, viewOnly: false).interval, 0.2)
+        XCTAssertEqual(CaptureSource.WindowPollingRate(demand: demand, viewOnly: true).interval, 1)
+        demand.h264Clients = 1
+        XCTAssertEqual(CaptureSource.WindowPollingRate(demand: demand, viewOnly: true).interval, 0.2)
+        demand.h264Clients = 0
+        demand.jpegClients = 1
+        XCTAssertEqual(CaptureSource.WindowPollingRate(demand: demand, viewOnly: true).interval, 0.2)
+    }
+
     private let display = CGRect(x: 0, y: 0, width: 2000, height: 1000)
 
     func testBuildSplitsTargetAndForeignWindowsAndKeepsTheOrder() {

@@ -1,3 +1,4 @@
 /target/
 /dist/
 /tools/testserver/media/
+__pycache__/

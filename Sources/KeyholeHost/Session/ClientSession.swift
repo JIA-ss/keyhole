@@ -24,6 +24,7 @@ public final class ClientSession {
     /// The canonical host text the browser addressed; not sent anywhere, kept for diagnostics.
     public let host: String
     let openedAt: TimeInterval
+    var helloAt: TimeInterval?
     weak var transport: ClientTransport?
 
     // Set by `hello`.

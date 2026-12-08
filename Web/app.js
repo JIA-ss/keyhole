@@ -283,6 +283,14 @@ class App {
         }
         this.ui.note(m);
         break;
+      case 'attention':
+        if (this.hello && this.conn === conn && !conn.closed) {
+          this.win.dispatchEvent(new this.win.Event('keyhole-attention'));
+          if (!this.win.document.hidden && this.win.document.hasFocus()) {
+            this.ui.toast(this.ui.t('app.attention'));
+          }
+        }
+        break;
       case 'bye':
         conn.bye = m.why;
         break;

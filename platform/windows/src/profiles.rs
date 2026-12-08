@@ -64,7 +64,7 @@ impl Profile {
             remember_password: false,
             fit_window: true,
             borderless: true,
-            close_to_tray: false,
+            close_to_tray: true,
             icon_path: String::new(),
             window: None,
             browser_id: new_id(),

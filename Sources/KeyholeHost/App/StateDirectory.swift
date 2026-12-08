@@ -35,6 +35,7 @@ public struct StateDirectory: Sendable, Equatable {
     public var lockPath: String { path + "/serve.lock" }
     public var controlDirectory: String { path + "/control" }
     public var unlockRequestPath: String { controlDirectory + "/unlock-logins" }
+    public var attentionRequestPath: String { controlDirectory + "/notify" }
 
     public struct IOError: Error, Sendable, Equatable {
         public let message: String

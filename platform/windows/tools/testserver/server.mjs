@@ -6,7 +6,7 @@
 //
 //   node tools/testserver/server.mjs [--port 8787] [--repo <keyhole checkout>] [--password <pw>] [--icon <png path>]
 //
-// Test-only routes (not part of Keyhole): GET /__test/events, POST /__test/reset,
+// Test-only routes (not part of Keyhole): GET /__test/events, POST /__test/reset, POST /__test/attention,
 // GET /__test/download (an attachment, to see that downloads are refused).
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -113,6 +113,7 @@ const h264 = loadH264(h264File);
 
 const sessions = new Set();
 const test = { events: [], requests: [], reports: [], otherHits: [], wsConnections: 0, logins: { ok: 0, wrong: 0 } };
+const viewers = new Set();
 const record = (m) => {
   if (m.t === 'ping' || m.t === 'ack' || m.t === 'ua') return;
   test.events.push({ at: Date.now(), ...m });
@@ -156,6 +157,10 @@ const handler = async (req, res) => {
     const p = url.pathname;
     if (p === '/healthz') return send(200, 'text/plain', 'ok');
     if (p === '/__test/events') return send(200, 'application/json', JSON.stringify(test));
+    if (p === '/__test/attention' && req.method === 'POST') {
+      for (const emit of viewers) emit({ t: 'attention' });
+      return send(200, 'application/json', JSON.stringify({ viewers: viewers.size }));
+    }
     if (p === '/__test/reset' && req.method === 'POST') {
       test.events = [];
       test.requests = [];
@@ -267,6 +272,7 @@ server.on('upgrade', (req, socket) => {
   };
 
   const start = (codec) => {
+    viewers.add(json);
     const useH264 = codec === 'h264' && h264;
     json({ ...HELLO, codec: useH264 ? 'h264' : 'jpeg' });
     json(STATE);
@@ -305,13 +311,13 @@ server.on('upgrade', (req, socket) => {
       }
     }
   });
-  const stop = () => { if (timer) clearInterval(timer); timer = null; };
+  const stop = () => { viewers.delete(json); if (timer) clearInterval(timer); timer = null; };
   socket.on('close', stop);
   socket.on('error', stop);
   void closePayload;
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`keyhole test server on ${SCHEME}://${HOST}  password: ${PASSWORD}`);
+  console.log(`keyhole test server on ${SCHEME}://${HOST}`);
   console.log(`web client from ${WEB}; h264 clip: ${h264 ? `${h264.units.length} frames, ${h264.codec}` : 'none'}; jpeg: ${jpeg ? 'yes' : 'none'}`);
 });

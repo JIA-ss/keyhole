@@ -10,18 +10,27 @@
 
 「保留此连接的登录状态」会保留当前服务的会话 Cookie；服务端的过期和撤销规则仍生效。「记住 Keyhole 服务密码」是单独的选项，仅支持 HTTPS。密码使用当前 Windows 用户的 DPAPI 加密，并绑定连接 ID 和服务来源。打开连接遇到登录页时客户端尝试登录一次；密码失效可以手动登录或在「编辑」里替换。这里填写的是 Keyhole 服务密码。
 
-远端窗口默认无边框，登录后收起工具栏，画面按比例完整显示。按 F10 临时显示工具栏，可以接管控制或退出登录。按 F11 切换全屏。按住 Alt 用左键拖动画面可移动窗口，拖动边缘或角落可调整大小。托盘可调出工具栏、恢复标准窗口边框或重新连接。「关闭窗口时隐藏到托盘」和「窗口跟随画面比例」可逐个设置。旧版 Mac 服务未提供图标时使用默认图标。升级旧 Windows 客户端时，会将原有服务地址和窗口偏好导入为第一条连接；首次连接需要重新登录。
+远端窗口默认无边框。把鼠标移到窗口顶部中央，按住出现的把手就能移动窗口。也可按住 Alt 用左键拖动画面，或拖动边缘调整大小。F10 显示工具栏，F11 切换全屏。「窗口跟随画面比例」默认启用，普通窗口会自动贴合远端画面。全屏时按屏幕空间等比放大，两端比例不同时会留边，以保留完整内容。
+
+新建的连接默认有独立的应用托盘图标。关掉远端窗口会隐藏到托盘并暂停该窗口的视频，点击图标即可恢复。并排显示的其他应用继续推流。右键应用图标可以断开该连接。关闭管理页后可以从 Keyhole 总托盘重新打开，退出整个客户端请使用总托盘的「退出 Keyhole」。现有连接继续使用各自保存的关闭行为，可在「编辑」中更改。
+
+旧版 Mac 服务未提供图标时使用默认图标。升级旧 Windows 客户端时，会将原有服务地址和窗口偏好导入为第一条连接；首次连接需要重新登录。
 
 ## 一台 Mac 提供多个应用
 
 每个 `keyhole serve` 实例只采集一个目标。要同时提供三个应用，在 Mac 分别启动三个实例，每个实例使用自己的状态目录、监听端口和对外域名。Windows 连接名称只用于识别，服务端的 `--target` 决定实际打开哪个应用。
 
+并行运行命令行服务时，为每个目标准备一份位于独立路径的可执行文件。项目在 macOS 27 上观察到，从同一个可执行文件启动的两个进程可能抢到对方的采集队列，导致其中一个窗口没有画面。独立文件副本在该机器的四次测试中均正常，硬链接仍会出现冲突。[多实例实测](../../docs/deviations.md#capture-and-video-m2)
+
 例如，给 Telegram 配置服务时，在它自己的终端中执行下面的命令。将示例域名替换为自己的域名，把对应的 HTTPS 反向代理指向该实例的回环端口。
 
 ```sh
 export KEYHOLE_STATE_DIR="$HOME/Library/Application Support/Keyhole-Telegram"
-keyhole set-password
-keyhole serve --target Telegram --port 8788 --behind-proxy \
+mkdir -p -m 700 "$KEYHOLE_STATE_DIR/bin"
+# 首次部署，在仓库根目录完成 swift build -c release 后执行。升级前先停止该实例。
+cp -p .build/release/keyhole "$KEYHOLE_STATE_DIR/bin/keyhole"
+"$KEYHOLE_STATE_DIR/bin/keyhole" set-password
+"$KEYHOLE_STATE_DIR/bin/keyhole" serve --target Telegram --port 8788 --behind-proxy --notify-badges \
   --allowed-host telegram.example.com --log-dir "$HOME/Library/Logs/Keyhole-Telegram"
 ```
 
@@ -32,6 +41,21 @@ keyhole serve --target Telegram --port 8788 --behind-proxy \
 | Claude | `Claude` | 8789 | 独立实例；主机所有者接受该目标的完整访问权限后，按服务端提示显式指定 `--i-understand-full-access` |
 
 安装名称不同时可用实际 bundle identifier 作为目标。服务要求的 macOS 屏幕录制和辅助功能权限，以及应用自身的后台输入兼容性，见[主项目说明](../../README.zh-CN.md)。域名、TLS 和代理转发配置见[Caddy 部署说明](../../docs/caddy.md)。
+
+### 托盘新动态提醒
+
+在希望发提醒的 Mac 实例启动参数里加上 `--notify-badges`，并允许该实例使用 macOS 辅助功能。只要 Windows 保持登录和连接，即使窗口已隐藏、视频已暂停，Mac 也会检查目标应用的 Dock 角标。当未读数增加或从无标记变成有标记时，Windows 显示该应用名和「有新动态」，对应托盘图标短暂闪烁，随后保留红点。打开窗口会清除本地提醒。横幅的展示遵循 Windows 通知设置。
+
+该提醒只有一个事件，不包含发送者、消息正文或未读数量。只弹 macOS 系统横幅、从不改变 Dock 角标的应用，需要通过应用自己的通知钩子触发同一事件。在钩子中设置与服务一致的 `KEYHOLE_STATE_DIR`，运行 `keyhole notify` 即可。首次连接只记录当前角标，断线期间的事件不会补发。
+
+要先验证托盘链路，可在 Windows 登录后把 Telegram 窗口藏到托盘，然后在 Mac 的另一个终端运行下面的命令。成功后应只有 Telegram 的图标闪烁，点击提醒会恢复该窗口。
+
+```sh
+export KEYHOLE_STATE_DIR="$HOME/Library/Application Support/Keyhole-Telegram"
+"$KEYHOLE_STATE_DIR/bin/keyhole" notify
+```
+
+服务的空闲会话默认 10 分钟过期，心跳和提醒都不会延长登录时间。需要更长后台监听时，可以按实例设置已有的 `--idle-timeout-min`，例如 `--idle-timeout-min 480`。这样会同时延长该实例闲置控制会话的有效期。`--session-hours` 仍限制绝对有效期。
 
 ## 构建与测试
 
@@ -44,4 +68,4 @@ cargo build --release --locked --manifest-path platform/windows/Cargo.toml
 
 产物为 `platform/windows/target/release/KeyholeClient.exe`。窗口和 WebView 由 Tao、Wry 承载，网页端的解码、按键和输入法逻辑与浏览器版本共用。Windows DPAPI、ShellLink 和 WebView2 扩展在本目录实现。macOS 主机服务位于仓库根目录的 Swift Package 中。
 
-Windows 图形集成测试在 `tools/verify/` 中。它们启动实际 EXE，使用独立的临时配置和合成画面。`borderless.py` 验证全幅画面和 F10/F11；`login.py` 验证凭据提交、失败处理与证书错误。运行所需的 Python 包见各脚本开头。
+Windows 图形集成测试在 `tools/verify/` 中，使用真实 EXE、独立的临时配置和合成画面。`borderless.py` 验证拖动把手、等比显示和 F10/F11。`multi_window_pause.py <exe> --attention` 验证双窗口各自暂停、恢复和托盘提醒。`login.py` 验证凭据提交、失败处理与证书错误。运行所需的 Python 包见各脚本开头。

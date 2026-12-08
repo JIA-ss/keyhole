@@ -182,6 +182,7 @@ public enum SystemState {
 public final class SessionMonitor {
     private let lockedByNotification = Locked(false)
     private let sawLockNotification = Locked(false)
+    private let lockCounter = Locked<UInt64>(0)
     private var observers: [NSObjectProtocol] = []
 
     public init() {}
@@ -196,6 +197,7 @@ public final class SessionMonitor {
         observers.append(center.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
             self?.lockedByNotification.set(true)
             self?.sawLockNotification.set(true)
+            self?.lockCounter.withLock { $0 &+= 1 }
         })
         observers.append(center.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
             self?.lockedByNotification.set(false)
@@ -211,6 +213,9 @@ public final class SessionMonitor {
     /// `true` once a lock notification has been received in this run (for `doctor`'s "lock detection
     /// unverified" line).
     public var lockNotificationObserved: Bool { sawLockNotification.value }
+
+    /// Invalidates badge observations even if a lock and unlock fall between tracker polls.
+    var lockGeneration: UInt64 { lockCounter.value }
 
     /// What the session dictionary says, without the notification signal.
     public static func sessionFacts() -> (locked: Bool, onConsole: Bool) {

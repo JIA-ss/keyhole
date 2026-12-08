@@ -270,6 +270,11 @@ public enum ServeCommand {
 
         let hub = Hub(config: config, queue: queue, clock: clock, auth: authState, source: source, sink: sink,
                       log: log, audit: audit, target: target)
+        if config.notifyBadges, let capture = source as? CaptureSource {
+            capture.onBadgeIncrease = { [weak hub] sampledAt in
+                queue.async { [weak hub] in hub?.notifyAttention(observedAt: sampledAt) }
+            }
+        }
         let bindAddresses = config.bindAll ? SystemState.interfaceAddresses() : nil
         let targetIcon = config.testPattern ? nil : TargetIcon.png(runningPID: resolved?.mainPid,
                                                                    bundleID: resolved?.bundleId ?? identity.bundleId)
@@ -328,6 +333,13 @@ public enum ServeCommand {
         let watcher = ControlWatcher(directory: directory, queue: queue, watchPasswords: !testPasswordInUse)
         watcher.onPasswordFileChange = { [weak router] load in router?.passwordFileChanged(load) }
         watcher.onUnlockRequest = { [weak router] in router?.unlockLogins() }
+        if config.notifyBadges {
+            watcher.onAttentionRequest = { [weak hub] createdAt in
+                let age = clock.wall() - createdAt
+                guard (0...5).contains(age) else { return }
+                hub?.notifyAttention(observedAt: clock.monotonic() - age)
+            }
+        }
         watcher.start()
 
         // With --bind-all the Host allowlist follows the interface list.

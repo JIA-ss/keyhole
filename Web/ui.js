@@ -91,6 +91,7 @@ export const STRINGS = {
     'note.secure_input': 'A password field on the Mac is blocking this.',
     'note.control_taken': 'Another browser took control.',
     'note.unknown': 'Input was not delivered ({why}).',
+    'app.attention': 'New activity on the Mac.',
 
     'hint.copy_off': 'Copy and cut are turned off; the Mac clipboard is not shared.',
     'hint.right_click_off': 'Right click is turned off.',
@@ -184,6 +185,7 @@ export const STRINGS = {
     'note.secure_input': 'Mac 上的密码输入框阻止了此操作。',
     'note.control_taken': '另一个浏览器已接管控制。',
     'note.unknown': '输入未送达（{why}）。',
+    'app.attention': 'Mac 上的应用有新动态。',
 
     'hint.copy_off': '复制和剪切已关闭，Mac 剪贴板不会共享。',
     'hint.right_click_off': '右键点击已关闭。',
