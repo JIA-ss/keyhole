@@ -74,7 +74,14 @@ A key that went down always gets its up: releases are not subject to these rules
 - With `--allow-paste`, a toolbar switch chooses between that and the Mac's own clipboard (Cmd+V on
   the Mac).
 - **Copy and cut** send nothing unless the owner passed `--allow-copy`; the page shows a hint. With
-  it, Cmd+C/Cmd+X act on the Mac's clipboard, which does not travel to your computer.
+  it, Cmd+C/Cmd+X act on the Mac's clipboard, which does not travel to your computer unless the
+  owner also passed `--allow-clipboard-out` (then what the app copies right after your input is
+  offered on the page; `docs/transfer.md`).
+- **Pasting files or pictures** (with `--allow-upload`) uploads them and pastes them on the Mac with
+  a Cmd+V of Keyhole's own; that Cmd+V does not need `--allow-paste`. A paste that carries text and
+  only pictures (a spreadsheet cell, a word-processor selection) stays a text paste. With
+  `--allow-paste` and the toolbar switch on "Mac", Cmd+V goes to the Mac as before and nothing is
+  uploaded.
 
 ## Text rules
 

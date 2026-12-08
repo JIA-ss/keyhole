@@ -36,6 +36,10 @@ public struct StateDirectory: Sendable, Equatable {
     public var controlDirectory: String { path + "/control" }
     public var unlockRequestPath: String { controlDirectory + "/unlock-logins" }
     public var attentionRequestPath: String { controlDirectory + "/notify" }
+    /// Uploads and the spool of offered images (docs/transfer.md T7).
+    public var transferDirectory: String { path + "/transfer" }
+    /// `--test-pasteboard` only: the files `/api/test/pasteboard` puts on the pasteboard.
+    public var testClipDirectory: String { path + "/test-clip" }
 
     public struct IOError: Error, Sendable, Equatable {
         public let message: String

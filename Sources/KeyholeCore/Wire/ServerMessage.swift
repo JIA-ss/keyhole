@@ -69,6 +69,10 @@ public enum NoteKind: String, Sendable, Equatable, CaseIterable {
     case text
     case mode
     case control
+    /// A clipboard offer that was not made (docs/transfer.md T4.3).
+    case clip
+    /// Refused `paste` messages in the audit `blocked` aggregation. Never sent as a `note`.
+    case paste
 }
 
 /// `note.why`. Also the vocabulary of gate failures inside the server.
@@ -94,6 +98,16 @@ public enum NoteReason: String, Sendable, Equatable, Hashable, CaseIterable {
     case controlTaken = "control_taken"
     /// Replacement for `local_user_active` and `locked` under `--hide-presence`.
     case busy
+    // Transfer (docs/transfer.md T4.3)
+    case clipConcealed = "clip_concealed"
+    case clipDenied = "clip_denied"
+    case clipTooLarge = "clip_too_large"
+    case clipUnreadable = "clip_unreadable"
+    case clipRefused = "clip_refused"
+    case clipUnsupported = "clip_unsupported"
+    case badUpload = "bad_upload"
+    case badImage = "bad_image"
+    case pasteBusy = "paste_busy"
 
     /// The value a client may see when the owner hides presence information.
     public func hidingPresence(_ hide: Bool) -> NoteReason {
@@ -124,6 +138,40 @@ public enum ServerMessage: Sendable, Equatable {
     case attention
     case bye(ByeReason)
     case err(code: String, msg: String)
+    /// The answer to a client `paste` (docs/transfer.md T4.3). `why` is sent only when `ok` is false.
+    case paste(n: UInt32, ok: Bool, why: NoteReason?)
+    /// A clipboard offer, to the controller only.
+    case clip(Clip)
+
+    /// One offered file or image.
+    public struct ClipFile: Sendable, Equatable {
+        public var name: String
+        public var size: Int
+        public var tok: String
+        public init(name: String, size: Int, tok: String) { self.name = name; self.size = size; self.tok = tok }
+    }
+
+    public struct Clip: Sendable, Equatable {
+        public enum Content: Sendable, Equatable {
+            case text(String)
+            case image(size: Int, tok: String)
+            case files([ClipFile], skipped: Int)
+        }
+
+        /// Increasing per server run.
+        public var id: UInt32
+        public var content: Content
+
+        public init(id: UInt32, content: Content) { self.id = id; self.content = content }
+
+        public var kindName: StaticString {
+            switch content {
+            case .text: return "text"
+            case .image: return "image"
+            case .files: return "files"
+            }
+        }
+    }
 
     public struct Target: Sendable, Equatable {
         public var name: String
@@ -141,11 +189,17 @@ public enum ServerMessage: Sendable, Equatable {
         public var pointerMods: Bool
         public var paste: Bool
         public var copy: Bool
+        /// `--allow-clipboard-out` and the session may send input (docs/transfer.md T3).
+        public var clipOut: Bool
+        /// `--allow-upload` and the session may send input.
+        public var upload: Bool
 
         public init(input: Bool = false, rightClick: Bool = false, hover: Bool = false, takeover: Bool = false,
-                    drag: Bool = false, pointerMods: Bool = false, paste: Bool = false, copy: Bool = false) {
+                    drag: Bool = false, pointerMods: Bool = false, paste: Bool = false, copy: Bool = false,
+                    clipOut: Bool = false, upload: Bool = false) {
             self.input = input; self.rightClick = rightClick; self.hover = hover; self.takeover = takeover
             self.drag = drag; self.pointerMods = pointerMods; self.paste = paste; self.copy = copy
+            self.clipOut = clipOut; self.upload = upload
         }
     }
 
@@ -155,9 +209,13 @@ public enum ServerMessage: Sendable, Equatable {
         public var maxFps: Int
         public var maxKbps: Int
         public var maxScale: Int
+        /// Largest transferred file, bytes (`--transfer-max-mb`).
+        public var maxTransfer: Int
 
-        public init(maxText: Int = WireLimits.maxTextUnits, maxFps: Int, maxKbps: Int, maxScale: Int) {
+        public init(maxText: Int = WireLimits.maxTextUnits, maxFps: Int, maxKbps: Int, maxScale: Int,
+                    maxTransfer: Int = WireLimits.transferMaxMBDefault * 1024 * 1024) {
             self.maxText = maxText; self.maxFps = maxFps; self.maxKbps = maxKbps; self.maxScale = maxScale
+            self.maxTransfer = maxTransfer
         }
     }
 
@@ -262,6 +320,8 @@ public enum ServerMessage: Sendable, Equatable {
         case .attention: return "attention"
         case .bye: return "bye"
         case .err: return "err"
+        case .paste: return "paste"
+        case .clip: return "clip"
         }
     }
 
@@ -284,12 +344,15 @@ public enum ServerMessage: Sendable, Equatable {
                     ("drag", .bool(h.caps.drag)),
                     ("pointerMods", .bool(h.caps.pointerMods)),
                     ("paste", .bool(h.caps.paste)),
-                    ("copy", .bool(h.caps.copy)))),
+                    ("copy", .bool(h.caps.copy)),
+                    ("clipOut", .bool(h.caps.clipOut)),
+                    ("upload", .bool(h.caps.upload)))),
                 ("limits", .obj(
                     ("maxText", .int(h.limits.maxText)),
                     ("maxFps", .int(h.limits.maxFps)),
                     ("maxKbps", .int(h.limits.maxKbps)),
-                    ("maxScale", .int(h.limits.maxScale)))),
+                    ("maxScale", .int(h.limits.maxScale)),
+                    ("maxTransfer", .int(h.limits.maxTransfer)))),
                 ("chords", .array(h.chords.map { .string($0) })))
         case .config(let c):
             return .obj(
@@ -334,6 +397,25 @@ public enum ServerMessage: Sendable, Equatable {
             return .obj(("t", .string("attention")))
         case .err(let code, let msg):
             return .obj(("t", .string("err")), ("code", .string(code)), ("msg", .string(msg)))
+        case .paste(let n, let ok, let why):
+            return .obj(
+                ("t", .string("paste")),
+                ("n", .int(n)),
+                ("ok", .bool(ok)),
+                ("why", ok ? nil : why.map { .string($0.rawValue) }))
+        case .clip(let c):
+            switch c.content {
+            case .text(let s):
+                return .obj(("t", .string("clip")), ("id", .int(c.id)), ("kind", .string("text")), ("s", .string(s)))
+            case .image(let size, let tok):
+                return .obj(("t", .string("clip")), ("id", .int(c.id)), ("kind", .string("image")),
+                            ("size", .int(size)), ("tok", .string(tok)))
+            case .files(let files, let skipped):
+                return .obj(
+                    ("t", .string("clip")), ("id", .int(c.id)), ("kind", .string("files")),
+                    ("files", .array(files.map { .obj(("name", .string($0.name)), ("size", .int($0.size)), ("tok", .string($0.tok))) })),
+                    ("skipped", .int(skipped)))
+            }
         }
     }
 

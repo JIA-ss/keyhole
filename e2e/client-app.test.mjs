@@ -82,6 +82,12 @@ test('strings: every note reason of design 5.5 has a message', () => {
   for (const r of reasons) for (const loc of ['en', 'zh-CN']) assert.ok(STRINGS[loc][`note.${r}`], `${loc} ${r}`);
 });
 
+test('strings: every clip note reason and new paste reason of docs/transfer.md T4.3 has a message', () => {
+  const reasons = ['clip_concealed', 'clip_denied', 'clip_too_large', 'clip_unreadable', 'clip_refused', 'clip_unsupported', 'clip_rate',
+    'bad_upload', 'bad_image', 'paste_busy'];
+  for (const r of reasons) for (const loc of ['en', 'zh-CN']) assert.ok(STRINGS[loc][`note.${r}`], `${loc} ${r}`);
+});
+
 test('strings: every data-i18n key used in index.html exists', () => {
   const html = read('index.html');
   const keys = [...html.matchAll(/data-i18n(?:-title)?="([^"]+)"/g)].map((m) => m[1]);
@@ -194,9 +200,10 @@ test('banners: blocked-window and JPEG fallback notices', () => {
 // frame-ancestors 'none'; base-uri 'none'; form-action 'self'
 
 const FILES = ['login.html', 'login.css', 'index.html', 'app.css', 'app.js', 'proto.js', 'video.js', 'layout.js', 'input.js',
-  'keymap.js', 'winkeys.js', 'ui.js', 'favicon.svg'];
+  'keymap.js', 'winkeys.js', 'ui.js', 'transfer.js', 'favicon.svg'];
 
 test('Web/ holds exactly the files of the design', () => {
+  assert.equal(FILES.length, 14); // the count docs/threat-model.md states
   assert.deepEqual(readdirSync(WEB).filter((f) => !f.startsWith('.')).sort(), [...FILES].sort());
 });
 
@@ -235,7 +242,7 @@ test('app page: module entry point, logout form, IME field and canvas', () => {
   assert.match(html, /<canvas id="screen"/);
   assert.match(html, /<textarea id="ime"/);
   for (const id of ['status', 'status-text', 'btn-reload', 'target-name', 'badge-role', 'badge-codec', 'stats', 'btn-control', 'btn-mode',
-    'btn-paste', 'btn-fit', 'btn-actual', 'viewport', 'placeholder', 'banners', 'toasts', 'dlg-take']) {
+    'btn-paste', 'btn-fit', 'btn-actual', 'viewport', 'placeholder', 'drop-overlay', 'banners', 'toasts', 'dlg-take']) {
     assert.ok(html.includes(`id="${id}"`), id);
   }
 });

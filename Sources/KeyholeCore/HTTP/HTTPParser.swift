@@ -140,6 +140,14 @@ public enum ParseResult: Sendable, Equatable {
     case request(HTTPRequest)
     /// The stream is unusable. Answer with `error.status` and close; the parser stays failed.
     case error(HTTPParseError)
+    /// Head-first mode only: a complete head, before any body byte is consumed. `contentLength` is
+    /// `nil` when the request has no `Content-Length` field. The owner answers with
+    /// `continueBuffered()`, `continueStreamed()`, or closes the connection.
+    case head(HTTPRequest, contentLength: Int?)
+    /// Streamed body only: the next piece of the body (at most `WireLimits.transferChunk` bytes).
+    /// `last` is true for the piece that completes the announced length; the parser is then ready
+    /// for the next request.
+    case body(Data, last: Bool)
 }
 
 /// Incremental, strict HTTP/1.1 request parser (design 5.1).
@@ -156,6 +164,10 @@ public struct HTTPRequestParser: Sendable {
         case head
         /// Head complete, waiting for the body.
         case body
+        /// Head-first mode: a head was returned and the owner has not said how to take the body.
+        case decision
+        /// A streamed body is being handed out.
+        case stream
         /// A parse error was returned; nothing more will be parsed.
         case failed
     }
@@ -169,10 +181,38 @@ public struct HTTPRequestParser: Sendable {
     private var scanned = 0
     private var pending: (request: HTTPRequest, bodyLength: Int)?
     private var failure: HTTPParseError?
+    /// Head-first mode (docs/transfer.md T4.1): the head is returned before the body is taken.
+    public let headFirst: Bool
+    /// Bytes of a streamed body not yet handed out.
+    public private(set) var streamRemaining = 0
 
-    public init(maxHead: Int = WireLimits.maxHTTPHead, maxBody: Int = WireLimits.maxHTTPBody) {
+    public init(maxHead: Int = WireLimits.maxHTTPHead, maxBody: Int = WireLimits.maxHTTPBody, headFirst: Bool = false) {
         self.maxHead = maxHead
         self.maxBody = maxBody
+        self.headFirst = headFirst
+    }
+
+    /// Head-first mode, after `.head`: take the body buffered, under the `maxBody` limit, as the
+    /// parser does without the mode. Returns the next result (`.request`, `.needMore` or `.error`).
+    public mutating func continueBuffered() -> ParseResult {
+        guard phase == .decision, let (_, length) = pending else { return .needMore }
+        if length > maxBody { return fail(.bodyTooLarge) }
+        phase = .body
+        return advance()
+    }
+
+    /// Head-first mode, after `.head`: hand the body out in pieces through `feed`. The caller pulls
+    /// one piece at a time with `feed(Data())` and adds socket bytes only when it wants more, so the
+    /// parser never holds more than what one read delivered.
+    public mutating func continueStreamed() {
+        guard phase == .decision, let (_, length) = pending else { return }
+        pending = nil
+        if length == 0 {
+            phase = .idle
+        } else {
+            streamRemaining = length
+            phase = .stream
+        }
     }
 
     /// Bytes received but not yet consumed by a returned request.
@@ -185,6 +225,7 @@ public struct HTTPRequestParser: Sendable {
         buffer = Data()
         scanned = 0
         pending = nil
+        streamRemaining = 0
         phase = .idle
         return rest
     }
@@ -206,6 +247,16 @@ public struct HTTPRequestParser: Sendable {
     }
 
     private mutating func advance() -> ParseResult {
+        if phase == .stream {
+            guard !buffer.isEmpty else { return .needMore }
+            let take = min(buffer.count, streamRemaining, WireLimits.transferChunk)
+            let piece = Data(buffer.prefix(take))
+            buffer.removeFirst(take)
+            streamRemaining -= take
+            if streamRemaining == 0 { phase = .idle }
+            return .body(piece, last: streamRemaining == 0)
+        }
+        if phase == .decision { return .needMore }
         if pending == nil {
             // Tolerate empty lines before a request line (RFC 9112 section 2.2), strictly as CRLF.
             if phase == .idle {
@@ -225,12 +276,17 @@ public struct HTTPRequestParser: Sendable {
                 // `headEnd` is the offset just past CRLFCRLF.
                 if headEnd > maxHead { return fail(.headTooLarge) }
                 let headBytes = [UInt8](buffer.prefix(headEnd - 4))
-                switch HTTPRequestParser.parseHead(headBytes, maxBody: maxBody) {
+                switch HTTPRequestParser.parseHead(headBytes, maxBody: headFirst ? Int.max : maxBody) {
                 case .failure(let e): return fail(e)
                 case .success(let parsed):
                     buffer.removeFirst(headEnd)
                     scanned = 0
                     pending = parsed
+                    if headFirst {
+                        phase = .decision
+                        let declared = parsed.request.headers.count(of: "content-length") > 0
+                        return .head(parsed.request, contentLength: declared ? parsed.bodyLength : nil)
+                    }
                     phase = .body
                 }
             }
@@ -421,11 +477,12 @@ public enum URLEncodedForm {
 }
 
 extension String {
-    /// Strict UTF-8 decoding: `nil` instead of replacement characters.
+    /// Strict UTF-8 decoding: `nil` instead of replacement characters. A leading U+FEFF is kept as
+    /// a character (`String(bytes:encoding:)` drops it, which made valid input compare unequal).
     init?(validatingUTF8Bytes bytes: [UInt8]) {
-        guard let s = String(bytes: bytes, encoding: .utf8) else { return nil }
-        // `String(bytes:encoding:)` is strict on Darwin, but make the contract explicit.
-        guard Array(s.utf8) == bytes else { return nil }
+        let s = String(decoding: bytes, as: UTF8.self)
+        // Invalid sequences decode to U+FFFD, whose encoding differs from the input bytes.
+        guard s.utf8.elementsEqual(bytes) else { return nil }
         self = s
     }
 }

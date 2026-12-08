@@ -199,7 +199,7 @@ test('paced text: pieces never split a surrogate pair', () => {
 
 // ---- InputController over a fake DOM ------------------------------------------------------
 
-function rig({ enabled = true, caps = {}, isMac = false, geom = 5 } = {}) {
+function rig({ enabled = true, caps = {}, isMac = false, geom = 5, upload = true } = {}) {
   const w = new FakeWindow();
   const canvas = new FakeElement({ left: 100, top: 50, width: 800, height: 400 });
   const ime = new FakeElement();
@@ -209,6 +209,7 @@ function rig({ enabled = true, caps = {}, isMac = false, geom = 5 } = {}) {
   surface.clientHeight = 600;
   const sent = [];
   const hints = [];
+  const files = []; // [files, gesture] per call of onFiles
   const st = { buffered: 0, geom };
   const input = new InputController({
     canvas, ime, surface, win: w, isMac,
@@ -216,13 +217,17 @@ function rig({ enabled = true, caps = {}, isMac = false, geom = 5 } = {}) {
     bufferedAmount: () => st.buffered,
     getGeomId: () => st.geom,
     onHint: (h) => hints.push(h),
+    onFiles: (list, gesture) => {
+      files.push([list, gesture]);
+      return upload; // false: this server takes no uploads
+    },
   });
   input.setCaps(caps);
   input.setEnabled(enabled);
   input.lastUA = Infinity; // keep `ua` out of the way unless a test asks for it
   input.attach();
   const of = (t) => sent.filter((m) => m.t === t);
-  return { w, canvas, ime, surface, sent, hints, st, input, of };
+  return { w, canvas, ime, surface, sent, hints, files, st, input, of };
 }
 const P = (o) => ({ pointerId: 1, button: 0, buttons: 1, ...o });
 
@@ -580,6 +585,54 @@ test('paste: this PC\'s clipboard travels as text; long text is cut at the serve
   big.ime.fire('paste', { clipboardData: { getData: () => 'z'.repeat(250) } });
   assert.equal(big.sent.map((m) => m.s).join('').length, 100);
   assert.deepEqual(big.hints, ['text_truncated']);
+});
+
+test('paste: files and pictures go to the upload path, text that is not their names stays text', () => {
+  const clip = (text, files) => ({ clipboardData: { getData: (t) => (t === 'text/plain' ? text : ''), files } });
+  const png = { name: 'image.png', type: 'image/png', size: 9 };
+  const pdf = { name: 'report.pdf', type: 'application/pdf', size: 9 };
+
+  // a screenshot: no text
+  let r = rig();
+  let e = r.ime.fire('paste', clip('', [png]));
+  assert.equal(e.defaultPrevented, true);
+  assert.deepEqual(r.files, [[[png], 'paste']]);
+  assert.deepEqual(r.sent, []);
+  // files copied in a file manager: the text is their names and is not typed
+  r = rig();
+  r.ime.fire('paste', clip('report.pdf\nimage.png', [pdf, png]));
+  assert.deepEqual(r.files, [[[pdf, png], 'paste']]);
+  assert.deepEqual(r.sent, []);
+  // a spreadsheet cell: text plus a picture of it -> the text, no upload
+  r = rig();
+  r.ime.fire('paste', clip('42', [png]));
+  assert.deepEqual(r.files, []);
+  assert.deepEqual(r.sent, [{ t: 'text', s: '42' }]);
+  // an array-like FileList works too
+  r = rig();
+  r.ime.fire('paste', clip('', { 0: pdf, length: 1 }));
+  assert.deepEqual(r.files, [[[pdf], 'paste']]);
+  // a clipboard without a file list keeps the text path
+  r = rig();
+  r.ime.fire('paste', { clipboardData: { getData: () => 'just text' } });
+  assert.deepEqual(r.files, []);
+  assert.deepEqual(r.sent, [{ t: 'text', s: 'just text' }]);
+
+  // uploads off on this server: the hint is the callback's business, and text that came along is typed
+  r = rig({ upload: false });
+  r.ime.fire('paste', clip('some words', [pdf]));
+  assert.deepEqual(r.files, [[[pdf], 'paste']]);
+  assert.deepEqual(r.sent, [{ t: 'text', s: 'some words' }]);
+  r = rig({ upload: false });
+  e = r.ime.fire('paste', clip('', [png]));
+  assert.equal(e.defaultPrevented, true);
+  assert.deepEqual(r.sent, []);
+
+  // not in control: the files are still handed over (the transfer side says why nothing is sent)
+  r = rig({ enabled: false });
+  r.ime.fire('paste', clip('', [png]));
+  assert.deepEqual(r.files, [[[png], 'paste']]);
+  assert.deepEqual(r.sent, []);
 });
 
 test('release: blur sends act release once per burst of input; a hidden page always does', () => {

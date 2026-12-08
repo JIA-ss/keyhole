@@ -66,6 +66,12 @@ final class WebSocketCodecTests: XCTestCase {
         XCTAssertEqual(decoder.feed(clientText("你好, keyhole 😀")), [.text("你好, keyhole 😀")])
     }
 
+    func testALeadingByteOrderMarkIsValidText() {
+        // U+FEFF is valid UTF-8; strict decoding must not drop it and then call the bytes invalid.
+        var decoder = WSFrameDecoder()
+        XCTAssertEqual(decoder.feed(clientText("\u{FEFF}x")), [.text("\u{FEFF}x")])
+    }
+
     func testByteAtATime() {
         var decoder = WSFrameDecoder()
         let frame = clientText(String(repeating: "slow", count: 100))

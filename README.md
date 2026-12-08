@@ -31,7 +31,7 @@ With Keyhole the app keeps running on the Mac and the PC only shows it, in a bro
 |---|---|
 | No software is installed; a browser tab is the whole client | The app is the real native app, not a copy in a container |
 | No account sign-in happens there: the app's credentials and session never leave the Mac | No second device login, so the session on the Mac is not replaced or signed out |
-| No message store, chat database or file of the app is written there | History, files and settings stay where they already are |
+| No message store, chat database or file of the app is written there (unless you turn on file transfer, [below](#what-stays-on-the-viewing-computer-and-what-does-not)) | History, files and settings stay where they already are |
 | Close the tab and what remains is listed [below](#what-stays-on-the-viewing-computer-and-what-does-not) | Only that app's windows are streamed, and only that app receives input |
 
 ### What stays on the viewing computer, and what does not
@@ -42,6 +42,11 @@ Stated exactly, because this is easy to oversell:
 - **No account credentials and no app data reach the PC.** It receives pictures of the app's
   windows and sends pointer, key and text events. The app's login, its database and its files stay
   on the Mac.
+- **File transfer is off unless you turn it on.** `--allow-upload` and `--allow-clipboard-out` are
+  off by default. Turned on, they let clipboard content and files move between the two machines:
+  files and pictures pasted or dropped on the page are stored on the Mac, and what the app copies
+  right after the remote user's input (text, a picture, files) can be put on the PC's clipboard or
+  saved there, where Keyhole has no say over it.
 - **Pages are served with `Cache-Control: no-store`**, and the page uses no local storage, no
   IndexedDB and no service worker.
 - **The session cookie is deleted when the browser closes.** A small non-secret device marker stays
@@ -115,7 +120,7 @@ flowchart LR
   inp -. "never addressed" .-> rest
 ```
 
-The server is hand-written on Network.framework; the client is 13 dependency-free files embedded in
+The server is hand-written on Network.framework; the client is 14 dependency-free files embedded in
 the binary. The wire protocol is in [docs/protocol.md](docs/protocol.md), the design in
 [docs/design.md](docs/design.md).
 
@@ -127,8 +132,8 @@ Node 26, headless Chrome. Screen Recording, Accessibility and event posting are 
 | Verified by automated tests on the author's host | Implemented, not yet verified | Not implemented |
 |---|---|---|
 | HTTP/WebSocket server: strict parser, deadlines, connection limits | Input delivery beyond what the first column lists: drags, hover, context menus, long text, held keys under load | Audio |
-| Sign-in, PBKDF2 password store, sessions, limiter lanes, device marker, `unlock-logins` | The file-panel guard's Accessibility calls, and with them window classification on a real app | File transfer, drag and drop |
-| Host allowlist (`421`), Origin rule, CSP and `no-store` on every response | Takeover mode (`--allow-takeover`) against the real system | Clipboard sync between the two machines |
+| Sign-in, PBKDF2 password store, sessions, limiter lanes, device marker, `unlock-logins` | The file-panel guard's Accessibility calls, and with them window classification on a real app | Drag out of the stream; directories and more than 16 files at once |
+| Host allowlist (`421`), Origin rule, CSP and `no-store` on every response | Takeover mode (`--allow-takeover`) against the real system | Continuous clipboard sync; rich text and HTML on the clipboard |
 | Request classes (proxied HTTPS, loopback, plain HTTP) behind the in-repo test proxy | Real target apps other than the one manual WeChat run below: Claude desktop and other Chromium/Electron apps are untried | Hover; drag in Chromium-based and Qt apps |
 | Capture of one app's windows with ScreenCaptureKit, against the test app | Signing identity, `install.sh`, the LaunchAgent, the permission prompts of `setup`, grants surviving a rebuild | Status-bar item, "Pause input" menu, setup window |
 | H.264 and JPEG to a Node client and to headless Chrome, with pixel checks | Screen lock, display sleep, fast user switching (fail-closed code, never run against a real lock) | Power assertion, `--wake-display-on-connect` |
@@ -137,6 +142,7 @@ Node 26, headless Chrome. Screen Recording, Accessibility and event posting are 
 | Browser client in headless Chrome: pointer, wheel, keyboard and IME capture, both codecs | Caddy, real TLS, a VPN path | Multi-display, other Spaces, native full screen |
 | Input **rules** with a recorder in place of the system call: key and chord policy, window admission, queue, releases | `--bind-all` and LAN binding | Cursor shapes, touch input, multi-line text |
 | Debug and release builds; `swift test`; `node --test e2e/` | | In-process TLS; toolbar controls for frame rate, bitrate, scale |
+| File upload and paste, clipboard out (`--allow-upload`, `--allow-clipboard-out`): against the test app, with real events, on a private named clipboard | File transfer with real target apps (Finder, TextEdit, Qt apps, files inside another app's container, consent prompts for protected folders); pictures over about 8 megapixels pasted into a real app; clipboard writes in Firefox and Safari; uploads and downloads through Caddy or another real proxy; the Windows client (WebView2); the installed app's clipboard privacy setting | |
 
 Also verified on that host, with real events (tier 3, `scripts/test-input.sh` part 2, 19 tests, and
 `keyhole selftest --input`): click, double click, right click, wheel, keys, an allowed chord,
@@ -145,6 +151,12 @@ from a Node client and from headless Chrome; the real cursor did not move and th
 application did not change. The application that receives a background click does consider itself
 active afterwards (`NSApp.isActive`), as the design predicted. The permission grants survived a
 rebuild signed with the same local identity.
+
+With the transfer options on, the same kind of run (tier 3, `e2e/transfer-input.test.mjs`) pasted
+an uploaded file and an uploaded picture into `KeyholeFixture` through Keyhole's own Cmd+V, and
+offered to the client what the fixture's Copy button and Cmd+C wrote. Those tests use a private
+named clipboard shared by the server and the fixture, never the Mac's general clipboard, so how the
+feature behaves with the real clipboard and real apps is not verified.
 
 One manual run against a real app, the native WeChat 4.x for macOS (Qt): the window streamed to a
 Firefox-engine browser; clicks on the sidebar tabs and the search field, wheel scrolling, Backspace
@@ -250,6 +262,7 @@ That path has its own password (`keyhole set-password --lan`), its own cookie, a
 | Screen Recording | the picture | no stream; the page says so |
 | Accessibility | recognising file dialogs, and sending input | the picture works, all input is off |
 | Event posting (listed under Accessibility) | sending input | input is off |
+| Paste from Other Apps (macOS 15.4 and later; only with a transfer option) | reading the clipboard for `--allow-clipboard-out`, and saving your clipboard before a remote paste | nothing copied is offered; after a remote paste your clipboard is cleared instead of restored |
 
 1. Run `keyhole doctor`. It prints the state of each permission and the "responsible process".
 2. From a terminal: grant Screen Recording (and Accessibility, for input) to the terminal app in
@@ -260,7 +273,9 @@ That path has its own password (`keyhole set-password --lan`), its own cookie, a
 4. macOS shows an alert about programs that capture without the system window picker roughly
    every 30 days. A self-signed build cannot remove it; answer it on the Mac.
 
-`serve` itself never shows a permission prompt. Signing, and what the signing key is worth:
+`serve` itself never shows a permission prompt, with one exception: with `--allow-clipboard-out`,
+a file the app copies from a folder macOS protects (Downloads, Documents and the like) can make
+macOS ask whether Keyhole may open it. Signing, and what the signing key is worth:
 [docs/permissions.md](docs/permissions.md).
 
 ## Using the page
@@ -271,6 +286,13 @@ That path has its own password (`keyhole set-password --lan`), its own cookie, a
   Chinese, following the browser language.
 - Copy and paste use the clipboard of the machine you sit at: your paste arrives as typed text,
   without line breaks. The Mac's own clipboard is not reachable unless the owner allowed it.
+- Files and pictures (only when the server runs `--allow-upload`): paste them or drop them on the
+  picture; they are uploaded to the Mac and pasted into the app there with a Cmd+V. With
+  `--allow-clipboard-out`, what the app copies right after your input (text, a picture, files) is
+  offered on the page: text and pictures go to your clipboard, files are links to save. Both
+  directions are explained in [docs/transfer.md](docs/transfer.md). The Windows client currently
+  cancels every download, so **Save** and file links save nothing there; what an embedding host must
+  allow is in section T13 of that file.
 
 ## Security model
 
@@ -289,10 +311,11 @@ reporting in [SECURITY.md](SECURITY.md).
 | Plain HTTP is view-only | and uses a separate password and cookie that open nothing on the HTTPS path |
 | Full-access targets refused | terminals, browsers, Finder, IDEs, agent apps, Chromium-based apps need `--i-understand-full-access` |
 | Right click, clipboard chords, Command/Option on clicks | off |
+| File upload, clipboard out | off; each one is a risk flag when on (logged, listed at start and by `doctor`) |
 | Key combinations | default deny; a short allowlist of editing chords; system shortcuts on a list no option opens |
 | File dialogs, full-display overlays, unclassified windows | no pointer, only Escape; overlays are blacked out in the picture |
 | Takeover of the real cursor | off |
-| Logs | never contain passwords, cookies, typed text, key codes, coordinates or window titles |
+| Logs | never contain passwords, cookies, typed text, key codes, coordinates or window titles; nor clipboard or file contents, file names, upload ids or download tokens |
 
 ### What it does not protect
 
@@ -329,6 +352,9 @@ reporting in [SECURITY.md](SECURITY.md).
 | `--allow-pointer-mods` | Command and Option on clicks and wheel: Command+click opens links in other apps, Option+click has app-specific meanings |
 | `--allow-paste` | Cmd+V: the remote user can paste, and so read, whatever your Mac's clipboard holds |
 | `--allow-copy` | Cmd+C and Cmd+X: the remote user overwrites your Mac's clipboard; your next paste may insert text they chose |
+| `--allow-clipboard-out` | what your Mac's clipboard receives within 3 s of remote input, while nobody uses the Mac's keyboard or pointer, is sent to the remote user: text, a picture, or files (any regular file the app can be made to copy and Keyhole can read, outside its own state and hidden folders; Keyhole reads with its own rights, not the app's). Content marked concealed or transient by password managers is never read; another program that writes the clipboard in that window is offered too. A copied file in a protected folder can raise a macOS prompt for Keyhole. Do not set it when the target is a file manager |
+| `--allow-upload` | the remote user stores files and pictures on your Mac (private folder, quota, kept up to 24 h, quarantine attribute) and pastes them into the app; your clipboard is replaced for about 2 s during each paste, and a Cmd+V you type at the Mac in that time pastes their file |
+| `--transfer-max-mb <n>`, `--transfer-quota-mb <n>` | the largest single file (default 100 MiB, at most 900) and the disk space for stored uploads (default 1024 MiB); refused unless one of the two transfer switches is on |
 | `--allow-chord <chord>` | one more key combination reaches the app, with whatever it does there |
 | `--allow-takeover` | while the Mac is idle the remote user may move the real cursor and bring the app to the front; confinement is best-effort (above) |
 | `--unsafe-takeover-hid-keys` | takeover keys go through the system-wide event tap: if focus changes mid-typing, the keys land in another app |
@@ -345,13 +371,14 @@ and `--wake-display-on-connect`.
 | Video | H.264 (VideoToolbox, low latency) to WebCodecs on secure contexts; JPEG frames everywhere else; frames only when the picture changes |
 | Windows | the app's on-screen windows on the current Space of one display, including its pop-ups and sheets |
 | Input (implemented, unverified) | left click, double click, wheel, keys, allow-listed chords, Unicode and IME text; right click and clipboard chords with their options |
+| Transfer (off by default) | files and pictures from the browser into the app (paste or drop, up to 16 at a time, 100 MiB each by default, a pasted picture up to 32 MiB); text, a picture or files the app copies, back to the browser. One gesture at a time, no folders, no resuming |
 | Roles | one controller, up to 3 more viewers; `--view-only` for a server that never accepts input |
-| Not in 0.1 | audio, file transfer, drag and drop, clipboard sync, cursor shapes, hover, multi-display, other Spaces, native full screen, touch input, multi-line text, in-process TLS |
+| Not in 0.1 | audio, dragging out of the stream, continuous clipboard sync, cursor shapes, hover, multi-display, other Spaces, native full screen, touch input, multi-line text, in-process TLS |
 | Known app limits (from the design's sources, untested) | no right click on web content of Chromium-based apps and no drag in them; Qt apps (WeChat 4 is one) may not accept background input at all |
 
 | Browser | State |
 |---|---|
-| Chrome (headless, on macOS) | tested: both codecs, input capture, sign-in |
+| Chrome (headless, on macOS) | tested: both codecs, input capture, sign-in, file transfer (with the clipboard API stubbed) |
 | Chrome and Edge on Windows or Linux | expected to work; not run |
 | Firefox | not run; the client has its event order in unit tests only |
 | Safari | not run |
@@ -362,7 +389,7 @@ and `--wake-display-on-connect`.
 First, before anyone relies on input: run tier 3 on a Mac with the grants, the lock-screen check,
 and the install path end to end. Then the missing parts of the 0.1 design (status item, power
 assertion, second input layer, pasteboard fallback), wider browser and proxy testing, and later
-audio, file transfer, clipboard sync, multi-display. In order, with reasons:
+audio, continuous clipboard sync, multi-display. In order, with reasons:
 [docs/roadmap.md](docs/roadmap.md).
 
 ## FAQ
@@ -393,8 +420,14 @@ The page is not in a secure context (plain HTTP on something other than `localho
 browser lacks WebCodecs. Put the TLS proxy in front.
 
 **Can I copy text from the Mac app to the PC?**
-No. There is no clipboard sync in 0.1; `--allow-copy` only lets Cmd+C act on the Mac's own
-clipboard.
+Only when the server runs `--allow-clipboard-out`: then what the app copies right after your input
+is offered on the page (text, a picture or files). There is no continuous clipboard sync;
+`--allow-copy` alone only lets Cmd+C act on the Mac's own clipboard.
+
+**Can I send a file from the PC to the Mac app?**
+Only when the server runs `--allow-upload`: paste the file or drop it on the picture, and Keyhole
+stores it on the Mac and pastes it into the app with a Cmd+V. Whether a given app accepts a pasted
+file has been checked for the project's test app only.
 
 **Is a password enough?**
 It is the only credential, so make it long (`set-password --generate`), keep the default bind, and
@@ -418,6 +451,7 @@ app, with the limits listed under [What it does not protect](#what-it-does-not-p
 | [docs/threat-model.md](docs/threat-model.md), [SECURITY.md](SECURITY.md) | who can do what; reporting a vulnerability |
 | [docs/permissions.md](docs/permissions.md) | macOS permissions, signing, the LaunchAgent |
 | [docs/keys.md](docs/keys.md) | keys, chords and the Windows/Linux translation |
+| [docs/transfer.md](docs/transfer.md) | file and clipboard transfer (`--allow-upload`, `--allow-clipboard-out`) |
 | [docs/caddy.md](docs/caddy.md) | reverse proxy |
 | [docs/testing.md](docs/testing.md) | the test tiers and what each one may touch |
 | [docs/roadmap.md](docs/roadmap.md) | what is next |

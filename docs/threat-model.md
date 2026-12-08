@@ -36,8 +36,8 @@ Keyhole keeps the application's data on the Mac. It does not conceal its own use
 
 | | Stays off the viewing computer | Is on it, or visible from it |
 |---|---|---|
-| Software | nothing is installed; the client is the served page (13 files, no local storage, no IndexedDB, no service worker) | the browser, its extensions and whatever else runs there see the page like any other |
-| Credentials and data of the target app | its sign-in, its session, its database and files are never sent; the wire carries pictures one way and pointer, key and text events the other | the pictures themselves, while the tab is open; everything typed, including the Keyhole password |
+| Software | nothing is installed; the client is the served page (14 files, no local storage, no IndexedDB, no service worker) | the browser, its extensions and whatever else runs there see the page like any other |
+| Credentials and data of the target app | its sign-in, its session, its database and files are never sent; the wire carries pictures one way and pointer, key and text events the other. Both transfer switches are off by default | the pictures themselves, while the tab is open; everything typed, including the Keyhole password. With `--allow-clipboard-out`: what the app copies right after remote input (text, a picture, files), which the browser may put on that computer's clipboard or save to its disk. With `--allow-upload`: files from that computer arrive on the Mac |
 | Storage | every response is `Cache-Control: no-store`; the session cookie has no `Max-Age` and goes when the browser closes | the device marker (`khd`, up to 30 days, selects a limiter lane and authenticates nothing); a saved password if the user accepts the browser's offer; browser history |
 | Network | with HTTPS, the content | the host name, address, timing and volume of the connection; the content too on a network that inspects TLS with a certificate authority installed on that computer |
 
@@ -50,7 +50,7 @@ from a given computer or network is a question for its rules, not for this softw
 
 | Mechanism | What it does | Strength |
 |---|---|---|
-| Events addressed to the target's process (background path) | an event cannot arrive in another application | by construction, **if the private delivery path behaves as the sources it was taken from say**. Never run on any Mac yet (`docs/testing.md`, tier 3) |
+| Events addressed to the target's process (background path) | an event cannot arrive in another application | by construction, **if the private delivery path behaves as the sources it was taken from say**. Run against the repository's test app on one Mac (`docs/testing.md`, tier 3); not against other apps |
 | Window classes, fail closed | the pointer is accepted only on a window that was classified; file panels, full-display overlays and unclassified windows get no pointer and only Escape | depends on Accessibility answers; the identifiers of file panels were never checked against a live panel. Without Accessibility all input is off |
 | Server-rebuilt modifiers | modifier bits from the browser are advisory; Command, Option and Control on pointer events exist only with the matching option | by construction |
 | Chord policy | default deny; an allowlist of editing chords; a hard-deny list for system shortcuts that no option can open | the hard-deny list is a list of known defaults: best effort |
@@ -66,6 +66,34 @@ picture-in-picture. A target-owned window above the normal layer that covers mos
 blacked out (and stays black until a fresh picture without it exists). Smaller cases, and overlays
 below the normal window layer, are not detected.
 
+## File transfer (`--allow-clipboard-out`, `--allow-upload`)
+
+Both are off by default and are risk flags. The full rules are in `docs/transfer.md`; what they
+change here:
+
+| Risk | Treatment |
+|---|---|
+| The remote user reads files of the Mac | With `--allow-clipboard-out` the remote user can obtain any regular file that the target can be made to copy as a file and that Keyhole (not the target) can read and the path rules allow (not in Keyhole's state or log directory, no hidden path component, not in `~/Library/Keychains`). Keyhole reads with its own rights: an app sandbox around the target does not limit it. The panel guard keeps open and save panels out of reach; an owner whose target is a file manager should not set this flag |
+| The remote user reads the owner's clipboard | Only content that changed within 3 s of delivered remote input, with no local hardware input, without concealed, transient or remote-device markers. Keyhole's own posted events and cursor moves are not counted as local input (the idle counter is sampled before each of them, the rule takeover uses). The watcher stops and the offer's tokens die when control moves, the session ends, or input becomes unavailable (Mac locked or asleep, input paused, permission lost). Residual: a process that writes the pasteboard on its own in that window is offered |
+| Passwords | Concealed and transient content is never read. Content a password manager does not mark is not recognisable |
+| Consent prompts raised by the remote user | A file below a protected folder can raise one prompt for Keyhole; at most 2 blocked opens, and a blocked folder is not tried again for 10 min |
+| Stored uploads | Private directory, quota, 24 h, quarantine attribute, never executed or opened by Keyhole. The remote user decides the bytes and the (sanitised) name; the target and the owner decide what happens to the file, exactly as with a file received in the target itself |
+| The owner's clipboard during a remote paste | Replaced for about 2 s. A Cmd+V at the Mac in that time pastes the upload. A target that handles the Cmd+V later than the restore pastes the owner's previous clipboard into the target, where the remote user sees it; this is the exposure `--allow-paste` describes, here limited to a target that stalls for 2 s. A crash in the window loses the previous clipboard |
+| Cross-site requests | Upload: SameSite=Strict session cookie, Origin rule, controller session only. Download: session cookie, unguessable single-use token bound to the session, `Sec-Fetch-Site`, attachment disposition, `nosniff` |
+| Other signed-in clients | Viewers and non-controlling tabs get no `clip`, cannot upload and cannot use a token |
+| Resource exhaustion | Sizes, counts, concurrency, deadlines and rates of transfer T4.4; nothing transferred is held in memory beyond one chunk, except text offers (256 KiB), image conversion (a decoded bitmap of at most 32 MiB, checked from the header before decoding, plus its converted form) and the saved pasteboard (32 MiB) |
+| Logs | No clipboard content, file content, file name, path, upload id or token at any level |
+
+Evidence: the routes, tokens, quota, names and log contents are tested against the real server
+(`e2e/transfer.test.mjs`); pasting into and copying out of the repository's test app with real
+events is tier 3 (`e2e/transfer-input.test.mjs`), run on the development host with a private named
+pasteboard. The local-input rule for a copy made by a takeover click, the header check of a pasted
+picture's decoded size and the accounting of blocked file opens are tested by unit tests only (tier
+3 overrides the idle time; the race of the last one is narrow and its stress test can pass by
+chance). Real target apps, files inside another app's container, consent prompts, the installed
+app's clipboard privacy setting, real proxies and the Windows client were not tested
+(`docs/transfer.md` T2, T11.5 and T13).
+
 ## Things that look like protection and are not
 
 - The "view" role, unless the server runs `--view-only`.
@@ -79,6 +107,7 @@ below the normal window layer, are not detected.
 
 Everything about the network side (sign-in, limiter, sessions, Host and Origin rules, parser
 strictness) is covered by unit tests and by Node tests against the real server. Capture and masking
-are tested against the repository's own test app. **Input delivery is untested**: every rule above
-it is tested with a recorder in place of the system call that posts an event. Lock-screen handling
+are tested against the repository's own test app. **Input delivery is tested against the test app on one
+Mac only** (tier 3); every rule above it is also tested with a recorder in place of the system call
+that posts an event. Lock-screen handling
 was never run against a real lock. See `docs/testing.md` for the exact list.

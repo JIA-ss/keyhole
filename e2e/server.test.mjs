@@ -107,7 +107,7 @@ describe('http', opts, () => {
     assert.doesNotMatch(login.text, /<script/i, 'the sign-in page has no script');
 
     assert.equal((await http(srv, { path: '/' })).headers.location, '/login');
-    for (const name of ['app.js', 'proto.js', 'video.js', 'layout.js', 'input.js', 'keymap.js', 'winkeys.js', 'ui.js']) {
+    for (const name of ['app.js', 'proto.js', 'video.js', 'layout.js', 'input.js', 'keymap.js', 'winkeys.js', 'ui.js', 'transfer.js']) {
       const r = await http(srv, { path: `/${name}` });
       assert.equal(r.status, 200, name);
       assert.match(r.headers['content-type'], /^text\/javascript/, name);

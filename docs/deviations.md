@@ -9,7 +9,8 @@ is rewritten, not appended to, and lists only what is missing or different at HE
 
 ### Never run (it compiles, and is tested only up to the system call)
 
-- **Every real input event.** The development hosts had no Accessibility and no event-posting grant. `LivePoster`, the pid-routed delivery with focus record, window stamps and authentication message, every Accessibility call of `PanelGuard`, the activation ladder, takeover, `keyhole selftest --input`, tier 3 (`scripts/test-input.sh`, part 2) and the permission prompts of `setup` have never executed. Whether background input is delivered at all on any macOS version is unknown.
+- **Real input events beyond one host.** Tier 3 part 2 (`scripts/test-input.sh`), `keyhole selftest --input` and the file-panel block have run on one development host (macOS 27), with a development build signed by the local identity, against `KeyholeFixture` only (`docs/testing.md`); one manual run reached a real Qt app (below). Never executed: the activation ladder, takeover against the real system, the permission prompts of `setup`, the installed app under launchd, any other Mac or macOS version.
+- **File and clipboard transfer outside the test setup** (`docs/transfer.md`): every transfer test uses a named pasteboard, never the general one, and the fixture as the only target. Not run: a paste into Finder, TextEdit or a Qt app; a copy out of a real sandboxed target (files in another app's container, F3); a consent prompt for a protected folder (F4); `pasteboard-access` of the installed app; a pasted picture over 32 MiB decoded reaching a real app as TIFF; Firefox and Safari clipboard writes; uploads and downloads through Caddy; WebView2 and the Windows client (T13). Whether Keyhole's own events reset the system idle counter is unmeasured; the rule that ignores them is unit-tested only.
 - A real screen lock, display sleep or fast user switch; a second display; a target other than `KeyholeFixture`; a target with helper processes.
 - A real signing identity, `scripts/install.sh` (other than `--dry-run`), a launchd start, grants surviving a rebuild.
 - Any browser other than headless Chrome; a real IME; Caddy, TLS or a VPN.
@@ -27,6 +28,7 @@ is rewritten, not appended to, and lists only what is missing or different at HE
 - `e2e/lib/bidi.mjs` and every Firefox-engine test.
 - Most of the self-test extensions the input review asked for: the authentication envelope tested with and without, drag, key-up pairing, modifier flags on clicks, and the same cases in `e2e/input.test.mjs`. They could not be run here and were not written blind. (Done, compiled, never run: a `text-chunks` row whose sample crosses the 16-unit boundary with a surrogate pair on it, `unicodeUnits` recorded only by that row, and a failed key row no longer stores `authEnvelopeOK = false`.) `HostProfile.hidPostsResetIdle` is read by takeover and written by nothing.
 - `packaging/AppIcon.icns`.
+- Transfer: directories, more than 16 items per gesture, resumable transfers, rich text and HTML, drag out of the stream, continuous clipboard sync, upload without pasting (`docs/transfer.md` T1).
 
 ### Different from the design (and staying that way)
 
@@ -38,6 +40,7 @@ is rewritten, not appended to, and lists only what is missing or different at HE
 - A `pid:N` target must exist at start and is pinned to that process, not to the number.
 - A start failure of `serve` under launchd ends with exit code 0 (so that the LaunchAgent does not respawn it) after writing the reason to `agent.log`; on a terminal it is exit code 4.
 - Overlays on layers **below** the normal window layer are not masked.
+- File and clipboard transfer is not in the design; `docs/transfer.md` is its specification, and the differences from that file are in its own "Deviations" section. The ones that change what a user sees: a pasted picture between 32 and 256 MiB decoded is written as PNG only and is checked from its header, not decoded (a corrupt body is pasted instead of refused); clipboard-out refuses a TIFF over 32 MiB decoded (`clip_too_large`); a used single-use download link stays clickable (a second click gets `404`); a third concurrent download is `429` and keeps its token.
 - The details and reasons are in the stage sections below.
 
 ## Browser client and Node tests (`Web/`, `e2e/`)
@@ -386,3 +389,19 @@ Tests of this stage: the reproductions written by the reviews now pass and stay 
   the title strip restored it. Five further attempts with the same click, on fresh and on running
   servers and with both target kinds, did not reproduce it; the Mac's owner may also have been at
   the machine. Recorded here because it is not understood.
+
+## File and clipboard transfer (`--allow-upload`, `--allow-clipboard-out`)
+
+- The feature extends the design rather than deviating from it; its normative text is
+  `docs/transfer.md`, and every difference between that text and the code, including the changes
+  made after review, is recorded in the "Deviations" section at its end (browser client, server,
+  integration, review fixes), not repeated here.
+- Design 12.3 "`serve` never prompts" has one exception with `--allow-clipboard-out`: opening a
+  copied file below a protected folder can raise a consent prompt for Keyhole (transfer T2.2, F4);
+  at most 2 such opens may be outstanding, and a folder that blocked is not tried again for 600 s.
+- Design 9.4's pasteboard text fallback (`--allow-pasteboard-text`) is still not implemented;
+  transfer never puts remote text on the Mac's pasteboard.
+- `doctor` gained the checks `pasteboard-access` and `transfer-dir`; `pasteboard-access` reports
+  the process that runs `doctor`, which can differ from the installed app.
+- Tier 3 part 2 ran `e2e/transfer-input.test.mjs` on the development host with the signed
+  development build; the manual checklist of transfer T11.5 has not been run.

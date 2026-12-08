@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import KeyholeCore
 
 /// The system clock plus an offset that only ever grows. `--test-hooks` moves the offset, so tests
@@ -29,6 +31,10 @@ public final class RecordingInputSink: InputSink {
     private let state = Locked(State())
     private let allowTakeover: Bool
     static let capacity = 4096
+    /// The transfer feature (docs/transfer.md): armed when an event is accepted, and asked to put
+    /// uploads on the pasteboard although nothing is posted.
+    public weak var transfer: PasteEngine?
+    private let pasteQueue = DispatchQueue(label: "dev.keyhole.test.paste")
 
     public init(allowTakeover: Bool) {
         self.allowTakeover = allowTakeover
@@ -50,7 +56,31 @@ public final class RecordingInputSink: InputSink {
         }
     }
 
+    public func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void) {
+        guard let transfer else {
+            completion(.viewOnly)
+            return
+        }
+        // Taking the pasteboard may wait for its lock; the `net` queue must not.
+        pasteQueue.async { [weak self] in
+            switch transfer.preparePaste(request) {
+            case .failure(let why):
+                completion(why)
+            case .success(let ticket):
+                self?.append(.obj(("kind", .string("paste")), ("ids", .int(request.ids.count))))
+                transfer.pasteDelivered(ticket)
+                completion(nil)
+            }
+        }
+    }
+
     public func submit(_ event: InputEvent, from logId: String) -> NoteReason? {
+        switch event {
+        case .button(_, _, _, _, true, _, _), .key(_, true, _, _, _), .text:
+            transfer?.willDeliverInput()
+        default:
+            break
+        }
         switch event {
         case .move(let g, let x, let y, let buttons, let mods):
             append(.obj(("kind", .string("move")), ("g", .int(g)), ("x", .double(x)), ("y", .double(y)),
@@ -108,6 +138,11 @@ public final class RecordingInputSink: InputSink {
 /// | `POST /api/test/posted?clear=1` | empties that log |
 /// | `GET /api/test/stats` | connections, WebSocket clients, sessions |
 /// | `POST /api/test/source?do=<name>` | a command for the frame source (`mask-refresh`: take the picture of a mask refresh now) |
+/// | `POST /api/test/pasteboard?do=<mode>` | with `--test-pasteboard`: writes known content to the named pasteboard as a foreign writer would |
+/// | `POST /api/test/pasteboard?access=<allow\|default\|ask\|deny>` | overrides the cached pasteboard access behaviour |
+/// | `POST /api/test/pasteboard?local-idle=<seconds>` | overrides the local idle time |
+/// | `GET /api/test/pasteboard` | what the pasteboard of this run holds (sizes and hashes) |
+/// | `GET /api/test/transfer` | stored uploads, tokens and open files (no ids, names or tokens) |
 public final class TestHooks {
     private let clock: OffsetClock
     private let sink: RecordingInputSink?
@@ -119,6 +154,112 @@ public final class TestHooks {
     public var poster: RecordingPoster?
     /// Commands for the frame source (`FrameSource.testCommand`); set by `serve`.
     public var sourceCommand: ((String) -> Bool)?
+    /// The transfer feature (docs/transfer.md T10.2); set by `serve`.
+    public var transfer: TransferCoordinator?
+    /// Where the files of `pasteboard?do=file|files` are created; `nil` without `--test-pasteboard`,
+    /// and then nothing is ever written to a pasteboard from here.
+    public var testClipDirectory: String?
+
+    /// The known text of the fixture and of `pasteboard?do=text` (31 UTF-8 bytes).
+    public static let clipText = "Keyhole fixture text \u{2713} <tag>&"
+
+    /// A 2 x 2 PNG.
+    static func clipImage() -> Data? {
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let colors: [(CGFloat, CGFloat, CGFloat)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0)]
+        for (i, c) in colors.enumerated() {
+            context.setFillColor(red: c.0, green: c.1, blue: c.2, alpha: 1)
+            context.fill(CGRect(x: i % 2, y: i / 2, width: 1, height: 1))
+        }
+        guard let image = context.makeImage() else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return out as Data
+    }
+
+    private static func fileEntry(_ path: String) -> [PasteboardEntry] {
+        [PasteboardEntry(PasteboardTypes.fileURL, Data(URL(fileURLWithPath: path).absoluteString.utf8))]
+    }
+
+    /// Writes known content to the named pasteboard as another application would: no marker of
+    /// Keyhole's own, and the watcher's baseline is left alone.
+    private func writePasteboard(_ mode: String) -> Bool {
+        guard let transfer, let directory = testClipDirectory else { return false }
+        let text = PasteboardEntry(PasteboardTypes.utf8Text, Data(TestHooks.clipText.utf8))
+        var items: [[PasteboardEntry]]
+        switch mode {
+        case "text":
+            items = [[text]]
+        case "concealed":
+            items = [[text, PasteboardEntry(PasteboardTypes.concealed)]]
+        case "remote":
+            items = [[text, PasteboardEntry(PasteboardTypes.remoteClipboard)]]
+        case "source-other":
+            items = [[text, PasteboardEntry(PasteboardTypes.source, Data("com.example.other-writer".utf8))]]
+        case "image":
+            guard let png = TestHooks.clipImage() else { return false }
+            items = [[PasteboardEntry(PasteboardTypes.png, png)]]
+        case "file", "files":
+            let manager = FileManager.default
+            try? manager.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let first = directory + "/fixture-clip.txt"
+            guard manager.createFile(atPath: first, contents: Data("fixture file\n".utf8)) else { return false }
+            items = [TestHooks.fileEntry(first)]
+            if mode == "files" {
+                let second = directory + "/\u{62A5}\u{544A} 2.bin"
+                let folder = directory + "/folder"
+                let link = directory + "/link.txt"
+                guard manager.createFile(atPath: second, contents: Data((0...255).map { UInt8($0) })) else { return false }
+                try? manager.createDirectory(atPath: folder, withIntermediateDirectories: true)
+                try? manager.removeItem(atPath: link)
+                guard (try? manager.createSymbolicLink(atPath: link, withDestinationPath: first)) != nil else { return false }
+                items += [TestHooks.fileEntry(second), TestHooks.fileEntry(folder), TestHooks.fileEntry(link)]
+            }
+        case "clear":
+            items = []
+        default:
+            return false
+        }
+        guard transfer.gate.lock(timeout: 2) else { return false }
+        defer { transfer.gate.unlock() }
+        if items.isEmpty {
+            _ = transfer.pasteboard.clear()
+        } else {
+            _ = transfer.pasteboard.write(items, currentHostOnly: false)
+        }
+        return true
+    }
+
+    private func pasteboardCommand(_ request: HTTPRequest) -> HTTPResponse {
+        guard let transfer else { return .text(404, "not found") }
+        var done = false
+        if let mode = TestHooks.queryValue(request.query, "do") {
+            guard writePasteboard(mode) else { return .text(400, "do=<mode> needs --test-pasteboard and a known mode") }
+            done = true
+        }
+        if let value = TestHooks.queryValue(request.query, "access") {
+            let state: PasteboardAccessState
+            switch value {
+            case "allow": state = .allow
+            case "default": state = .standard
+            case "ask": state = .ask
+            case "deny": state = .deny
+            default: return .text(400, "access=<allow|default|ask|deny> expected")
+            }
+            transfer.access.setOverride(state)
+            done = true
+        }
+        if let value = TestHooks.queryValue(request.query, "local-idle") {
+            guard let seconds = Double(value), seconds >= 0, seconds.isFinite else { return .text(400, "local-idle=<seconds> expected") }
+            transfer.idleOverride.set(seconds)
+            done = true
+        }
+        return done ? .json(200, .obj(("done", .bool(true)))) : .text(400, "do, access or local-idle expected")
+    }
 
     public init(clock: OffsetClock, sink: RecordingInputSink?) {
         self.clock = clock
@@ -167,6 +308,14 @@ public final class TestHooks {
             return .json(200, .obj(("events", .array([]))))
         case ("/api/test/stats", .get):
             return .json(200, stats?() ?? .obj())
+        case ("/api/test/pasteboard", .get):
+            guard let transfer else { return nil }
+            return .json(200, transfer.pasteboardReport())
+        case ("/api/test/pasteboard", .post):
+            return pasteboardCommand(request)
+        case ("/api/test/transfer", .get):
+            guard let transfer else { return nil }
+            return .json(200, transfer.transferReport())
         case ("/api/test/source", .post):
             guard let name = TestHooks.queryValue(request.query, "do"), sourceCommand?(name) == true else {
                 return .text(400, "do=<command of the frame source> expected")

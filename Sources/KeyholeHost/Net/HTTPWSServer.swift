@@ -9,6 +9,55 @@ public protocol HTTPWSServerDelegate: AnyObject {
     func server(_ server: HTTPWSServer, peer: Peer, didReceive request: HTTPRequest)
     /// A few times per second, after the server checked its own deadlines.
     func serverTick(_ server: HTTPWSServer, now: TimeInterval)
+    /// A request head arrived and no body byte has been taken yet: how is the body to be taken
+    /// (docs/transfer.md T4.1)? The default is `.buffered`, the answer for every route but one.
+    func server(_ server: HTTPWSServer, peer: Peer, bodyFor request: HTTPRequest, contentLength: Int?) -> BodyDisposition
+}
+
+extension HTTPWSServerDelegate {
+    public func server(_ server: HTTPWSServer, peer: Peer, bodyFor request: HTTPRequest, contentLength: Int?) -> BodyDisposition {
+        .buffered
+    }
+}
+
+/// How a request body is taken.
+public enum BodyDisposition {
+    /// Collected in memory, at most 8192 bytes, then delivered with the request.
+    case buffered
+    /// Not taken at all: this response is sent and the connection closed.
+    case reject(HTTPResponse)
+    /// Handed to the sink one chunk at a time; the request never reaches `didReceive`.
+    case stream(UploadSink)
+}
+
+/// Why a streamed body ended before its last byte.
+public enum UploadEnd: Sendable, Equatable {
+    case timeout
+    case disconnected
+    /// The sink reported a failed write.
+    case failed
+}
+
+/// Receives a streamed request body. Every method is called on the `net` queue; the completions are
+/// called on the `net` queue too.
+public protocol UploadSink: AnyObject {
+    var contentLength: Int { get }
+    /// Stores one chunk. The next chunk is pulled from the socket only after `done`.
+    func write(_ chunk: Data, done: @escaping (Bool) -> Void)
+    /// Every byte was written: produce the response.
+    func finish(_ reply: @escaping (HTTPResponse) -> Void)
+    /// The body will not complete. A returned response is sent before the connection closes.
+    func abort(_ end: UploadEnd) -> HTTPResponse?
+}
+
+/// Supplies a streamed response body. Called on the `net` queue; `done` is called on the `net` queue.
+public protocol DownloadSource: AnyObject {
+    /// Bytes announced in `Content-Length`.
+    var length: Int { get }
+    /// Reads exactly `count` bytes at `offset`; `nil` when that is not possible.
+    func read(offset: Int, count: Int, done: @escaping (Data?) -> Void)
+    /// The response ended after `sent` body bytes.
+    func ended(sent: Int, complete: Bool)
 }
 
 /// One accepted TCP connection: HTTP first, then possibly WebSocket (design 3.2, 5.1, 5.2).
@@ -32,7 +81,7 @@ public final class Peer: ClientTransport {
 
     private let connection: NWConnection
     private unowned let server: HTTPWSServer
-    private var parser = HTTPRequestParser()
+    private var parser = HTTPRequestParser(headFirst: true)
     private var decoder = WSFrameDecoder()
     private var mode = Mode.http
     private let deadlines: ConnectionDeadlines
@@ -59,6 +108,26 @@ public final class Peer: ClientTransport {
     private var onText: ((String) -> Void)?
     private var onClose: ((UInt16) -> Void)?
     private var closeNotified = false
+
+    /// A request body that is being streamed to a sink (docs/transfer.md T4.1).
+    private struct Upload {
+        let sink: UploadSink
+        let wantsClose: Bool
+        let deadline: TimeInterval
+        var lastProgress: TimeInterval
+        var writing = false
+    }
+
+    /// A response body that is being streamed from a source.
+    private struct Download {
+        let source: DownloadSource
+        let deadline: TimeInterval
+        var sent = 0
+        var finished = false
+    }
+
+    private var upload: Upload?
+    private var download: Download?
 
     init(id: ConnectionID, connection: NWConnection, address: PeerAddress, viaProxy: Bool, server: HTTPWSServer, now: TimeInterval) {
         self.connectionID = id
@@ -119,7 +188,9 @@ public final class Peer: ClientTransport {
     /// HTTP reads stop while a request is being answered: one request at a time, natural backpressure.
     private var wantsMoreInput: Bool {
         switch mode {
-        case .http: return !awaitingResponse
+        case .http:
+            if let upload { return !upload.writing }
+            return !awaitingResponse
         case .webSocket, .lingering: return true
         case .closed: return false
         }
@@ -160,7 +231,7 @@ public final class Peer: ClientTransport {
                 if case .head = phase {} else { phase = .head(since: now) }
             case .body:
                 if case .body = phase {} else { phase = .body(since: now) }
-            case .failed:
+            case .failed, .decision, .stream:
                 break
             }
         case .request(let request):
@@ -175,7 +246,149 @@ public final class Peer: ClientTransport {
             requestWantsClose = true
             server.noteParseError(error)
             respond(server.undecided(HTTPResponse.parseError(error)))
+        case .head(let request, let contentLength):
+            switch server.disposition(self, request, contentLength) {
+            case .buffered:
+                phase = .body(since: now)
+                process(parser.continueBuffered(), now: now)
+            case .reject(let response):
+                awaitingResponse = true
+                requestIsHead = request.method == .head
+                requestWantsClose = true
+                var response = response
+                response.close = true
+                respond(response)
+            case .stream(let sink):
+                parser.continueStreamed()
+                let length = max(0, sink.contentLength)
+                upload = Upload(sink: sink, wantsClose: request.wantsClose,
+                                deadline: now + WireLimits.transferDeadlineBase + Double(length) / Double(WireLimits.transferChunk),
+                                lastProgress: now)
+                // An upload in progress is not an idle connection the admission rules may evict.
+                server.admission.setMidResponse(id: connectionID, true)
+                pumpUpload(now: now)
+            }
+        case .body(let chunk, let last):
+            guard var current = upload else {
+                terminate()
+                return
+            }
+            current.writing = true
+            current.lastProgress = now
+            upload = current
+            current.sink.write(chunk) { [weak self] ok in
+                guard let self, !self.isClosed, self.upload != nil else { return }
+                let now = self.server.now()
+                self.upload?.writing = false
+                self.upload?.lastProgress = now
+                guard ok else {
+                    self.endUpload(.failed)
+                    return
+                }
+                if last {
+                    self.finishUpload(now: now)
+                } else {
+                    self.pumpUpload(now: now)
+                }
+            }
         }
+    }
+
+    // MARK: Streamed bodies
+
+    /// Takes the next piece that is already buffered, or reads from the socket.
+    private func pumpUpload(now: TimeInterval) {
+        guard upload != nil else { return }
+        switch parser.feed(Data()) {
+        case .needMore:
+            if parser.phase == .idle {
+                // A body of zero bytes: nothing to pull.
+                finishUpload(now: now)
+            } else {
+                receive()
+            }
+        case let result:
+            process(result, now: now)
+        }
+    }
+
+    private func finishUpload(now: TimeInterval) {
+        guard let current = upload else { return }
+        upload = nil
+        awaitingResponse = true
+        requestIsHead = false
+        requestWantsClose = current.wantsClose
+        phase = .writing(lastProgress: now)
+        current.sink.finish { [weak self] response in
+            self?.respond(response)
+        }
+    }
+
+    private func endUpload(_ end: UploadEnd) {
+        guard let current = upload else { return }
+        upload = nil
+        let response = current.sink.abort(end)
+        guard !isClosed else { return }
+        if let response {
+            awaitingResponse = true
+            requestIsHead = false
+            requestWantsClose = true
+            var response = response
+            response.close = true
+            respond(response)
+        } else {
+            terminate()
+        }
+    }
+
+    /// Answers the request with a `200` whose body comes from `source`, 65536 bytes at a time, the
+    /// next piece read only when the previous one has left the send buffer. The connection closes
+    /// afterwards; a source that cannot deliver its announced length ends it early.
+    public func respondStream(headers: [HTTPResponse.Header], source: DownloadSource) {
+        guard case .http = mode, awaitingResponse, download == nil else {
+            source.ended(sent: 0, complete: false)
+            return
+        }
+        let now = server.now()
+        let length = max(0, source.length)
+        server.admission.setMidResponse(id: connectionID, true)
+        phase = .writing(lastProgress: now)
+        download = Download(source: source,
+                            deadline: now + WireLimits.transferDeadlineBase + Double(length) / Double(WireLimits.transferChunk))
+        let head = HTTPResponse.streamHead(headers: headers, contentLength: length)
+        if length == 0 {
+            finishDownload(complete: true)
+            sendFinal(head, webSocket: false)
+        } else {
+            send(head) { [weak self] in self?.pumpDownload() }
+        }
+    }
+
+    private func pumpDownload() {
+        guard let current = download, !current.finished, !isClosed else { return }
+        let want = min(WireLimits.transferChunk, current.source.length - current.sent)
+        current.source.read(offset: current.sent, count: want) { [weak self] data in
+            guard let self, !self.isClosed, let current = self.download, !current.finished else { return }
+            guard let data, data.count == want else {
+                // Shorter than announced or unreadable: no terminating byte count, just the close.
+                self.terminate()
+                return
+            }
+            let sent = current.sent + want
+            self.download?.sent = sent
+            if sent >= current.source.length {
+                self.finishDownload(complete: true)
+                self.sendFinal(data, webSocket: false)
+            } else {
+                self.send(data) { [weak self] in self?.pumpDownload() }
+            }
+        }
+    }
+
+    private func finishDownload(complete: Bool) {
+        guard let current = download, !current.finished else { return }
+        download?.finished = true
+        current.source.ended(sent: current.sent, complete: complete)
     }
 
     /// Answers the request that was handed to the delegate.
@@ -357,6 +570,19 @@ public final class Peer: ClientTransport {
     // MARK: Deadlines
 
     func tick(now: TimeInterval) {
+        if let upload, case .http = mode {
+            if now >= upload.deadline || (!upload.writing && now - upload.lastProgress >= WireLimits.transferStallDeadline) {
+                endUpload(.timeout)
+            }
+            return
+        }
+        if let download, !download.finished {
+            // The write stall of every response, and the absolute limit of a transfer.
+            if now >= download.deadline || (pendingBytes > 0 && now - lastWriteProgress >= WireLimits.writeStallDeadline) {
+                terminate()
+            }
+            return
+        }
         switch mode {
         case .http:
             guard deadlines.isExpired(phase, now: now) else { return }
@@ -403,6 +629,11 @@ public final class Peer: ClientTransport {
         mode = .closed
         connection.stateUpdateHandler = nil
         connection.cancel()
+        if let current = upload {
+            upload = nil
+            _ = current.sink.abort(.disconnected)
+        }
+        finishDownload(complete: false)
         if wasWebSocket { notifyClosed(1006) }
         onText = nil
         onClose = nil
@@ -603,6 +834,10 @@ public final class HTTPWSServer: AdmissionGate {
             return
         }
         delegate.server(self, peer: peer, didReceive: request)
+    }
+
+    func disposition(_ peer: Peer, _ request: HTTPRequest, _ contentLength: Int?) -> BodyDisposition {
+        delegate?.server(self, peer: peer, bodyFor: request, contentLength: contentLength) ?? .buffered
     }
 
     /// Adds the security headers to a response that is sent before any host match or request class

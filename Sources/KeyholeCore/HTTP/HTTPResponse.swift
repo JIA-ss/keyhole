@@ -80,6 +80,27 @@ public struct HTTPResponse: Sendable, Equatable {
         return out
     }
 
+    /// The head of a `200` response whose body of `contentLength` bytes is streamed afterwards
+    /// (downloads, docs/transfer.md T4.1). The connection is always closed after it: a body that
+    /// ends early must not be followed by another response.
+    public static func streamHead(headers: [Header], contentLength: Int) -> Data {
+        var head = "HTTP/1.1 200 \(reason(200))\r\n"
+        for h in headers {
+            let lower = h.name.lowercased()
+            if lower == "content-length" || lower == "connection" { continue }
+            head += "\(clean(h.name)): \(clean(h.value))\r\n"
+        }
+        head += "Content-Length: \(max(0, contentLength))\r\nConnection: close\r\n\r\n"
+        return Data(head.utf8)
+    }
+
+    /// `{"error":"<code>"}` with `status` (the transfer routes).
+    public static func error(_ status: Int, _ code: String) -> HTTPResponse {
+        var r = json(status, .obj(("error", .string(code))))
+        r.close = true
+        return r
+    }
+
     static func clean(_ s: String) -> String {
         String(String.UnicodeScalarView(s.unicodeScalars.filter { $0.value != 0x0D && $0.value != 0x0A && $0.value != 0 }))
     }
@@ -97,6 +118,7 @@ public struct HTTPResponse: Sendable, Equatable {
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 408: return "Request Timeout"
+        case 411: return "Length Required"
         case 413: return "Content Too Large"
         case 421: return "Misdirected Request"
         case 426: return "Upgrade Required"
@@ -104,6 +126,7 @@ public struct HTTPResponse: Sendable, Equatable {
         case 431: return "Request Header Fields Too Large"
         case 500: return "Internal Server Error"
         case 503: return "Service Unavailable"
+        case 507: return "Insufficient Storage"
         default: return "Status"
         }
     }

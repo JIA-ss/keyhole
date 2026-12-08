@@ -201,10 +201,13 @@ struct FixtureOptions {
     var color: FixtureLayout.RGB?
     var lifetime: TimeInterval = 900
     var readStdin = true
+    var pasteboard: String?
+    var clip = FixtureClipboard.Mode.none
 
     static let usage = """
         usage: KeyholeFixture [--role main|occluder] [--frame x,y,w,h] [--log <path>] [--titled] [--regular]
                               [--floating] [--color r,g,b] [--lifetime <seconds>] [--no-stdin]
+                              [--pasteboard <name>] [--clip text|image|file|files|concealed|unreadable|none]
         Commands arrive on standard input, one per line; every command is answered with one JSON line.
         """
 
@@ -237,6 +240,14 @@ struct FixtureOptions {
                 guard !args.isEmpty, let v = Double(args.removeFirst()), v > 0 else { return nil }
                 options.lifetime = v
             case "--no-stdin": options.readStdin = false
+            case "--pasteboard":
+                guard !args.isEmpty else { return nil }
+                let name = args.removeFirst()
+                guard !name.isEmpty else { return nil }
+                options.pasteboard = name
+            case "--clip":
+                guard !args.isEmpty, let mode = FixtureClipboard.Mode(rawValue: args.removeFirst()) else { return nil }
+                options.clip = mode
             default: return nil
             }
         }
@@ -262,6 +273,8 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var activity: NSObjectProtocol?
 
     private var button: NSButton?
+    private var copyButton: NSButton?
+    private lazy var clipboard = FixtureClipboard(name: options.pasteboard, mode: options.clip)
     private var textField: NSTextField?
     private var secureField: NSSecureTextField?
     private var popUpButton: NSPopUpButton?
@@ -325,6 +338,10 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
             self.reader = reader
         }
         log.write("ready", ["role": options.role.rawValue])
+        if options.role == .main {
+            log.write("clipImage", ["sha256": FixtureClipboard.sha256(clipboard.image), "bytes": clipboard.image.count])
+            if let frame = controlFrame(copyButton) { log.write("clipButton", ["frame": frame]) }
+        }
         var ready = state()
         ready["ready"] = true
         Reply.send(ready)
@@ -339,12 +356,35 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         ping.keyEquivalentModifierMask = [.command, .shift]
         ping.target = self
         menu.addItem(ping)
+        // Custom selectors, so that the text view's own copy and paste never run for these keys.
+        let copy = NSMenuItem(title: "Copy", action: #selector(menuCopy(_:)), keyEquivalent: "c")
+        copy.target = self
+        menu.addItem(copy)
+        let paste = NSMenuItem(title: "Paste", action: #selector(menuPaste(_:)), keyEquivalent: "v")
+        paste.target = self
+        menu.addItem(paste)
         item.submenu = menu
         NSApp.mainMenu = main
     }
 
     @objc private func menuPing(_ sender: Any?) {
         log.write("menuItem", ["title": "Ping"])
+    }
+
+    /// "Copy": writes the content of the current mode (the menu item and the button).
+    @objc private func menuCopy(_ sender: Any?) {
+        var fields: [String: Any] = ["mode": clipboard.mode.rawValue, "wrote": false,
+                                     "changeCount": clipboard.pasteboard.changeCount]
+        if let count = clipboard.write() {
+            fields["wrote"] = true
+            fields["changeCount"] = count
+        }
+        log.write("clipWrite", fields)
+    }
+
+    /// "Paste": reports what the pasteboard holds and inserts nothing anywhere.
+    @objc private func menuPaste(_ sender: Any?) {
+        log.write("paste", clipboard.describe())
     }
 
     private func makeWindow(frame: CGRect, titled: Bool) -> NSWindow {
@@ -423,6 +463,11 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         pin(pop)
         popUpButton = pop
 
+        let copy = NSButton(title: "Copy", target: self, action: #selector(menuCopy(_:)))
+        copy.frame = NSRect(x: 470, y: top + 62, width: 90, height: 28)
+        pin(copy)
+        copyButton = copy
+
         let scroll = NSScrollView(frame: NSRect(x: 40, y: top + 50, width: 420, height: 56))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -495,6 +540,13 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         return ["window": w.windowNumber, "frame": list(cgRect(w.frame)), "level": w.level.rawValue] as [String: Any]
     }
 
+    /// A control's frame in points from the top-left corner of the window frame.
+    private func controlFrame(_ view: NSView?) -> [Double]? {
+        guard let view else { return nil }
+        let r = view.convert(view.bounds, to: nil)
+        return [Double(r.minX), Double(window.frame.height - r.maxY), Double(r.width), Double(r.height)]
+    }
+
     func state() -> [String: Any] {
         var out: [String: Any] = [
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
@@ -533,13 +585,13 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
             // rectangle the window list reports), for input tests.
             var controls: [String: Any] = [:]
             let named: [(String, NSView?)] = [("button", button), ("text", textField), ("secure", secureField),
-                                              ("popup", popUpButton), ("scroll", scrollView)]
+                                              ("popup", popUpButton), ("scroll", scrollView),
+                                              ("copy", copyButton)]
             for (name, view) in named {
-                guard let view else { continue }
-                let r = view.convert(view.bounds, to: nil)
-                controls[name] = [Double(r.minX), Double(window.frame.height - r.maxY), Double(r.width), Double(r.height)]
+                if let frame = controlFrame(view) { controls[name] = frame }
             }
             out["controls"] = controls
+            out["clip"] = clipboard.mode.rawValue
         }
         if let solid {
             out["color"] = [solid.color.r, solid.color.g, solid.color.b]
@@ -714,6 +766,21 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
             case "textview": window.makeFirstResponder(textView)
             default: window.makeFirstResponder(nil)
             }
+        case "clip":
+            // clip text|image|file|files|concealed|unreadable|none: what "Copy" writes from now on.
+            if parts.count > 1, let mode = FixtureClipboard.Mode(rawValue: parts[1]) {
+                clipboard.mode = mode
+            } else {
+                error = "clip text|image|file|files|concealed|unreadable|none"
+            }
+            redraw = false
+        case "copy":
+            // The same action as the menu item and the button, without an input event.
+            menuCopy(nil)
+            redraw = false
+        case "paste":
+            menuPaste(nil)
+            redraw = false
         case "clear":
             textField?.stringValue = ""
             secureField?.stringValue = ""

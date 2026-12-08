@@ -11,12 +11,16 @@ on.
 Where this file and `docs/design.md` differ, this file describes the code. The differences are
 listed at the end.
 
+The transfer feature (`--allow-upload`, `--allow-clipboard-out`: two HTTP routes, the `paste` and
+`clip` messages, a `note` kind) is specified in `docs/transfer.md`, section T4, which extends this
+file; the rows below that belong to it only point there.
+
 The client is the page the server itself serves; there is no promise of compatibility between a
 client and a server from different builds beyond the `v` field of `hello`.
 
 ### 5.1 HTTP
 
-HTTP/1.1, keep-alive, `Content-Length` bodies only. Head at most 16384 bytes, body at most 8192 bytes (`431` / `413`). Methods GET, HEAD, POST; any other method `405`.
+HTTP/1.1, keep-alive, `Content-Length` bodies only. Head at most 16384 bytes, body at most 8192 bytes (`431` / `413`); the one exception is `POST /transfer/put`, whose body is streamed to disk after the head was checked (transfer T4.1). A `Content-Length` of more than 9 digits is `413` for every route. Methods GET, HEAD, POST; any other method `405`.
 
 **Parser strictness.** Answer `400` and close the connection on: any `Transfer-Encoding` header; more than one `Content-Length`; a length that is not ASCII digits only; bare LF line endings; obsolete line folding; whitespace before the colon; a body or `Content-Length > 0` on GET/HEAD; a request line that is not `METHOD SP target SP HTTP/1.1`. A connection is never kept alive after any 4xx/5xx response.
 
@@ -39,6 +43,8 @@ HTTP/1.1, keep-alive, `Content-Length` bodies only. Head at most 16384 bytes, bo
 | `GET /api/app-icon.png` | session | The configured target application's 128 × 128 PNG. Returns `401` before login and `404` when its icon is unavailable. Supports HEAD. |
 | `GET /api/status` | session | `200` JSON `{"state":{...},"clients":n}` (`state` as in the `state` message); `401` without session; `503` `too_many_clients` when the client limit is reached |
 | `GET /ws` | session | upgrade. `401`, `403` (Origin), `426`, `503` (4 clients) |
+| `POST /transfer/put?kind=&name=` | session, controller, Origin rule | only with `--allow-upload`, else `404`. Stores one upload; `200` `{"id","size"}`, or `401`, `403`, `411`, `400`, `413`, `429` (`Retry-After: 2`), `507`, `408` with `{"error":code}` (transfer T4.1) |
+| `GET /transfer/get/<token>` | session, single-use token, `Sec-Fetch-Site` absent or `same-origin` | only with `--allow-clipboard-out`, else `404`. Sends one offered image or file as an attachment; `404` for every token failure; `405` for HEAD; `429` `busy` with `Retry-After: 2` while two downloads run, and the token stays valid (transfer T4.1) |
 | other | — | `404` |
 
 Every response carries:
@@ -56,7 +62,7 @@ Strict-Transport-Security: max-age=31536000        (proxiedHTTPS only)
 
 `<H>` is the canonical text of the allowlist entry that matched, never the raw header. `Referrer-Policy: same-origin` is required: under `no-referrer` a form POST carries `Origin: null` (Fetch, "append a request Origin header") and the login would be rejected. No inline script anywhere.
 
-**Origin rule** for `POST /login`, `POST /logout`, `GET /ws`: `Origin` must be `<scheme>://<allowlisted host>` with scheme `https` for `proxiedHTTPS` and `http` otherwise; or `Origin: null` together with `Sec-Fetch-Site: same-origin`. Anything else `403`.
+**Origin rule** for `POST /login`, `POST /logout`, `GET /ws`, `POST /transfer/put`: `Origin` must be `<scheme>://<allowlisted host>` with scheme `https` for `proxiedHTTPS` and `http` otherwise; or `Origin: null` together with `Sec-Fetch-Site: same-origin`. Anything else `403`.
 
 WebSocket handshake: `Upgrade: websocket`, `Connection` containing `upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 key; `101` with the RFC 6455 accept value. Extensions and subprotocols are never echoed.
 
@@ -102,6 +108,7 @@ Unknown fields ignored. Unknown `t` -> `err unknown_type`. Invalid JSON, JSON co
 | `text` | `s`: 1–4096 UTF-16 units | committed text or local paste |
 | `act` | `a`:"release"\|"restore" | controller only. `release` lets go of every held key and button |
 | `ctl` | `a`:"take"\|"release" | at most one `take` per 10 s per session. See "Controller" below |
+| `paste` | `n`:u32, `ids`: 1–16 distinct upload ids | controller only, 1/s; always answered by one server `paste` (transfer T4.2) |
 
 `mods` bits: 1 Shift, 2 Control, 4 Option, 8 Command. Bits 16 and 32 are reserved and ignored: CapsLock and Fn are never taken from the wire.
 
@@ -109,13 +116,15 @@ Unknown fields ignored. Unknown `t` -> `err unknown_type`. Invalid JSON, JSON co
 
 | `t` | Fields |
 |---|---|
-| `hello` | `v`, `server`, `role`, `target`:{`name`,`bundle`}, `conn`:"https"\|"loopback"\|"cleartext", `caps`:{`input`,`rightClick`,`hover`,`takeover`,`drag`,`pointerMods`,`paste`,`copy`}, `limits`:{`maxText`, `maxFps`, `maxKbps`, `maxScale`}, `chords`:[allowed chord strings] |
+| `hello` | `v`, `server`, `role`, `target`:{`name`,`bundle`}, `conn`:"https"\|"loopback"\|"cleartext", `caps`:{`input`,`rightClick`,`hover`,`takeover`,`drag`,`pointerMods`,`paste`,`copy`,`clipOut`,`upload`}, `limits`:{`maxText`, `maxFps`, `maxKbps`, `maxScale`, `maxTransfer`}, `chords`:[allowed chord strings] |
 | `config` | `epoch`, `codec`:"avc1.XXXXXX"\|"jpeg", `w`,`h` px, `desc` base64 avcC (H.264) |
 | `geom` | `g`, `w`,`h` (stage size, points), `k` (px per point), `ox`,`oy` (stage origin minus the origin of the first stage of this connection, points) |
 | `state` | `target`:"visible"\|"hidden"\|"no_window"\|"not_running", `session`:"ok"\|"locked"\|"off_console"\|"display_asleep", `perm`:{`capture`,`input`}, `capture`:"running"\|"starting"\|"failed"\|"paused", `input`:"on"\|"view_only"\|"paused"\|"no_permission"\|"no_panel_guard"\|"cleartext_view_only", `mode`, `controller` (boolean: true when the receiving connection is the controller), `viewers` (connected clients that are not the controller) |
 | `pong` | `c`, `s` |
 | `attention` | No additional fields. Opt-in (`serve --notify-badges`): a new unread Dock indicator for the configured app, or an explicit local `keyhole notify` event in that service's state directory. Active authenticated viewers can receive this while video is paused. Events are transient and contain no title, sender, text or count. |
-| `note` | `kind`:"key"\|"pointer"\|"text"\|"mode"\|"control", `why`, `n`, optional `by` (logId) — at most 2/s. Reasons: `policy_chord`, `policy_key`, `outside_target`, `blocked_window`, `right_click_off`, `not_controller`, `view_only`, `locked`, `no_permission`, `stale_geom`, `local_user_active`, `newline_removed`, `text_rejected`, `drag_unsupported`, `side_effect`, `rate`, `input_overflow`, `secure_input`, `control_taken` |
+| `note` | `kind`:"key"\|"pointer"\|"text"\|"mode"\|"control"\|"clip", `why`, `n`, optional `by` (logId) — at most 2/s. Reasons: `policy_chord`, `policy_key`, `outside_target`, `blocked_window`, `right_click_off`, `not_controller`, `view_only`, `locked`, `no_permission`, `stale_geom`, `local_user_active`, `newline_removed`, `text_rejected`, `drag_unsupported`, `side_effect`, `rate`, `input_overflow`, `secure_input`, `control_taken`; for kind `clip` the reasons of transfer T4.3 |
+| `paste` | `n` (echo), `ok`, `why` when not ok (transfer T4.3) |
+| `clip` | `id`, `kind`:"text"\|"image"\|"files" and its members; controller connection only (transfer T4.3) |
 | `bye` | `why`:"logout"\|"expired"\|"shutdown"\|"password_changed" |
 | `err` | `code`:"unknown_type"\|"bad_msg", `msg` |
 
@@ -124,6 +133,12 @@ With `--hide-presence`, `session` is only `ok` or `unavailable`, and `local_user
 ### 5.6 Limits (`WireLimits.swift`)
 
 Client message 16 KiB; text 4096 units; geometry history 64; WS clients 4. Per-kind rates per connection: `m` 120/s, `w` 60/s, `b` 30/s, `k` 120/s, `text` 30 messages/s and 2000 units/s (a token bucket that may go into debt, so one 4096-unit message is possible), `ack` 120/s, `idr` 1/s, everything else 10/s; excess is dropped with `note rate` (`m` silently). Input queue: 64 pending pointer/key jobs, 8192 pending text units; overflow -> `note input_overflow`, three overflows in 10 s close 1008. JPEG ack window 2. H.264 backstop: stop above 512 KiB pending or 45 unacked frames. IDR at most 1/s; flow-control resumptions at most one per 2 s.
+
+Transfer (only with its options): sizes, counts, concurrency, deadlines and rates are in transfer
+T4.4. The ones a client sees: 1 to 900 MiB per file (`hello.limits.maxTransfer`, default 100 MiB),
+32 MiB per image upload or image offer, 16 files per `paste` and per offer, one `paste` per second,
+2 uploads in progress per session and 4 in total, 2 downloads at a time, offer tokens valid for
+300 s.
 
 ### 5.7 Rules that are not in a table
 
@@ -158,3 +173,5 @@ A session is valid only for requests of the class it was created in.
 - The codec can change during a connection (5.7).
 - The device marker is version 2 and bound to the request class it was issued on; version 1 markers are not accepted.
 - Test-only routes under `/api/test/` exist when the server runs with `--test-hooks`; they are not part of the protocol.
+- Transfer, which the design does not have (`docs/transfer.md`): the routes `POST /transfer/put` and `GET /transfer/get/<token>`, the `paste` message in both directions, the `clip` message, the `note` kind `clip`, `caps.clipOut`, `caps.upload` and `limits.maxTransfer`. `POST /transfer/put` is the one route whose body is not limited to 8192 bytes; it is streamed to disk after the head was checked.
+- Where the transfer implementation differs from `docs/transfer.md` itself, the "Deviations" section of that file says so. The points a client or proxy can see: a `Content-Length` of more than 9 digits is `413` from the parser, before any session check; a third concurrent download is `429` `busy` and does not use its token; a write error during an upload is `507` `quota`; a `name` that decodes to a NUL byte is `400`; a name or WebSocket text that starts with U+FEFF is accepted.

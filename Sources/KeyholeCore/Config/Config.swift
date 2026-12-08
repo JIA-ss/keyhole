@@ -63,6 +63,19 @@ public struct Config: Sendable, Equatable {
     public var unsafeNoPanelGuard = false
     public var allowPasteboardText = false
 
+    // Transfer (docs/transfer.md)
+    /// `--allow-clipboard-out`: offer what the target copies to the controller.
+    public var allowClipboardOut = false
+    /// `--allow-upload`: the controller may upload files and images and paste them into the target.
+    public var allowUpload = false
+    /// `--transfer-max-mb`: largest single file or image, MiB.
+    public var transferMaxMB = WireLimits.transferMaxMBDefault
+    /// `--transfer-quota-mb`: total size of stored uploads, MiB.
+    public var transferQuotaMB = WireLimits.transferQuotaMBDefault
+    /// Hidden `--test-pasteboard`: the named pasteboard every pasteboard call of the transfer
+    /// feature uses instead of the general one. Command line only; needs `--test-hooks`.
+    public var testPasteboard: String?
+
     // Presence and power
     public var hidePresence = false
     public var notifyBadges = false
@@ -112,6 +125,18 @@ public struct Config: Sendable, Equatable {
         OutputCeilings(maxScale: maxScale)
     }
 
+    /// `--transfer-max-mb` in bytes (`hello.limits.maxTransfer`).
+    public var transferMaxBytes: Int { transferMaxMB * 1024 * 1024 }
+
+    /// `--transfer-quota-mb` in bytes.
+    public var transferQuotaBytes: Int { transferQuotaMB * 1024 * 1024 }
+
+    /// Whether the clipboard-out feature is on at all (never with `--view-only`).
+    public var clipboardOutEnabled: Bool { allowClipboardOut && !viewOnly }
+
+    /// Whether the upload feature is on at all (never with `--view-only`).
+    public var uploadEnabled: Bool { allowUpload && !viewOnly }
+
     /// Frame rate actually used: the configured value clamped to the ceiling.
     public var effectiveFps: Int { min(fps, maxFps) }
 
@@ -160,6 +185,8 @@ public struct Config: Sendable, Equatable {
         if testPattern { out.append("test-pattern") }
         if testDryInput { out.append("test-dry-input") }
         if testDeliverInput { out.append("test-deliver-input") }
+        if allowClipboardOut { out.append("allow-clipboard-out") }
+        if allowUpload { out.append("allow-upload") }
         return out
     }
 }
@@ -416,6 +443,21 @@ extension Config {
             throw ConfigError("--unsafe-takeover-hid-keys needs --allow-takeover")
         }
 
+        // Transfer (docs/transfer.md T1)
+        c.allowClipboardOut = flag("allow-clipboard-out")
+        c.allowUpload = flag("allow-upload")
+        let maxMB = try int("transfer-max-mb", WireLimits.transferMaxMBRange)
+        let quotaMB = try int("transfer-quota-mb", 1...WireLimits.transferQuotaMBMax)
+        if !c.allowClipboardOut, !c.allowUpload {
+            if maxMB != nil { throw ConfigError("--transfer-max-mb needs --allow-clipboard-out or --allow-upload") }
+            if quotaMB != nil { throw ConfigError("--transfer-quota-mb needs --allow-clipboard-out or --allow-upload") }
+        }
+        if let maxMB { c.transferMaxMB = maxMB }
+        if let quotaMB { c.transferQuotaMB = quotaMB }
+        guard c.transferQuotaMB >= c.transferMaxMB else {
+            throw ConfigError("--transfer-quota-mb: must be at least --transfer-max-mb (\(c.transferMaxMB))")
+        }
+
         // Presence, sessions
         c.hidePresence = flag("hide-presence")
         c.notifyBadges = flag("notify-badges")
@@ -440,6 +482,16 @@ extension Config {
             }
             guard !c.testPattern else { throw ConfigError("--test-pattern has no target to send input to") }
         }
+        if let name = string("test-pasteboard") {
+            guard c.testHooks else { throw ConfigError("--test-pasteboard needs --test-hooks") }
+            let allowed = name.utf8.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x2E || b == 0x2D || b == 0x5F
+            }
+            guard !name.isEmpty, name.utf8.count <= 128, allowed else {
+                throw ConfigError("--test-pasteboard: expected a name of letters, digits, '.', '-' and '_'")
+            }
+            c.testPasteboard = name
+        }
 
         // Options of the design that this build accepts and does nothing with. They stay accepted
         // so that a config.json written for a later build still loads, and they are never silent.
@@ -461,11 +513,15 @@ extension Config {
         }
         if c.viewOnly {
             let ignored = ["lan-allow-input", "allow-right-click", "allow-pointer-mods", "allow-paste", "allow-copy",
-                           "allow-takeover", "unsafe-takeover-hid-keys", "unsafe-no-panel-guard", "allow-pasteboard-text"]
+                           "allow-takeover", "unsafe-takeover-hid-keys", "unsafe-no-panel-guard", "allow-pasteboard-text",
+                           "allow-clipboard-out", "allow-upload"]
                 .filter { flag($0) }
             if !ignored.isEmpty || !c.allowChords.isEmpty {
                 c.warnings.append("--view-only is set; input options have no effect")
             }
+        }
+        if c.allowClipboardOut, !c.allowCopy, !c.viewOnly {
+            c.warnings.append("Cmd+C is still refused (--allow-copy is off); only copies made with the pointer are offered")
         }
         if c.lanAllowInput, !c.isCleartextReachable, c.trustedProxies.isEmpty {
             c.warnings.append("--lan-allow-input has no effect while only loopback is bound")

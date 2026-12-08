@@ -129,6 +129,10 @@ public enum ArgParser {
         OptionSpec(name: "unsafe-takeover-hid-keys", kind: .flag, help: "takeover keys through the HID tap; a focus change types into another app"),
         OptionSpec(name: "unsafe-no-panel-guard", kind: .flag, help: "accept input without file-panel detection; open/save panels become operable"),
         OptionSpec(name: "allow-pasteboard-text", kind: .flag, help: "NOT IMPLEMENTED in this build (accepted, no effect): text fallback through the pasteboard and Cmd+V"),
+        OptionSpec(name: "allow-clipboard-out", kind: .flag, help: "offer what the target copies to the remote user: text, images and files the Mac's clipboard receives right after remote input"),
+        OptionSpec(name: "allow-upload", kind: .flag, help: "let the remote user upload files and images and paste them into the target"),
+        OptionSpec(name: "transfer-max-mb", kind: .int, help: "largest transferred file in MiB (default 100)"),
+        OptionSpec(name: "transfer-quota-mb", kind: .int, help: "disk space for uploads in MiB (default 1024)"),
         OptionSpec(name: "hide-presence", kind: .flag, help: "do not tell clients whether someone is at the Mac"),
         OptionSpec(name: "notify-badges", kind: .flag, help: "signal unread Dock badge increases or local notify requests to signed-in viewers"),
         OptionSpec(name: "wake-display-on-connect", kind: .flag, help: "NOT IMPLEMENTED in this build (accepted, no effect): wake the display when a client connects"),
@@ -149,6 +153,7 @@ public enum ArgParser {
         OptionSpec(name: "test-pattern", kind: .flag, help: "testing only: stream a synthetic picture instead of a capture"),
         OptionSpec(name: "test-dry-input", kind: .flag, help: "testing only: run the input pipeline but record events instead of posting them"),
         OptionSpec(name: "test-deliver-input", kind: .flag, help: "testing only: deliver input for real although --test-hooks is on"),
+        OptionSpec(name: "test-pasteboard", kind: .string, help: "testing only: use this named pasteboard instead of the general one"),
     ]
 
     public static func spec(named name: String) -> OptionSpec? {

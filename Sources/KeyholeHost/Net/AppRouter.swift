@@ -10,6 +10,8 @@ public final class AppRouter: HTTPWSServerDelegate {
         case response(HTTPResponse)
         /// The handshake is valid and a client slot is reserved: write the `101` and attach to the Hub.
         case upgrade(accept: String, session: Session, requestClass: RequestClass, host: String)
+        /// `GET /transfer/get/<token>`: a `200` with these headers, the body streamed from `source`.
+        case download(headers: [HTTPResponse.Header], source: DownloadSource)
     }
 
     /// The Host allowlist; with `--bind-all` its bind addresses are replaced when interfaces change.
@@ -25,6 +27,8 @@ public final class AppRouter: HTTPWSServerDelegate {
     private let audit: AuditLog
     /// Set with `--test-hooks` only.
     public var hooks: TestHooks?
+    /// The transfer feature (docs/transfer.md); `nil` when both of its options are off.
+    public var transfer: TransferCoordinator?
 
     public init(config: Config, policy: HostPolicy, assets: WebAssets, auth: AuthState, hub: Hub, queue: DispatchQueue,
                 clock: any KeyholeClock, log: Log, audit: AuditLog, targetIcon: Data? = nil) {
@@ -44,8 +48,14 @@ public final class AppRouter: HTTPWSServerDelegate {
 
     public func server(_ server: HTTPWSServer, peer: Peer, didReceive request: HTTPRequest) {
         handle(request, peer: peer.address, connection: peer.connectionID, gate: server) { [weak self, weak peer] reply in
-            guard let self, let peer else { return }
+            guard let self, let peer else {
+                // A claimed download that cannot start still gives its slot back.
+                if case .download(_, let source) = reply { source.ended(sent: 0, complete: false) }
+                return
+            }
             switch reply {
+            case .download(let headers, let source):
+                peer.respondStream(headers: headers, source: source)
             case .response(let response):
                 peer.respond(response)
             case .upgrade(let accept, let session, let requestClass, let host):
@@ -61,6 +71,112 @@ public final class AppRouter: HTTPWSServerDelegate {
     public func serverTick(_ server: HTTPWSServer, now: TimeInterval) {
         tick(now: now)
     }
+
+    public func server(_ server: HTTPWSServer, peer: Peer, bodyFor request: HTTPRequest, contentLength: Int?) -> BodyDisposition {
+        bodyDisposition(for: request, contentLength: contentLength, peer: peer.address, connection: peer.connectionID, gate: server)
+    }
+
+    // MARK: Uploads (docs/transfer.md T4.1)
+
+    /// Decides, from the head alone, how the body of a request is taken. Everything but an accepted
+    /// `POST /transfer/put` is `.buffered`: the request then arrives at `handle` as before, with
+    /// the 8192-byte body limit.
+    ///
+    /// For the upload route every check runs here, in the order of the specification, before a body
+    /// byte is read.
+    public func bodyDisposition(for request: HTTPRequest, contentLength: Int?, peer address: PeerAddress,
+                                connection id: ConnectionID, gate: AdmissionGate) -> BodyDisposition {
+        guard request.path == "/transfer/put", let transfer, transfer.uploadRouteEnabled else { return .buffered }
+        let now = clock.monotonic()
+        let requestClass = policy.classify(peer: address, headers: request.headers)
+        guard let host = policy.requestHost(peer: address, headers: request.headers) else {
+            hub.noteHostRejected()
+            return .reject(finish(.text(421, "misdirected request", close: true), host: nil, requestClass: requestClass))
+        }
+        let decorate: (HTTPResponse) -> HTTPResponse = { [weak self] response in
+            self?.finish(response, host: host, requestClass: requestClass) ?? response
+        }
+        func reject(_ status: Int, _ code: String) -> BodyDisposition {
+            .reject(decorate(.error(status, code)))
+        }
+        let clientKey = RequestSecurity.clientKey(peer: address, xff: request.headers.all("x-forwarded-for"),
+                                                  trusted: policy.trustedProxies)
+        let began = gate.admission.requestBegan(id: id, clientKey: clientKey)
+        if let evict = began.evict { gate.evict(evict) }
+        guard began.allowed else {
+            var response = HTTPResponse.text(429, "too many connections", close: true)
+            response.add("Retry-After", "5")
+            return .reject(decorate(response))
+        }
+        guard request.method == .post else { return .reject(decorate(methodNotAllowed("POST"))) }
+
+        guard let current = auth.session(for: request.headers, requestClass: requestClass, now: now) else {
+            return reject(401, "no_session")
+        }
+        gate.admission.markProven(id: id)
+        guard policy.originAllowed(headers: request.headers, requestClass: requestClass) else { return reject(403, "origin") }
+        guard config.inputAllowed(for: requestClass) else { return reject(403, "view_only") }
+        guard hub.isController(session: current.session.id) else { return reject(403, "not_controller") }
+        guard let contentLength else { return reject(411, "length_required") }
+
+        guard contentLength >= 1, let query = TransferName.rawQuery(request.query),
+              query.keys.allSatisfy({ $0 == "kind" || $0 == "name" }),
+              let kind = query["kind"].flatMap(TransferStore.Kind.init(rawValue:)) else { return reject(400, "bad_request") }
+        var name = ""
+        if kind == .file {
+            guard let raw = query["name"], let decoded = TransferName.decodeQueryName(raw) else { return reject(400, "bad_request") }
+            name = decoded
+        }
+        guard contentLength <= config.transferMaxBytes,
+              kind != .image || contentLength <= WireLimits.maxTransferImageBytes else { return reject(413, "too_large") }
+
+        switch transfer.beginUpload(session: current.session, kind: kind, name: name, size: contentLength, decorate: decorate) {
+        case .failure(.busy):
+            var response = HTTPResponse.error(429, "busy")
+            response.add("Retry-After", "2")
+            return .reject(decorate(response))
+        case .failure(.quota):
+            return reject(507, "quota")
+        case .success(let receiver):
+            return .stream(receiver)
+        }
+    }
+
+    /// `GET /transfer/get/<token>`. Every failure about the token itself is the same `404`.
+    private func download(_ request: HTTPRequest, transfer: TransferCoordinator, session: Session?,
+                          respond: (HTTPResponse) -> Void, stream: ([HTTPResponse.Header], DownloadSource) -> Void) {
+        let token = String(request.path.dropFirst(AppRouter.downloadPrefix.count))
+        guard TransferName.isToken(token), !request.target.contains("?") else {
+            respond(.text(404, "not found"))
+            return
+        }
+        guard request.method == .get else {
+            respond(methodNotAllowed("GET"))
+            return
+        }
+        guard let session else {
+            respond(.error(401, "no_session"))
+            return
+        }
+        let site = request.headers.all("sec-fetch-site")
+        guard site.isEmpty || site == ["same-origin"] else {
+            respond(.error(403, "origin"))
+            return
+        }
+        switch transfer.claim(token: token, session: session.id) {
+        case .notFound:
+            respond(.text(404, "not found"))
+        case .busy:
+            var response = HTTPResponse.error(429, "busy")
+            response.add("Retry-After", "2")
+            respond(response)
+        case .download(let source):
+            stream([.init("Content-Type", source.kind == .image ? "image/png" : "application/octet-stream"),
+                    .init("Content-Disposition", TransferName.contentDisposition(source.name))], source)
+        }
+    }
+
+    static let downloadPrefix = "/transfer/get/"
 
     /// Expires sessions and runs the Hub's timers.
     public func tick(now: TimeInterval) {
@@ -271,7 +387,11 @@ public final class AppRouter: HTTPWSServerDelegate {
             reply(.upgrade(accept: accept, session: current.session, requestClass: requestClass, host: host))
 
         default:
-            if let hooks, request.path.hasPrefix("/api/test/") {
+            if let transfer, transfer.downloadRouteEnabled, request.path.hasPrefix(AppRouter.downloadPrefix) {
+                download(request, transfer: transfer, session: current?.session, respond: respond) { headers, source in
+                    reply(.download(headers: headers + SecurityHeaders.build(host: host, requestClass: requestClass), source: source))
+                }
+            } else if let hooks, request.path.hasPrefix("/api/test/") {
                 respond(hooks.handle(request) ?? .text(404, "not found"))
                 hooks.afterResponse()
             } else if let asset = assets.staticAsset(path: request.path) {

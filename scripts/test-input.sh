@@ -11,7 +11,11 @@
 #
 # Part 2, tier 3 (needs Accessibility and event posting): real events, pid-routed to the
 # KeyholeFixture process the tests start and to nothing else; `keyhole selftest --input` prints the
-# capability report. Without the Accessibility permission this script prints
+# capability report.
+#
+# Both parts include the transfer tests (e2e/transfer-input.test.mjs, docs/transfer.md T11.4): the
+# server and the fixture share a named pasteboard of the test's own; the general pasteboard is
+# neither read nor written. Without the Accessibility permission this script prints
 #
 #   SKIPPED: Accessibility not granted
 #
@@ -57,7 +61,7 @@ mkdir -p e2e/artifacts
 
 if granted screen-recording; then
   echo "test-input: dry part (no event is posted)"
-  KEYHOLE_CAPTURE=1 node --test --test-concurrency=1 e2e/input-dry.test.mjs
+  KEYHOLE_CAPTURE=1 node --test --test-concurrency=1 e2e/input-dry.test.mjs e2e/transfer-input.test.mjs
 else
   echo "test-input: dry part skipped: Screen Recording not granted" >&2
 fi
@@ -79,7 +83,7 @@ echo "test-input: capability report"
 KEYHOLE_STATE_DIR="$state" .build/debug/keyhole selftest --input --report e2e/artifacts/selftest.json
 
 export KEYHOLE_INPUT=1
-files=(e2e/input.test.mjs)
+files=(e2e/input.test.mjs e2e/transfer-input.test.mjs)
 if [ "$browser" = 1 ]; then
   files+=(e2e/browser-input.test.mjs)
 fi

@@ -105,6 +105,7 @@ final class ArgParserTests: XCTestCase {
                         "max-fps", "max-kbps", "max-scale", "encoder", "annexb", "jpeg-quality", "jpeg-fps", "jpeg-max-edge",
                         "allow-right-click", "allow-pointer-mods", "allow-paste", "allow-copy", "allow-chord", "allow-takeover",
                         "takeover-idle-sec", "unsafe-takeover-hid-keys", "unsafe-no-panel-guard", "allow-pasteboard-text",
+                        "allow-clipboard-out", "allow-upload", "transfer-max-mb", "transfer-quota-mb",
                         "hide-presence", "notify-badges", "wake-display-on-connect", "idle-timeout-min", "session-hours", "max-clients",
                         "web-root", "log-level", "log-dir", "test-hooks", "test-password-from-env"]
         XCTAssertEqual(ArgParser.serveOptions.map(\.name), expected)

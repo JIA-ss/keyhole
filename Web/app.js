@@ -7,6 +7,7 @@ import { StageLayout, applyRect } from './layout.js';
 import { InputController } from './input.js';
 import { detectMac } from './winkeys.js';
 import { UI, pickLocale, bannersFor, inputAllowed, serverViewOnly } from './ui.js';
+import { TransferController } from './transfer.js';
 
 // ---- reconnect policy --------------------------------------------------------------------
 
@@ -118,7 +119,15 @@ class App {
       getGeomId: () => this.player.currentGeomId,
       isMac: detectMac(nav),
       onHint: (name) => this.ui.hint(name),
+      onFiles: (files, gesture) => this.transfer.offerFiles(files, gesture),
       win,
+    });
+    this.transfer = new TransferController({
+      win,
+      ui: this.ui,
+      send: (m) => this.send(m),
+      stage: this.viewport,
+      overlay: doc.getElementById('drop-overlay'),
     });
   }
 
@@ -127,6 +136,7 @@ class App {
     this.player.codec = await chooseCodec(win);
     this.measure();
     this.input.attach();
+    this.transfer.attach();
     this.wireUi();
     win.addEventListener('resize', () => {
       win.clearTimeout(this.resizeTimer);
@@ -260,6 +270,7 @@ class App {
         this.ui.setTarget(m.target && typeof m.target.name === 'string' ? m.target.name : '');
         this.input.setCaps(m.caps);
         if (m.limits) this.input.setMaxText(m.limits.maxText);
+        this.transfer.setHello(m);
         this.refreshUi();
         break;
       case 'config':
@@ -291,8 +302,13 @@ class App {
           }
         }
         break;
+      case 'paste':
+      case 'clip':
+        this.transfer.onMessage(m);
+        break;
       case 'bye':
         conn.bye = m.why;
+        this.transfer.offerGone();
         break;
       case 'err':
         console.warn('keyhole: server error', m.code);
@@ -315,6 +331,7 @@ class App {
     const win = this.win;
     win.clearInterval(this.pingTimer);
     this.input.connectionLost();
+    this.transfer.connectionLost();
     this.player.reset();
     this.state = null;
     this.isController = false;
@@ -376,7 +393,9 @@ class App {
     const { hello, state, isController, ui } = this;
     const live = !!(hello && state);
     const viewOnly = serverViewOnly(hello, state);
-    this.input.setEnabled(inputAllowed(hello, state, isController));
+    const allowed = inputAllowed(hello, state, isController);
+    this.input.setEnabled(allowed);
+    this.transfer.setControl({ controller: live && isController && !viewOnly, allowed });
     ui.setRole(!live ? null : viewOnly ? 'view_only' : isController ? 'controller' : 'viewer');
     ui.setControlButton(!live || viewOnly ? null : isController ? 'release' : 'take');
     const caps = (hello && hello.caps) || {};

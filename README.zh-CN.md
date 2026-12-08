@@ -28,7 +28,7 @@ Claude 桌面版，或者别的什么。人在公司，面前是一台工作电�
 |---|---|
 | 不装任何软件，一个浏览器标签页就是全部客户端 | 跑的是原生应用本身，不是容器里的另一份 |
 | 不在那台电脑上登录账号：应用的凭据和会话始终留在 Mac 上 | 没有第二台设备登录，Mac 上的会话不会被顶掉 |
-| 应用的聊天记录、数据库、文件都不会写到那台电脑上（不落地） | 历史记录、文件、设置都还在原处 |
+| 应用的聊天记录、数据库、文件都不会写到那台电脑上（除非你打开文件传输，见[下面](#看的那台电脑上会留下什么不会留下什么)） | 历史记录、文件、设置都还在原处 |
 | 关掉标签页即走，还会留下什么见[下面的清单](#看的那台电脑上会留下什么不会留下什么) | 只串流这一个应用的窗口，也只有它收得到输入 |
 
 ### 看的那台电脑上会留下什么、不会留下什么
@@ -38,6 +38,10 @@ Claude 桌面版，或者别的什么。人在公司，面前是一台工作电�
 - **不装软件。** 客户端就是服务端发过来的那个网页。
 - **账号凭据和应用数据不到那台电脑上。** 它收到的是应用窗口的画面，发出去的是鼠标、按键和文字事件。
   应用的登录状态、数据库、文件都留在 Mac 上。
+- **文件传输默认关闭，除非你自己打开。** `--allow-upload` 和 `--allow-clipboard-out` 默认都是关的。
+  打开后，剪贴板内容和文件就会在两台机器之间传递：在页面上粘贴或拖放的文件和图片会存到 Mac 上；
+  应用在远端用户操作之后马上复制的内容（文字、一张图、文件）可以放进那台电脑的剪贴板或保存到那台电脑上，
+  之后怎么处理 Keyhole 管不了。
 - **页面一律以 `Cache-Control: no-store` 下发**，页面不使用本地存储、IndexedDB 或 Service Worker。
 - **会话 Cookie 在浏览器关闭时删除。** 另有一个不含秘密的设备标记会保留最多 30 天（只用来选择登录限速通道）；
   浏览器还可能提示保存密码，也会留下访问历史。想连这些也不留，请点“退出登录”、拒绝保存密码，并清除该站点的数据。
@@ -102,7 +106,7 @@ flowchart LR
   inp -. "不会发往" .-> rest
 ```
 
-服务端基于 Network.framework 手写；客户端是 13 个无依赖的文件，内嵌在可执行文件里。
+服务端基于 Network.framework 手写；客户端是 14 个无依赖的文件，内嵌在可执行文件里。
 协议见 [docs/protocol.md](docs/protocol.md)，设计见 [docs/design.md](docs/design.md)（文档目前只有英文）。
 
 ## 状态
@@ -113,8 +117,8 @@ flowchart LR
 | 已在作者机器上由自动化测试验证 | 已实现，尚未验证 | 未实现 |
 |---|---|---|
 | HTTP/WebSocket 服务：严格解析、超时、连接上限 | 第一列之外的输入：拖拽、悬停、右键菜单、长文本、高负载下的长按 | 音频 |
-| 登录、PBKDF2 密码存储、会话、登录限速、设备标记、`unlock-logins` | 文件对话框拦截所依赖的辅助功能调用，以及对真实应用窗口的分类 | 文件传输、拖放 |
-| Host 白名单（`421`）、Origin 校验、CSP，所有响应带 `no-store` | 接管模式（`--allow-takeover`）在真实系统上的表现 | 两台机器之间的剪贴板同步 |
+| 登录、PBKDF2 密码存储、会话、登录限速、设备标记、`unlock-logins` | 文件对话框拦截所依赖的辅助功能调用，以及对真实应用窗口的分类 | 从画面里往外拖；文件夹，以及一次超过 16 个文件 |
+| Host 白名单（`421`）、Origin 校验、CSP，所有响应带 `no-store` | 接管模式（`--allow-takeover`）在真实系统上的表现 | 持续的剪贴板同步；剪贴板里的富文本和 HTML |
 | 三类请求（经代理的 HTTPS、本机回环、明文 HTTP），用仓库内的测试代理 | 下面那次微信手动验证以外的真实应用：Claude 桌面版和其他 Chromium/Electron 应用都没试过 | 悬停；Chromium 系和 Qt 应用里的拖拽 |
 | 用 ScreenCaptureKit 采集单个应用的窗口（测试应用） | 签名身份、`install.sh`、LaunchAgent、`setup` 的权限弹窗、重新编译后授权是否保留 | 状态栏图标、“暂停输入”菜单、设置窗口 |
 | H.264 与 JPEG 送到 Node 客户端和无头 Chrome，并做像素校验 | 锁屏、显示器休眠、快速用户切换（代码按“失败即关闭”写，没对真实锁屏跑过） | 防休眠断言、`--wake-display-on-connect` |
@@ -123,12 +127,17 @@ flowchart LR
 | 无头 Chrome 里的浏览器客户端：鼠标、滚轮、键盘、输入法采集，两种编码 | Caddy、真实 TLS、VPN 路径 | 多显示器、其他“空间”、原生全屏 |
 | 输入**规则**（用记录器代替真正的系统调用）：按键与组合键策略、窗口准入、队列、按键释放 | `--bind-all` 与绑定局域网地址 | 光标形状、触摸输入、多行文字 |
 | debug 与 release 构建；`swift test`；`node --test e2e/` | | 进程内 TLS；工具栏上的帧率、码率、缩放控件 |
+| 文件上传并粘贴、剪贴板回传（`--allow-upload`、`--allow-clipboard-out`）：针对测试应用，用真实事件，在一块单独命名的剪贴板上 | 对真实目标应用的文件传输（访达、文本编辑、Qt 应用、位于其他应用容器里的文件、受保护文件夹触发的系统询问）；把超过约 800 万像素的图片粘进真实应用；Firefox 和 Safari 写剪贴板的规则；经过 Caddy 等真实代理的上传和下载；Windows 客户端（WebView2）；安装后应用的剪贴板隐私设置 | |
 
 同一台机器上还用真实事件验证过（第 3 层测试 `scripts/test-input.sh` 第二部分共 19 项，以及 `keyhole selftest --input`）：
 单击、双击、右键、滚轮、按键、放行的组合键、英文/中文/emoji 文字，以及文件对话框拦截，都通过后台通道送到了 `KeyholeFixture`，
 Node 客户端和无头 Chrome 两条路都测了；真实鼠标没有移动，系统前台应用没有变化。
 收到后台点击的应用之后会认为自己处于激活状态（`NSApp.isActive`），这与设计的预期一致。
 用同一个本地签名身份重新编译后，权限授权仍然有效。
+
+打开传输选项后，同样的测试（第 3 层，`e2e/transfer-input.test.mjs`）把上传的文件和图片用 Keyhole 自己的 Cmd+V
+粘进了 `KeyholeFixture`，也把它的“Copy”按钮和 Cmd+C 写出的内容回传给了客户端。这些测试用的是服务端和测试应用共用的
+一块单独命名的剪贴板，从不碰 Mac 的通用剪贴板，所以这项功能在真实剪贴板和真实应用上的表现尚未验证。
 
 对真实应用做过一次手动验证，对象是 macOS 版原生微信 4.x（Qt）：窗口串流到 Firefox 内核的浏览器；
 点击侧边栏标签和搜索框、滚轮滚动、退格和 Esc、在网页里输入中文，都通过后台通道送达，
@@ -222,6 +231,7 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 | 屏幕录制 | 画面 | 没有画面，页面会说明 |
 | 辅助功能 | 识别文件对话框，以及发送输入 | 有画面，所有输入关闭 |
 | 事件投递（系统里归在“辅助功能”下） | 发送输入 | 输入关闭 |
+| 从其他应用粘贴（macOS 15.4 及以后；只在打开传输选项时有关） | `--allow-clipboard-out` 读取剪贴板，以及远端粘贴前保存你的剪贴板 | 复制的内容不会回传；远端粘贴之后你的剪贴板被清空而不是恢复 |
 
 1. 先跑 `keyhole doctor`，它会列出每项权限的状态和“责任进程”。
 2. 从终端运行时：在系统设置里把“屏幕录制”（需要输入再加“辅助功能”）授给终端应用，然后重新启动 `serve`。
@@ -230,7 +240,8 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
    授予“屏幕录制”后要重启服务。
 4. 对不经过系统窗口选择器直接采集的程序，macOS 大约每 30 天弹一次提醒。自签名版本去不掉，需要在 Mac 上点一下。
 
-`serve` 本身从不弹权限请求。签名方式以及签名密钥意味着什么，见 [docs/permissions.md](docs/permissions.md)。
+`serve` 本身从不弹权限请求，只有一个例外：开了 `--allow-clipboard-out` 时，应用从 macOS 保护的文件夹（下载、文稿等）复制的文件，
+可能让系统询问是否允许 Keyhole 打开它。签名方式以及签名密钥意味着什么，见 [docs/permissions.md](docs/permissions.md)。
 
 ## 页面怎么用
 
@@ -239,6 +250,11 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 - 同一时间只有一个浏览器能操作，其余只能看；点“接管控制”可以把控制权拿过来。页面界面有英文和简体中文，跟随浏览器语言。
 - 复制粘贴用的是你面前这台电脑的剪贴板：粘贴的内容会作为打字送过去，不带换行。
   除非 Mac 的主人另外放开，否则碰不到 Mac 自己的剪贴板。
+- 文件和图片（仅当服务端开了 `--allow-upload`）：粘贴或拖到画面上，会先上传到 Mac，再在那边用一次
+  Cmd+V 粘进应用。开了 `--allow-clipboard-out` 时，应用在你操作之后马上复制的内容（文字、一张图、文件）
+  会出现在页面上：文字和图片放进你的剪贴板，文件是可以保存的链接。两个方向的细节见
+  [docs/transfer.md](docs/transfer.md)。Windows 客户端目前会取消所有下载，所以「保存」和文件链接在那里
+  存不下文件；嵌入页面的程序需要放行什么，见该文件的 T13 节。
 
 ## 安全模型
 
@@ -257,10 +273,11 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 | 明文 HTTP 只能看 | 并且使用单独的密码和 Cookie，在 HTTPS 通道上什么也打不开 |
 | 拒绝“全权限”目标 | 终端、浏览器、访达、IDE、智能体应用、Chromium 系应用需要 `--i-understand-full-access` |
 | 右键、剪贴板组合键、点击时按住 Command/Option | 关闭 |
+| 文件上传、剪贴板回传 | 关闭；打开后各算一个风险选项（写日志，启动时和 `doctor` 都会列出） |
 | 组合键 | 默认拒绝；只放行一小组编辑类组合键；系统快捷键在一份任何选项都打不开的名单上 |
 | 文件对话框、全屏覆盖层、未分类窗口 | 不接受鼠标，只放行 Esc；覆盖层在画面里打成黑块 |
 | 接管真实光标 | 关闭 |
-| 日志 | 不记录密码、Cookie、输入的文字、键码、坐标和窗口标题 |
+| 日志 | 不记录密码、Cookie、输入的文字、键码、坐标和窗口标题；也不记录剪贴板和文件内容、文件名、上传编号和下载令牌 |
 
 ### 它不保护什么
 
@@ -289,6 +306,9 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 | `--allow-pointer-mods` | 点击和滚轮带 Command、Option：Command+点击会在别的应用里打开链接，Option+点击的含义因应用而异 |
 | `--allow-paste` | Cmd+V：远端用户能粘贴出、也就能读到你 Mac 剪贴板里的内容 |
 | `--allow-copy` | Cmd+C 和 Cmd+X：远端用户会覆盖你 Mac 的剪贴板，你下一次粘贴可能贴出对方选的内容 |
+| `--allow-clipboard-out` | 远端输入之后 3 秒内、且没人动 Mac 自己的键盘鼠标时，Mac 剪贴板收到的内容会发给远端用户：文字、一张图或文件（应用能复制成文件、Keyhole 读得到、又不在它自己的状态目录和隐藏目录里的任何普通文件；Keyhole 用的是它自己的权限，不是应用的）。密码管理器标成隐藏或临时的内容从不读取；同一时间窗里别的程序写进剪贴板的东西也会被发出去。受保护文件夹里的文件可能让 macOS 为 Keyhole 弹出询问。目标是文件管理器时不要开 |
+| `--allow-upload` | 远端用户能把文件和图片存到你的 Mac 上（私有目录、有配额、最多留 24 小时、带隔离属性）并粘贴进应用；每次粘贴时你的剪贴板会被替换约 2 秒，这期间你在 Mac 上按 Cmd+V 会贴出对方的文件 |
+| `--transfer-max-mb <n>`、`--transfer-quota-mb <n>` | 单个文件的上限（默认 100 MiB，最多 900）和存放上传文件的磁盘空间（默认 1024 MiB）；两个传输开关都没开时会被拒绝 |
 | `--allow-chord <组合键>` | 多放行一个组合键，它在应用里做什么就是什么 |
 | `--allow-takeover` | Mac 空闲时，远端用户可以移动真实光标并把应用切到前台；约束只是尽力而为（见上） |
 | `--unsafe-takeover-hid-keys` | 接管模式下按键走系统级事件通道：打字途中焦点一变，按键就落到别的应用里 |
@@ -305,13 +325,14 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 | 视频 | 安全上下文下用 H.264（VideoToolbox 低延迟）送到 WebCodecs，其他情况发 JPEG 帧；画面有变化才发帧 |
 | 窗口 | 该应用在当前“空间”、单块显示器上可见的窗口，包括它的弹出窗口和面板 |
 | 输入（已实现，未验证） | 左键单击、双击、滚轮、按键、白名单内的组合键、Unicode 与输入法文字；右键和剪贴板组合键需各自的选项 |
+| 传输（默认关闭） | 文件和图片从浏览器传进应用（粘贴或拖放，一次最多 16 个，默认每个 100 MiB，粘贴的图片最多 32 MiB）；应用复制的文字、图片或文件回到浏览器。一次一批，不支持文件夹，不支持断点续传 |
 | 角色 | 一个控制者，另外最多 3 个只看的连接；`--view-only` 让服务完全不接受输入 |
-| 0.1 没有 | 音频、文件传输、拖放、剪贴板同步、光标形状、悬停、多显示器、其他“空间”、原生全屏、触摸输入、多行文字、进程内 TLS |
+| 0.1 没有 | 音频、从画面里往外拖、持续的剪贴板同步、光标形状、悬停、多显示器、其他“空间”、原生全屏、触摸输入、多行文字、进程内 TLS |
 | 已知的应用限制（来自设计所参考的资料，未实测） | Chromium 系应用的网页内容上没有右键，也不能拖拽；Qt 应用（微信 4 属于此类）可能完全不接受后台输入 |
 
 | 浏览器 | 状态 |
 |---|---|
-| Chrome（无头，macOS 上） | 已测：两种编码、输入采集、登录 |
+| Chrome（无头，macOS 上） | 已测：两种编码、输入采集、登录、文件传输（剪贴板接口用替身） |
 | Windows 或 Linux 上的 Chrome、Edge | 预期可用，没跑过 |
 | Firefox | 没跑过；客户端里它的事件顺序只有单元测试 |
 | Safari | 没跑过 |
@@ -321,7 +342,7 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 
 最先要做的，是在有人依赖输入之前：在有授权的 Mac 上跑第 3 层测试、做锁屏检查、把安装路径完整走一遍。
 然后补齐 0.1 设计里缺的部分（状态栏图标、防休眠、第二套输入通道、剪贴板兜底），扩大浏览器和代理的测试范围，
-再往后是音频、文件传输、剪贴板同步、多显示器。按顺序和理由排列的版本见 [docs/roadmap.md](docs/roadmap.md)。
+再往后是音频、持续的剪贴板同步、多显示器。按顺序和理由排列的版本见 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 常见问题
 
@@ -345,7 +366,12 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 页面不在安全上下文里（用明文 HTTP 访问 `localhost` 以外的地址），或者浏览器没有 WebCodecs。在前面加上 TLS 代理即可。
 
 **能把 Mac 应用里的文字复制到这台电脑上吗？**
-不能。0.1 没有剪贴板同步；`--allow-copy` 只是让 Cmd+C 作用在 Mac 自己的剪贴板上。
+只有服务端开了 `--allow-clipboard-out` 才行：应用在你操作之后马上复制的内容（文字、图片或文件）会出现在页面上。
+没有持续的剪贴板同步；单开 `--allow-copy` 只是让 Cmd+C 作用在 Mac 自己的剪贴板上。
+
+**能把这台电脑上的文件发给 Mac 上的应用吗？**
+只有服务端开了 `--allow-upload` 才行：在页面上粘贴文件或拖到画面上，Keyhole 会把它存到 Mac 上，再用一次 Cmd+V 粘进应用。
+某个应用接不接受粘贴进来的文件，目前只在本项目的测试应用上验证过。
 
 **只有一个密码够吗？**
 它是唯一的凭据，所以要设长一点（`set-password --generate`），保持默认绑定；如果主机名是公开的，
@@ -370,6 +396,7 @@ keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example
 | [docs/threat-model.md](docs/threat-model.md)、[SECURITY.md](SECURITY.md) | 谁能做什么；如何报告漏洞 |
 | [docs/permissions.md](docs/permissions.md) | macOS 权限、签名、LaunchAgent |
 | [docs/keys.md](docs/keys.md) | 按键、组合键以及 Windows/Linux 键位对照 |
+| [docs/transfer.md](docs/transfer.md) | 文件与剪贴板传输（`--allow-upload`、`--allow-clipboard-out`） |
 | [docs/caddy.md](docs/caddy.md) | 反向代理 |
 | [docs/testing.md](docs/testing.md) | 各层测试，以及每层允许碰什么 |
 | [docs/roadmap.md](docs/roadmap.md) | 接下来做什么 |

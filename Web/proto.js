@@ -88,7 +88,16 @@ export const Limits = Object.freeze({
   fpsMax: 60,
   kbpsMin: 200,
   kbpsMax: 20000,
+  pasteIds: 16, // uploads per `paste` message (docs/transfer.md T4.4)
+  clipFiles: 16, // files per `clip` offer
 });
+
+// Transfer identifiers (docs/transfer.md T4.1): an upload id is 16 random bytes and a download
+// token 32, both base64url without padding.
+const UPLOAD_ID = /^[A-Za-z0-9_-]{22}$/;
+const CLIP_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+export const isUploadId = (v) => typeof v === 'string' && UPLOAD_ID.test(v);
+export const isClipToken = (v) => typeof v === 'string' && CLIP_TOKEN.test(v);
 
 export const CloseCode = Object.freeze({
   SESSION_ENDED: 4001, // expired, revoked or password changed
@@ -267,6 +276,13 @@ export const msg = Object.freeze({
     if (a !== 'take' && a !== 'release') throw new ProtoError('bad_field', 'a');
     return { t: 'ctl', a };
   },
+  // Asks the server to paste uploads into the target (docs/transfer.md T4.2). `n` is echoed.
+  paste({ n, ids }) {
+    u32(n, 'n');
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > Limits.pasteIds) throw new ProtoError('bad_field', 'ids');
+    if (!ids.every(isUploadId) || new Set(ids).size !== ids.length) throw new ProtoError('bad_field', 'ids');
+    return { t: 'paste', n, ids: [...ids] };
+  },
 });
 
 export function encode(m) {
@@ -298,6 +314,15 @@ const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const isStr = (v) => typeof v === 'string';
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
+const isSize = (v) => isNum(v) && v >= 0;
+const isClipFile = (f) => isObj(f) && isStr(f.name) && isSize(f.size) && isClipToken(f.tok);
+// docs/transfer.md T4.3: the members a `clip` offer needs, by kind.
+const CLIP_KINDS = {
+  text: (m) => isStr(m.s),
+  image: (m) => isSize(m.size) && isClipToken(m.tok),
+  files: (m) => Array.isArray(m.files) && m.files.length >= 1 && m.files.length <= Limits.clipFiles && m.files.every(isClipFile),
+};
+
 const SERVER_CHECKS = {
   hello: (m) => isNum(m.v),
   config: (m) =>
@@ -310,6 +335,8 @@ const SERVER_CHECKS = {
   attention: () => true,
   bye: (m) => isStr(m.why),
   err: (m) => isStr(m.code),
+  paste: (m) => isNum(m.n) && typeof m.ok === 'boolean',
+  clip: (m) => isNum(m.id) && isStr(m.kind) && Object.hasOwn(CLIP_KINDS, m.kind) && CLIP_KINDS[m.kind](m),
 };
 
 // Returns the message object when it is a well-formed version-1 server message, else null.

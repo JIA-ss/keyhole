@@ -6,8 +6,10 @@
 // written, and by default the server streams its built-in test pattern: no screen is captured and
 // no input is delivered anywhere. (The capture tests pass `testPattern: false` and a fixture pid.)
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, copyFileSync, chmodSync } from 'node:fs';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -201,6 +203,81 @@ export async function advanceClock(server, seconds, between = async () => {}) {
     left -= step;
     await between();
   }
+}
+
+// ---- transfer (docs/transfer.md) -------------------------------------------------------------
+
+// A pasteboard name of this run's own for `--test-pasteboard` (and the fixture's `--pasteboard`).
+// No test reads or writes the general pasteboard; the server releases the named one when it stops.
+export function testPasteboardName() {
+  return `dev.keyhole.test.${crypto.randomBytes(8).toString('hex')}`;
+}
+
+// POST /transfer/put as the page does: the session cookie, the server's own Origin, the bytes as
+// the body. Resolves with the response of `http` plus `json` (the parsed body, or null) and `id`.
+export async function upload(server, cookie, { kind = 'file', name = 'upload.bin', body = 'x', query = null, headers = {}, origin = server.origin, ms = 15000 } = {}) {
+  const target = query ?? `kind=${kind}${name === null ? '' : `&name=${encodeURIComponent(name)}`}`;
+  const r = await http(server, {
+    method: 'POST', path: `/transfer/put?${target}`, body, ms,
+    headers: { ...(cookie ? { Cookie: cookie } : {}), Origin: origin, 'Content-Type': 'application/octet-stream', ...headers },
+  });
+  let json = null;
+  try { json = JSON.parse(r.text); } catch { /* not JSON */ }
+  return { ...r, json, id: json && typeof json.id === 'string' ? json.id : null };
+}
+
+// GET /transfer/get/<token> with the session cookie.
+export function download(server, cookie, token, { headers = {}, method = 'GET', ms = 15000 } = {}) {
+  return http(server, { method, path: `/transfer/get/${token}`, ms, headers: { ...(cookie ? { Cookie: cookie } : {}), ...headers } });
+}
+
+// The test hooks of T10.2 (need --test-hooks; the pasteboard writes need --test-pasteboard).
+// `pasteboardState` is what the named pasteboard holds, as sizes and hashes; `pasteboardDo` writes
+// known content as a foreign application would, or sets `access` / `local-idle`; `transferState` is
+// the stored uploads and live tokens, without ids, names or tokens.
+export async function pasteboardState(server) {
+  return JSON.parse((await http(server, { path: '/api/test/pasteboard' })).text);
+}
+export async function pasteboardDo(server, query) {
+  const r = await http(server, { method: 'POST', path: `/api/test/pasteboard?${query}`, body: '' });
+  if (r.status !== 200) throw new Error(`pasteboard?${query} failed: ${r.status} ${r.text}`);
+}
+export async function transferState(server) {
+  return JSON.parse((await http(server, { path: '/api/test/transfer' })).text);
+}
+
+export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+// A valid RGB PNG of w x h pixels whose bytes depend on `seed`.
+export function makePng(w = 3, h = 2, seed = 1) {
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = (buf) => {
+    let c = 0xFFFFFFFF;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const out = Buffer.alloc(8 + body.length);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), 4 + body.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(w, 0);
+  header.writeUInt32BE(h, 4);
+  header[8] = 8; // bit depth
+  header[9] = 2; // RGB
+  const rows = Buffer.alloc(h * (1 + 3 * w));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < 3 * w; x++) rows[y * (1 + 3 * w) + 1 + x] = (seed * 37 + y * 91 + x * 17) & 0xFF;
+  }
+  return Buffer.concat([PNG_SIGNATURE, chunk('IHDR', header), chunk('IDAT', zlib.deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
 }
 
 // The 20-byte header of a binary frame (design 5.4), little endian.

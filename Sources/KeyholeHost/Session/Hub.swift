@@ -20,12 +20,37 @@ public final class Hub: FrameSourceDelegate {
     private let chords: [String]
 
     private var clients: [ConnectionID: ClientSession] = [:]
-    private var controller: ConnectionID?
+    /// The transfer feature (docs/transfer.md); `nil` when both of its options are off. Set before
+    /// `start`.
+    public var transfer: TransferCoordinator?
+    /// Counts the changes of `controller`, so that work started for one controller is never
+    /// finished for the next.
+    private var controlEpoch: UInt64 = 0
+    private var controller: ConnectionID? {
+        didSet {
+            guard controller != oldValue else { return }
+            controlEpoch &+= 1
+            transfer?.controllerChanged(controllerRef)
+        }
+    }
+
+    private var controllerRef: ControllerRef? {
+        guard let controller, let client = clients[controller] else { return nil }
+        return ControllerRef(connection: controller, session: client.session.id, logId: client.session.logId, epoch: controlEpoch)
+    }
+
+    /// `true` when the controlling connection belongs to `session` (`POST /transfer/put`).
+    public func isController(session: SessionID) -> Bool {
+        guard let controller, let client = clients[controller] else { return false }
+        return client.session.id == session && client.isActive
+    }
     private var lastDemand: FrameDemand?
     private var aggregator = AuditAggregator()
     private var lastKeyRequest: [VideoCodec: TimeInterval] = [:]
     private var shuttingDown = false
     private var sessionWasOK = true
+    /// Input could be delivered at the last look: the Mac session is `ok` and the sink is on.
+    private var transferInputWasAvailable = true
     private var lastFlowFeedback: TimeInterval = 0
     /// At most this often a JPEG client that fell behind is sent the newest picture again.
     static let staleRequestInterval: TimeInterval = 0.08
@@ -57,7 +82,10 @@ public final class Hub: FrameSourceDelegate {
         source.start(delegate: self)
         sink?.onStatusChange = { [weak self] in
             guard let self else { return }
-            self.queue.async { self.broadcastState() }
+            self.queue.async {
+                self.reviewTransferInput()
+                self.broadcastState()
+            }
         }
         // Refusals the sink decides after `submit` returned go to whoever controls now.
         sink?.onNote = { [weak self] kind, why in
@@ -68,6 +96,18 @@ public final class Hub: FrameSourceDelegate {
             }
         }
         sessionWasOK = source.status.session == .ok
+        transferInputWasAvailable = transferInputAvailable
+        // Offers and their notes go to the connection that controlled when the clipboard changed,
+        // and only while it still does.
+        transfer?.sendToController = { [weak self] ref, message in
+            guard let self, self.controllerRef == ref, let client = self.clients[ref.connection], client.isActive else { return false }
+            client.send(message)
+            return true
+        }
+        transfer?.noteToController = { [weak self] ref, why in
+            guard let self, self.controllerRef == ref, let client = self.clients[ref.connection], client.isActive else { return }
+            self.note(client, kind: .clip, why: why, now: self.clock.monotonic())
+        }
     }
 
     // MARK: Facts for the router
@@ -189,6 +229,7 @@ public final class Hub: FrameSourceDelegate {
     /// Ends every WebSocket that belongs to one of `sessions`: `bye`, then close 4001.
     public func endSessions(_ sessions: Set<SessionID>, why: ByeReason) {
         guard !sessions.isEmpty else { return }
+        transfer?.sessionsEnded(sessions)
         for client in Array(clients.values) where sessions.contains(client.session.id) {
             client.send(.bye(why))
             close(client, code: WSCloseCode.sessionEnded, reason: why.rawValue)
@@ -203,6 +244,7 @@ public final class Hub: FrameSourceDelegate {
             close(client, code: WSCloseCode.shutdown, reason: ByeReason.shutdown.rawValue)
         }
         sink?.flush(.shutdown)
+        transfer?.shutdown()
         source.stop()
         for event in aggregator.flush(now: clock.monotonic(), force: true) { audit.record(event) }
     }
@@ -235,6 +277,7 @@ public final class Hub: FrameSourceDelegate {
             }
         }
         for event in aggregator.flush(now: now) { audit.record(event) }
+        transfer?.tick(now: now)
         stepRateAdaptation(now: now)
     }
 
@@ -297,7 +340,12 @@ public final class Hub: FrameSourceDelegate {
             close(client, code: WSCloseCode.policyViolation, reason: "message rate")
             return
         case .drop(let notify):
-            if notify { note(client, kind: Hub.noteKind(of: message), why: .rate, now: now) }
+            if case .paste(let n, _) = message, client.hello != nil {
+                // A `paste` is always answered, also when the message lane refuses it.
+                answerPaste(n, .rate, to: client, now: now)
+            } else if notify {
+                note(client, kind: Hub.noteKind(of: message), why: .rate, now: now)
+            }
             return
         case .accept:
             break
@@ -351,6 +399,8 @@ public final class Hub: FrameSourceDelegate {
             handleAct(action, from: client, now: now)
         case .ctl(let action):
             handleControl(action, from: client, now: now)
+        case .paste(let n, let ids):
+            handlePaste(n: n, ids: ids, from: client, now: now)
         }
     }
 
@@ -460,10 +510,13 @@ public final class Hub: FrameSourceDelegate {
             drag: refused == nil && (sinkStatus?.drag ?? false),
             pointerMods: refused == nil && config.allowPointerMods,
             paste: refused == nil && config.allowPaste,
-            copy: refused == nil && config.allowCopy)
+            copy: refused == nil && config.allowCopy,
+            clipOut: refused == nil && config.allowClipboardOut && transfer != nil,
+            upload: refused == nil && config.allowUpload && transfer != nil)
         client.send(.hello(ServerMessage.Hello(
             role: role, target: target, conn: client.requestClass.connectionKind, caps: caps,
-            limits: ServerMessage.Limits(maxFps: config.maxFps, maxKbps: config.maxKbps, maxScale: config.maxScale),
+            limits: ServerMessage.Limits(maxFps: config.maxFps, maxKbps: config.maxKbps, maxScale: config.maxScale,
+                                         maxTransfer: config.transferMaxBytes),
             chords: refused == nil ? chords : [])))
         audit.record(.wsOpen(logId: client.session.logId, role: role, codec: client.codec))
         log.debug("ws hello", ["role": role, "codec": client.codec, "class": client.requestClass, "clients": clients.count])
@@ -571,6 +624,61 @@ public final class Hub: FrameSourceDelegate {
             // Three queue overflows in 10 s: the connection is closed (design 6.6).
             if why == .inputOverflow, !client.overflows.allow(now: now) {
                 close(client, code: WSCloseCode.policyViolation, reason: "input overflow")
+            }
+        }
+    }
+
+    /// The one answer to a client `paste`. Refusals are counted for the audit log under the note
+    /// kind `paste`, which is never sent as a note.
+    private func answerPaste(_ n: UInt32, _ why: NoteReason?, to client: ClientSession, now: TimeInterval) {
+        if let why { aggregator.addBlocked(kind: .paste, why: why, now: now) }
+        client.send(.paste(n: n, ok: why == nil, why: why?.hidingPresence(config.hidePresence)))
+    }
+
+    /// Gate A for an upload paste (docs/transfer.md T6.2), then the sink, which answers when the
+    /// job was processed.
+    private func handlePaste(n: UInt32, ids: [String], from client: ClientSession, now: TimeInterval) {
+        guard config.allowUpload, transfer != nil, let sink, inputRefused(for: client.requestClass) == nil else {
+            answerPaste(n, .viewOnly, to: client, now: now)
+            return
+        }
+        guard controller == client.id else {
+            answerPaste(n, .notController, to: client, now: now)
+            return
+        }
+        if let last = client.lastPasteAt, now - last < WireLimits.pasteMinInterval {
+            answerPaste(n, .rate, to: client, now: now)
+            return
+        }
+        client.lastPasteAt = now
+        let sourceStatus = source.status
+        guard sourceStatus.session == .ok else {
+            answerPaste(n, .locked, to: client, now: now)
+            return
+        }
+        guard sourceStatus.target == .visible else {
+            answerPaste(n, .outsideTarget, to: client, now: now)
+            return
+        }
+        switch sink.status.state {
+        case .on:
+            break
+        case .noPanelGuard:
+            answerPaste(n, .blockedWindow, to: client, now: now)
+            return
+        case .noPermission:
+            answerPaste(n, .noPermission, to: client, now: now)
+            return
+        case .paused, .viewOnly, .cleartextViewOnly:
+            answerPaste(n, .viewOnly, to: client, now: now)
+            return
+        }
+        let request = PasteRequest(session: client.session.id, logId: client.session.logId, ids: ids)
+        sink.submitPaste(request) { [weak self, weak client] why in
+            guard let self else { return }
+            self.queue.async {
+                guard let client else { return }
+                self.answerPaste(n, why, to: client, now: self.clock.monotonic())
             }
         }
     }
@@ -686,9 +794,22 @@ public final class Hub: FrameSourceDelegate {
             let ok = source.status.session == .ok
             if self.sessionWasOK && !ok { self.sink?.flush(.hostLocked) }
             self.sessionWasOK = ok
+            self.reviewTransferInput()
             self.reviewCodecs()
             self.broadcastState()
         }
+    }
+
+    private var transferInputAvailable: Bool {
+        source.status.session == .ok && sink?.status.state == .on
+    }
+
+    /// When input becomes unavailable (locked, paused on the Mac, permission gone) the clipboard
+    /// watcher disarms and the current offer dies (docs/transfer.md T5.1).
+    private func reviewTransferInput() {
+        let available = transferInputAvailable
+        if transferInputWasAvailable && !available { transfer?.inputBecameUnavailable() }
+        transferInputWasAvailable = available
     }
 
     /// Fan-out of one encoded frame (design 7.3).

@@ -43,6 +43,8 @@ public final class ClientSession {
     /// Input-queue overflows: the third within 10 s closes the connection.
     var overflows = SlidingWindowRate(limit: 2, window: 10)
     var lastUserActivityMark: TimeInterval?
+    /// The last `paste` that passed the controller check (one per second, docs/transfer.md T4.2).
+    var lastPasteAt: TimeInterval?
 
     // Video delivery.
     /// Seq of the last binary message; the first frame is 1.

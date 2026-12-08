@@ -118,6 +118,27 @@ export class Page {
     await this.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...base, ...(text ? { text, unmodifiedText: text } : {}) });
     if (up) await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
   }
+  // Sends this page's downloads to `dir` and records them in `this.downloads`
+  // ({ guid, url, suggestedFilename, state }), so that a test can wait for one and read the file.
+  async captureDownloads(dir) {
+    this.downloads = [];
+    const begin = (p) => this.downloads.push({ guid: p.guid, url: p.url, suggestedFilename: p.suggestedFilename, state: 'inProgress' });
+    const progress = (p) => {
+      const d = this.downloads.find((x) => x.guid === p.guid);
+      if (d) d.state = p.state;
+    };
+    this.on('Page.downloadWillBegin', begin);
+    this.on('Page.downloadProgress', progress);
+    await this.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
+  }
+  // The centre of the first element matching `selector`, in CSS pixels of the viewport.
+  center(selector) {
+    return this.eval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  }
+  async clickOn(selector) {
+    const { x, y } = await this.center(selector);
+    await this.click(x, y);
+  }
   async close() {
     try {
       await fetch(`http://127.0.0.1:${this.browser.port}/json/close/${this.targetId}`);

@@ -27,11 +27,14 @@ Keyhole confines input routing. It is not a sandbox.
 | Takeover race | The real cursor is used and the window check precedes the event by a few milliseconds | Off unless `--allow-takeover`; only while the Mac is idle; keys stay addressed to the target process |
 | Other apps' pixels inside the target's windows | Not detectable below a full-display overlay | Full-display overlays are blacked out |
 | Presence | Input is refused while you use the Mac, and lock and display sleep are reported | `--hide-presence` |
+| File transfer (`--allow-upload`, `--allow-clipboard-out`, both off by default) | Turned on, clipboard content and files move between the two machines. Keyhole reads a copied file with its own rights, not the target's; it cannot tell who wrote the clipboard; a remote paste replaces your clipboard for about 2 s | Only the controlling session; clipboard changes within 3 s of its input and without local input; concealed and transient content never read; path rules (no state, log or hidden folders, no Keychains folder); single-use download tokens; private upload folder with quota, 24 h retention and the quarantine attribute. Details in [docs/transfer.md](docs/transfer.md) and the threat model |
 | Private system interfaces | Background input uses undocumented SkyLight symbols, looked up at run time | Each one is optional; a missing symbol switches the capability off. A macOS update can change behaviour without notice |
 
-**Input delivery has not been run on any Mac yet** (see the status table in the README). Until
-`scripts/test-input.sh` has passed on a Mac with the grants, treat every statement about where
-events go as a design claim, not as a tested property.
+**Input delivery has been run on one Mac only: automated against the repository's test app**
+(tier 3, `scripts/test-input.sh`) **and in one short manual run against a real app** (see the
+status table in the README). On any other Mac, macOS version or
+target app, treat every statement about where events go, and where transferred files and clipboard
+content go, as a design claim until it has been checked there.
 
 ## The viewing computer and the network
 
@@ -64,7 +67,9 @@ include passwords, cookies or pictures of other people's data.
 
 In scope: reaching frames or input without a session; getting input to a window or process other
 than the target on the background path; bypassing the Host or Origin rules; bypassing the file-panel
-guard, the chord policy or a default-off option; secrets in logs; anything that lets the page run
+guard, the chord policy or a default-off option; obtaining a transferred file or clipboard content
+with another session, a used or expired token, or past the path rules of `docs/transfer.md`; secrets
+in logs; anything that lets the page run
 script from another origin.
 
 Not a vulnerability, because it is the documented design: what an authenticated user can do through

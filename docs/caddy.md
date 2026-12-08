@@ -52,6 +52,32 @@ Caddy upgrades WebSockets and sets the `X-Forwarded-*` headers without further c
 - The client address used by the sign-in limiter is the right-most `X-Forwarded-For` entry that is
   not a trusted proxy. A proxy that does not set the header makes all clients look like one.
 
+## File transfer through a proxy
+
+Only relevant with `--allow-upload` or `--allow-clipboard-out` (`docs/transfer.md`). Uploads are
+`POST /transfer/put` with a body of up to `--transfer-max-mb` (at most 900 MiB); downloads are
+`GET /transfer/get/<token>` answers of the same size. Keyhole refuses an upload from its head
+(session, controller, size, quota) before it reads a body byte, and gives a transfer
+`30 s + size / 64 KiB/s` and at most 30 s without a byte.
+
+- The proxy must accept request bodies at least as large as `--transfer-max-mb`. Caddy sets no
+  body limit unless `request_body max_size` is configured; nginx refuses bodies over 1 MiB by
+  default (`client_max_body_size`).
+- It should stream request bodies instead of collecting them first. Caddy's `reverse_proxy` does
+  unless `request_buffers` is set. nginx collects the whole body by default
+  (`proxy_request_buffering on`): an upload then reaches Keyhole only after it has been sent in full,
+  so a refusal (`413`, `429`, `507`) comes after the whole transfer, and the progress the page shows
+  is the proxy's, not Keyhole's. Set `proxy_request_buffering off` for `/transfer/put`.
+- It must not buffer downloads (the rule above). nginx spools large responses to temporary files by
+  default (`proxy_buffering`); turn it off for `/transfer/get/`.
+- Its timeouts must not end a transfer that Keyhole still allows. Caddy's `http` transport has no
+  read or write timeout by default; nginx's `proxy_read_timeout` and `proxy_send_timeout` are 60 s
+  between two reads or writes, which is longer than Keyhole's 30 s stall rule.
+
+The Caddyfile above needs no change for transfer. These statements come from the Caddy and nginx
+documentation; **no upload or download through Caddy or nginx has been run**, only through the
+in-repo test proxy (`e2e/transfer.test.mjs`).
+
 ## What was tested
 
 The proxy behaviour (forwarding headers, pooled connections idle for more than 60 s, the

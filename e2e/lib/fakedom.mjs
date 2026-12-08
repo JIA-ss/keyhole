@@ -1,5 +1,7 @@
-// A very small stand-in for the few DOM pieces Web/input.js and Web/video.js touch, so their page
-// bindings can be exercised under Node without a browser. Not a DOM implementation.
+// A very small stand-in for the few DOM pieces Web/input.js, Web/video.js and Web/transfer.js
+// touch, so their page bindings can be exercised under Node without a browser. Not a DOM
+// implementation.
+import http from 'node:http';
 
 export class FakeTarget {
   constructor() {
@@ -74,6 +76,7 @@ export class FakeWindow extends FakeTarget {
     this.frames = [];
     this.timers = [];
     this.nextId = 1;
+    this.now = 0; // the clock `advance` moves
     this.document = { activeElement: null, hidden: false };
     this.requestAnimationFrame = (cb) => {
       const id = this.nextId++;
@@ -82,7 +85,7 @@ export class FakeWindow extends FakeTarget {
     };
     this.setTimeout = (cb, ms = 0) => {
       const id = this.nextId++;
-      this.timers.push({ id, cb, ms });
+      this.timers.push({ id, cb, ms, at: this.now + ms });
       return id;
     };
     this.clearTimeout = (id) => {
@@ -96,6 +99,18 @@ export class FakeWindow extends FakeTarget {
     for (const f of q) f.cb(0);
     return q.length;
   }
+  // Moves the clock forward and runs the timers that came due, in the order of their times.
+  advance(ms) {
+    const end = this.now + ms;
+    for (;;) {
+      const due = this.timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!due) break;
+      this.timers = this.timers.filter((t) => t !== due);
+      this.now = Math.max(this.now, due.at);
+      due.cb();
+    }
+    this.now = end;
+  }
   // Runs every pending timer once, whatever its delay.
   runTimers() {
     const q = this.timers;
@@ -103,4 +118,65 @@ export class FakeWindow extends FakeTarget {
     for (const t of q) t.cb();
     return q.length;
   }
+}
+
+// An XMLHttpRequest with just what Web/transfer.js uses (open, setRequestHeader, upload.onprogress,
+// send(Blob), abort, status, responseText, onload / onerror / onabort), sending real HTTP to
+// `origin`. The body goes out in two pieces so that progress is reported more than once.
+export function fakeXHR(origin) {
+  return class FakeXHR {
+    constructor() {
+      this.upload = { onprogress: null };
+      this.headers = {};
+      this.status = 0;
+      this.responseText = '';
+      this.onload = this.onerror = this.onabort = this.ontimeout = null;
+      this.aborted = false;
+      this.req = null;
+    }
+    open(method, url) {
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(name, value) {
+      this.headers[name] = value;
+    }
+    send(body) {
+      (async () => {
+        const bytes = Buffer.from(await body.arrayBuffer());
+        if (this.aborted) return;
+        const req = http.request(origin + this.url, { method: this.method, headers: { ...this.headers, Origin: origin, 'Content-Length': bytes.length } });
+        this.req = req;
+        req.on('response', (res) => {
+          const parts = [];
+          res.on('data', (d) => parts.push(d));
+          res.on('end', () => {
+            if (this.aborted) return;
+            this.status = res.statusCode;
+            this.responseText = Buffer.concat(parts).toString('utf8');
+            if (this.onload) this.onload();
+          });
+          res.on('error', () => {});
+        });
+        req.on('error', () => {
+          if (!this.aborted && !this.status && this.onerror) this.onerror();
+        });
+        const progress = (loaded) => {
+          if (!this.aborted && this.upload.onprogress) this.upload.onprogress({ lengthComputable: true, loaded, total: bytes.length });
+        };
+        const half = Math.floor(bytes.length / 2);
+        req.write(bytes.subarray(0, half), () => {
+          progress(half);
+          if (this.aborted) return;
+          req.end(bytes.subarray(half), () => progress(bytes.length));
+        });
+      })();
+    }
+    abort() {
+      if (this.aborted) return;
+      this.aborted = true;
+      if (this.req) this.req.destroy();
+      queueMicrotask(() => this.onabort && this.onabort());
+    }
+  };
 }

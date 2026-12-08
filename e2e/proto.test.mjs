@@ -5,11 +5,13 @@
 // rules, security headers) need a running `keyhole serve` and are added next to these.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   HEADER_SIZE, FrameType, FrameFlag, Mods, Limits, CloseCode, PROTOCOL_VERSION, ProtoError,
   decodeFrame, encodeFrame, seqDiff, seqNext, msg, encode, utf8Length, splitText, singleScalarLower,
-  parseServerMessage, base64ToBytes, ClockSync,
+  parseServerMessage, base64ToBytes, ClockSync, isUploadId, isClipToken,
 } from '../Web/proto.js';
+import { transferCaps } from '../Web/transfer.js';
 
 const hex = (s) => Uint8Array.from(s.replace(/[^0-9a-f]/gi, '').match(/../g).map((b) => parseInt(b, 16)));
 
@@ -138,6 +140,115 @@ test('client messages: exact wire strings', () => {
   assert.equal(encode(msg.ctl('release')), '{"t":"ctl","a":"release"}');
 });
 
+// ---- transfer (docs/transfer.md T4.5): the vectors shared with Tests/KeyholeCoreTests -------
+
+const ID_A = 'A'.repeat(22);
+const ID_B = 'B'.repeat(22);
+const TOK_A = 'A'.repeat(43);
+const TOK_B = 'B'.repeat(43);
+
+test('transfer: client paste vectors, exact wire strings', () => {
+  assert.equal(encode(msg.paste({ n: 7, ids: [ID_A] })), '{"t":"paste","n":7,"ids":["AAAAAAAAAAAAAAAAAAAAAA"]}');
+  assert.equal(encode(msg.paste({ n: 4294967295, ids: [ID_A, ID_B] })),
+    '{"t":"paste","n":4294967295,"ids":["AAAAAAAAAAAAAAAAAAAAAA","BBBBBBBBBBBBBBBBBBBBBB"]}');
+  // the builder copies the list
+  const ids = [ID_A];
+  const m = msg.paste({ n: 0, ids });
+  ids.push(ID_B);
+  assert.deepEqual(m, { t: 'paste', n: 0, ids: [ID_A] });
+});
+
+test('transfer: paste range checks (no ids, more than 16, malformed or repeated id, n out of range)', () => {
+  const sixteen = Array.from({ length: 16 }, (_, i) => String.fromCharCode(97 + i).repeat(22));
+  assert.equal(msg.paste({ n: 1, ids: sixteen }).ids.length, 16);
+  assert.equal(Limits.pasteIds, 16);
+  for (const bad of [
+    { n: 1, ids: [] }, { n: 1 }, { n: 1, ids: ID_A }, { n: 1, ids: [...sixteen, ID_A] }, { n: 1, ids: [ID_A, ID_A] },
+    { n: 1, ids: ['A'.repeat(21)] }, { n: 1, ids: ['A'.repeat(23)] }, { n: 1, ids: [`${'A'.repeat(21)}+`] }, { n: 1, ids: [`${'A'.repeat(21)}=`] },
+    { n: 1, ids: [`${'A'.repeat(21)}/`] }, { n: 1, ids: [7] }, { n: 1, ids: [null] },
+    { n: -1, ids: [ID_A] }, { n: 4294967296, ids: [ID_A] }, { n: 1.5, ids: [ID_A] }, { n: '1', ids: [ID_A] }, { n: NaN, ids: [ID_A] }, { ids: [ID_A] },
+  ]) {
+    assert.throws(() => msg.paste(bad), ProtoError, JSON.stringify(bad));
+  }
+  assert.equal(isUploadId('abcdefghijklmnopqrst-_'), true);
+  assert.equal(isUploadId(TOK_A), false);
+  assert.equal(isClipToken(TOK_A), true);
+  assert.equal(isClipToken(`${'A'.repeat(42)}_`), true);
+  assert.equal(isClipToken(`${'A'.repeat(42)}.`), false);
+  assert.equal(isClipToken(ID_A), false);
+  assert.equal(isClipToken(undefined), false);
+});
+
+test('transfer: server vectors parse to the documented values', () => {
+  assert.deepEqual(parseServerMessage('{"t":"paste","n":7,"ok":true}'), { t: 'paste', n: 7, ok: true });
+  assert.deepEqual(parseServerMessage('{"t":"paste","n":7,"ok":false,"why":"bad_upload"}'), { t: 'paste', n: 7, ok: false, why: 'bad_upload' });
+  assert.deepEqual(parseServerMessage('{"t":"clip","id":3,"kind":"text","s":"a \\u003cb\\u003e \\u0026 c\\nd"}'),
+    { t: 'clip', id: 3, kind: 'text', s: 'a <b> & c\nd' });
+  assert.deepEqual(parseServerMessage(`{"t":"clip","id":4,"kind":"image","size":68,"tok":"${TOK_A}"}`),
+    { t: 'clip', id: 4, kind: 'image', size: 68, tok: TOK_A });
+  assert.deepEqual(
+    parseServerMessage(`{"t":"clip","id":5,"kind":"files","files":[{"name":"a b.txt","size":12,"tok":"${TOK_A}"},{"name":"报告.pdf","size":3,"tok":"${TOK_B}"}],"skipped":1}`),
+    { t: 'clip', id: 5, kind: 'files', files: [{ name: 'a b.txt', size: 12, tok: TOK_A }, { name: '报告.pdf', size: 3, tok: TOK_B }], skipped: 1 });
+  assert.deepEqual(parseServerMessage('{"t":"note","kind":"clip","why":"clip_concealed","n":1}'), { t: 'note', kind: 'clip', why: 'clip_concealed', n: 1 });
+  // the literal token of the vector is 43 characters
+  assert.equal('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', TOK_A);
+});
+
+// The block of T4.5 in docs/transfer.md is the artifact both codecs share; the Swift side reads the
+// same block (TransferWireTests.testTheVectorsAreTheSpecificationsBlock).
+test('transfer: the vectors are the specification\'s block, both ways', () => {
+  const spec = readFileSync(new URL('../docs/transfer.md', import.meta.url), 'utf8');
+  const block = spec.slice(spec.indexOf('### T4.5 Wire vectors')).split('\n').slice(0, 20);
+  const client = block.filter((l) => l.startsWith('C->S  ')).map((l) => l.slice(6));
+  const server = block.filter((l) => l.startsWith('S->C  ')).map((l) => l.slice(6));
+  assert.equal(client.length, 2);
+  assert.equal(server.length, 6);
+  for (const line of client) {
+    const { n, ids } = JSON.parse(line);
+    assert.equal(encode(msg.paste({ n, ids })), line, 'the client produces the vector exactly');
+  }
+  for (const line of server) {
+    const parsed = parseServerMessage(line);
+    assert.ok(parsed, `the client accepts ${line}`);
+    assert.deepEqual(parsed, JSON.parse(line));
+  }
+});
+
+test('transfer: the hello vector, and a hello without the new members', () => {
+  const hello = parseServerMessage('{"t":"hello","v":1,"server":"0.1.0","role":"control","target":{"name":"Fixture","bundle":"dev.keyhole.fixture"},"conn":"loopback",' +
+    '"caps":{"input":true,"rightClick":false,"hover":false,"takeover":false,"drag":true,"pointerMods":false,"paste":false,"copy":false,"clipOut":false,"upload":false},"limits":{"maxText":4096,"maxFps":30,"maxKbps":12000,"maxScale":2,"maxTransfer":104857600},"chords":["cmd+a"]}');
+  assert.deepEqual(hello.caps, { input: true, rightClick: false, hover: false, takeover: false, drag: true, pointerMods: false, paste: false, copy: false, clipOut: false, upload: false });
+  assert.deepEqual(hello.limits, { maxText: 4096, maxFps: 30, maxKbps: 12000, maxScale: 2, maxTransfer: 104857600 });
+  assert.deepEqual(transferCaps(hello), { clipOut: false, upload: false, maxTransfer: 104857600 });
+  const old = parseServerMessage('{"t":"hello","v":1,"caps":{"input":true},"limits":{"maxText":4096}}');
+  assert.deepEqual(transferCaps(old), { clipOut: false, upload: false, maxTransfer: 0 });
+});
+
+test('transfer: malformed paste and clip messages are dropped', () => {
+  const file = `{"name":"a","size":1,"tok":"${TOK_A}"}`;
+  for (const s of [
+    '{"t":"paste","n":7}', '{"t":"paste","ok":true}', '{"t":"paste","n":"7","ok":true}', '{"t":"paste","n":7,"ok":1}', '{"t":"paste","n":7,"ok":"true"}',
+    '{"t":"clip","kind":"text","s":"x"}', '{"t":"clip","id":"3","kind":"text","s":"x"}',
+    '{"t":"clip","id":3,"s":"x"}', '{"t":"clip","id":3,"kind":"html","s":"x"}', '{"t":"clip","id":3,"kind":"toString","s":"x"}',
+    '{"t":"clip","id":3,"kind":"text"}', '{"t":"clip","id":3,"kind":"text","s":5}',
+    `{"t":"clip","id":4,"kind":"image","tok":"${TOK_A}"}`, `{"t":"clip","id":4,"kind":"image","size":-1,"tok":"${TOK_A}"}`,
+    `{"t":"clip","id":4,"kind":"image","size":"68","tok":"${TOK_A}"}`, '{"t":"clip","id":4,"kind":"image","size":68}',
+    `{"t":"clip","id":4,"kind":"image","size":68,"tok":"${TOK_A}A"}`, `{"t":"clip","id":4,"kind":"image","size":68,"tok":"${'A'.repeat(42)}/"}`,
+    `{"t":"clip","id":4,"kind":"image","size":68,"tok":"../../api/status?${'A'.repeat(26)}"}`,
+    '{"t":"clip","id":5,"kind":"files"}', '{"t":"clip","id":5,"kind":"files","files":[]}', '{"t":"clip","id":5,"kind":"files","files":{}}',
+    `{"t":"clip","id":5,"kind":"files","files":[${Array(17).fill(file).join(',')}]}`,
+    `{"t":"clip","id":5,"kind":"files","files":[${file},null]}`, `{"t":"clip","id":5,"kind":"files","files":[${file},"x"]}`,
+    `{"t":"clip","id":5,"kind":"files","files":[{"size":1,"tok":"${TOK_A}"}]}`, `{"t":"clip","id":5,"kind":"files","files":[{"name":1,"size":1,"tok":"${TOK_A}"}]}`,
+    `{"t":"clip","id":5,"kind":"files","files":[{"name":"a","size":-1,"tok":"${TOK_A}"}]}`, '{"t":"clip","id":5,"kind":"files","files":[{"name":"a","size":1,"tok":"short"}]}',
+  ]) {
+    assert.equal(parseServerMessage(s), null, s);
+  }
+  assert.ok(parseServerMessage(`{"t":"clip","id":5,"kind":"files","files":[${Array(16).fill(file).join(',')}]}`), '16 files, no skipped');
+  assert.ok(parseServerMessage('{"t":"clip","id":3,"kind":"text","s":""}'));
+  // unknown note kinds and reasons are accepted as before
+  assert.ok(parseServerMessage('{"t":"note","kind":"clip","why":"some_future_reason","n":2}'));
+});
+
 test('client messages: mods carry only Shift/Control/Option/Command', () => {
   assert.deepEqual([Mods.SHIFT, Mods.CONTROL, Mods.OPTION, Mods.COMMAND], [1, 2, 4, 8]);
   assert.equal(msg.k({ vk: 0, down: true, mods: 0xff }).mods, 15); // bits 16 (CapsLock) and 32 (Fn) never travel
@@ -228,7 +339,7 @@ test('singleScalarLower: what may travel as ch', () => {
 
 test('server messages: every type of 5.5 parses', () => {
   const samples = [
-    '{"t":"hello","v":1,"server":"0.1.0","role":"control","target":{"name":"Fixture","bundle":"dev.keyhole.fixture"},"conn":"loopback","caps":{"input":true,"rightClick":false,"hover":false,"takeover":false,"drag":true,"pointerMods":false,"paste":false,"copy":false},"limits":{"maxText":4096,"maxFps":30,"maxKbps":12000,"maxScale":2},"chords":["cmd+a"]}',
+    '{"t":"hello","v":1,"server":"0.1.0","role":"control","target":{"name":"Fixture","bundle":"dev.keyhole.fixture"},"conn":"loopback","caps":{"input":true,"rightClick":false,"hover":false,"takeover":false,"drag":true,"pointerMods":false,"paste":false,"copy":false,"clipOut":false,"upload":false},"limits":{"maxText":4096,"maxFps":30,"maxKbps":12000,"maxScale":2,"maxTransfer":104857600},"chords":["cmd+a"]}',
     '{"t":"config","epoch":1,"codec":"avc1.640028","w":1280,"h":720,"desc":"AWQAKP/hAAA="}',
     '{"t":"config","epoch":2,"codec":"jpeg","w":640,"h":480}',
     '{"t":"geom","g":1,"w":640,"h":400,"k":2,"ox":0,"oy":0}',
@@ -239,6 +350,9 @@ test('server messages: every type of 5.5 parses', () => {
     '{"t":"note","kind":"control","why":"control_taken","n":1,"by":"s3"}',
     '{"t":"bye","why":"expired"}',
     '{"t":"err","code":"bad_msg","msg":"range"}',
+    '{"t":"paste","n":7,"ok":true}',
+    '{"t":"clip","id":3,"kind":"text","s":"x"}',
+    '{"t":"note","kind":"clip","why":"clip_concealed","n":1}',
   ];
   for (const s of samples) {
     const m = parseServerMessage(s);

@@ -4,6 +4,7 @@
 import { msg, Mods, Limits, splitText } from './proto.js';
 import { isModifier, isNeverSent } from './keymap.js';
 import { translateKey, pointerMods } from './winkeys.js';
+import { classifyPaste } from './transfer.js';
 
 // ---- coordinates (6.5) -------------------------------------------------------------------
 
@@ -225,7 +226,8 @@ const MOVE_BACKLOG_BYTES = 65536;
 
 export class InputController {
   // opts: canvas, ime (textarea), surface (positioned ancestor of both), send(messageObject),
-  //       bufferedAmount(), getGeomId(), isMac, onHint(name), win
+  //       bufferedAmount(), getGeomId(), isMac, onHint(name), win,
+  //       onFiles(files, 'paste') -> boolean: pasted files; false when this server takes no uploads
   constructor(opts) {
     this.canvas = opts.canvas;
     this.ime = opts.ime;
@@ -235,6 +237,7 @@ export class InputController {
     this.getGeomId = opts.getGeomId;
     this.isMac = !!opts.isMac;
     this.onHint = opts.onHint || (() => {});
+    this.onFiles = opts.onFiles || (() => false);
     this.win = opts.win || globalThis;
 
     this.enabled = false;
@@ -609,13 +612,17 @@ export class InputController {
     this.ime.value = '';
     if (v) this.sendText(v);
   }
-  // The browser's own paste: this PC's clipboard travels as a `text` message.
+  // The browser's own paste: this PC's clipboard travels as a `text` message, and files or a
+  // picture on it as an upload (docs/transfer.md T6.1).
   onPaste(ev) {
     const data = ev.clipboardData;
     if (!data) return; // the pasted text will arrive through `input`
     ev.preventDefault();
     this.humanTouched(ev);
     const s = data.getData('text/plain');
+    const files = data.files ? Array.from(data.files) : [];
+    // With uploads off, onFiles shows a hint and text that came along keeps its path.
+    if (files.length && classifyPaste({ text: s, files }) === 'upload' && this.onFiles(files, 'paste')) return;
     if (s) this.sendText(s);
   }
 }

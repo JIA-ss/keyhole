@@ -174,7 +174,7 @@ test('the LaunchAgent template: a log file for start failures, and no restart af
 test('the documents the design lists exist, and the README carries the statements it must', () => {
   const listed = ['README.md', 'SECURITY.md', 'LICENSE', 'docs/design.md', 'docs/deviations.md', 'docs/protocol.md',
     'docs/threat-model.md', 'docs/permissions.md', 'docs/testing.md', 'docs/caddy.md', 'docs/keys.md',
-    'docs/roadmap.md', 'packaging/Caddyfile.example', 'README.zh-CN.md'];
+    'docs/roadmap.md', 'packaging/Caddyfile.example', 'README.zh-CN.md', 'docs/transfer.md'];
   for (const file of listed) assert.ok(existsSync(path.join(repoRoot, file)), `${file} exists`);
 
   // Every relative link of the README and of SECURITY.md leads to a file.

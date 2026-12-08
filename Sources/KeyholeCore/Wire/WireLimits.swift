@@ -132,6 +132,81 @@ public enum WireLimits {
     /// Ring of send timestamps used for the ack-delay estimate.
     public static let ackDelayRing = 256
 
+    // MARK: Transfer (docs/transfer.md T4.4)
+
+    /// `--transfer-max-mb`: default and range, MiB. The upper bound keeps `Content-Length` within
+    /// the 9 digits the HTTP parser accepts.
+    public static let transferMaxMBDefault = 100
+    public static let transferMaxMBRange = 1...900
+    /// `--transfer-quota-mb`: default and upper bound, MiB.
+    public static let transferQuotaMBDefault = 1024
+    public static let transferQuotaMBMax = 102_400
+    /// Free space that must remain on the volume beyond an upload's size, bytes.
+    public static let transferFreeSpaceReserve = 1 << 30
+    /// Uploads in progress per session and in total.
+    public static let maxUploadsPerSession = 2
+    public static let maxUploadsTotal = 4
+    /// Downloads in progress.
+    public static let maxDownloads = 2
+    /// Bytes moved per step of an upload or download.
+    public static let transferChunk = 65536
+    /// A transfer must end within `transferDeadlineBase + size / transferChunk` seconds and may not
+    /// stall for longer than `transferStallDeadline`.
+    public static let transferDeadlineBase: TimeInterval = 30
+    public static let transferStallDeadline: TimeInterval = 30
+    /// An upload in progress refreshes its session's idle timer at most this often.
+    public static let uploadActivityInterval: TimeInterval = 30
+    /// Bytes read and discarded after an error answer to a request with a body, and for how long.
+    public static let rejectedBodyDrainBytes = 1 << 20
+    public static let rejectedBodyDrainTime: TimeInterval = 1
+    /// Upload name, decoded UTF-8 bytes.
+    public static let maxUploadNameBytes = 255
+    /// Largest image upload and largest offered image, bytes.
+    public static let maxTransferImageBytes = 33_554_432
+    /// Largest decoded bitmap (width x height x 4 x bytes per component) Keyhole converts itself
+    /// between PNG and TIFF. The size of the compressed file says nothing about it.
+    public static let maxImageConvertBytes = 33_554_432
+    /// Largest decoded bitmap of a pasted image. Between `maxImageConvertBytes` and this, only the
+    /// PNG is written and the system offers the TIFF form to readers (T2.3, W3 and W4).
+    public static let maxPasteImageDecodedBytes = 268_435_456
+    /// `paste.ids`.
+    public static let maxPasteIds = 16
+    /// `paste`: at most one per this interval per connection.
+    public static let pasteMinInterval: TimeInterval = 1
+    /// Paste jobs older than this at dequeue are dropped.
+    public static let pasteJobTTL: TimeInterval = 5
+    /// How long a paste waits for the pasteboard lock.
+    public static let pasteboardTakeDeadline: TimeInterval = 2
+    /// Bounds of the saved pasteboard.
+    public static let pasteboardSaveMaxItems = 64
+    public static let pasteboardSaveMaxTypes = 64
+    public static let pasteboardSaveMaxBytes = 33_554_432
+    public static let pasteboardSaveDeadline: TimeInterval = 2
+    /// The owner's clipboard is restored this long after the last internal Cmd+V.
+    public static let pasteRestoreDelay: TimeInterval = 2
+    /// How long the clipboard is watched after delivered input.
+    public static let clipWindow: TimeInterval = 3
+    public static let clipPollInterval: TimeInterval = 0.1
+    public static let clipSettle: TimeInterval = 0.15
+    /// Local hardware input this long before the last unchanged poll makes a change implausible.
+    public static let clipLocalIdleMargin: TimeInterval = 1
+    public static let clipReadDeadline: TimeInterval = 5
+    public static let clipOpenDeadline: TimeInterval = 2
+    /// `clip.s`, UTF-8 bytes.
+    public static let maxClipTextBytes = 262_144
+    public static let maxClipFiles = 16
+    public static let clipTokenLifetime: TimeInterval = 300
+    /// Offers per connection: one per second and this many per minute.
+    public static let clipOfferMinInterval: TimeInterval = 1
+    public static let clipOffersPerMinute = 20
+    public static let maxBlockedOpens = 2
+    public static let blockedPrefixMemory: TimeInterval = 600
+    /// The access behaviour of the pasteboard is re-read at most this often.
+    public static let pasteboardAccessRefresh: TimeInterval = 10
+    public static let uploadRetention: TimeInterval = 86400
+    public static let transferPruneInterval: TimeInterval = 3600
+    public static let pastedGrace: TimeInterval = 600
+
     // MARK: Sessions (10.4)
 
     public static let maxSessions = 8

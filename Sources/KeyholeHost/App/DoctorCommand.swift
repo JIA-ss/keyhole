@@ -141,7 +141,9 @@ public enum DoctorCommand {
     public static func report(flags: ConfigLayer, environment: [String: String],
                               permissions: SystemState.Permissions = SystemState.preflightPermissions(),
                               selfResponsible: Bool? = SystemState.isSelfResponsible(),
-                              capture: CaptureFacts? = nil) -> Report {
+                              capture: CaptureFacts? = nil,
+                              pasteboardAccess: PasteboardAccessState? = nil,
+                              insideAppBundle: Bool = SystemState.runsInsideAppBundle()) -> Report {
         var report = Report()
         let directory = StateDirectory.resolve(environment: environment)
         var configFailed = false
@@ -248,6 +250,33 @@ public enum DoctorCommand {
         report.add("secure-input", .info, SecureInput.isEnabled
             ? "on (a password field has the keyboard somewhere); typed keys may not reach the target"
             : "off")
+
+        // Transfer (docs/transfer.md T9). Shown always; a problem is a warning or a failure only when
+        // a transfer option is configured.
+        let transferOn = (config?.allowClipboardOut ?? false) || (config?.allowUpload ?? false)
+        // The access behaviour is read on the main thread only; elsewhere it is not checked.
+        if let access = pasteboardAccess ?? (Thread.isMainThread ? PasteboardAccessState.readOnMainThread() : nil) {
+            var detail = access.report
+            if !access.allowsReading {
+                detail += ": clipboard-out is inactive and the previous clipboard is not restored after a remote paste; "
+                    + "allow Keyhole under Privacy & Security > Paste from Other Apps"
+            }
+            if !insideAppBundle, access != .unavailable { detail += " (measured for this process; the installed app can differ)" }
+            report.add("pasteboard-access", access.allowsReading ? .ok : (transferOn ? .warn : .info), detail)
+        } else {
+            report.add("pasteboard-access", .info, "not checked")
+        }
+        switch TransferStore.inspect(directory.transferDirectory) {
+        case .absent:
+            report.add("transfer-dir", .ok, "not created yet")
+        case .ok:
+            let stored = TransferStore.summary(root: directory.transferDirectory)
+            report.add("transfer-dir", .ok, "private; \(stored.count) uploads, \(stored.bytes) bytes")
+        case .bad:
+            report.add("transfer-dir", .fail, "not a private directory of this user (expected a directory with mode 700); "
+                + "uploads and clipboard-out stay off")
+            if transferOn { configFailed = true }
+        }
 
         if configFailed {
             report.exitCode = CLI.exitConfig

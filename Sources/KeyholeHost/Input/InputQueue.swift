@@ -10,18 +10,25 @@ public enum InputJob: Sendable, Equatable {
     /// `vk` is the key code to post (resolved under the Mac's layout); `intent` is what policy saw.
     case key(vk: UInt16, down: Bool, intent: KeyIntent, flags: EventFlags, isRepeat: Bool)
     case text(TextPlan)
+    /// An upload paste (docs/transfer.md T6.2). The request and its completion wait in the router's
+    /// ticket table under this number.
+    case paste(ticket: UInt64)
 
     public var noteKind: NoteKind {
         switch self {
         case .button, .move, .wheel: return .pointer
         case .key: return .key
         case .text: return .text
+        case .paste: return .paste
         }
     }
 
     var budgetKind: InputJobKind {
-        if case .text(let plan) = self { return .text(units: plan.units.count) }
-        return .event
+        switch self {
+        case .text(let plan): return .text(units: plan.units.count)
+        case .paste: return .paste
+        default: return .event
+        }
     }
 }
 

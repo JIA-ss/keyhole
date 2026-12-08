@@ -59,6 +59,16 @@ public protocol InputSink: AnyObject {
     func restore() -> NoteReason?
     /// `set.mode`. Returns the reason when the mode is refused.
     func setMode(_ mode: InputMode) -> NoteReason?
+    /// A `paste` message that passed gate A (docs/transfer.md T6.2). `completion` is called exactly
+    /// once, on any queue: `nil` when the uploads were on the pasteboard and both events of the
+    /// Cmd+V were delivered, the reason otherwise.
+    func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void)
+}
+
+extension InputSink {
+    public func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void) {
+        completion(.noPermission)
+    }
 }
 
 /// The sink of a build or a run without input delivery.

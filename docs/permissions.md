@@ -11,11 +11,17 @@ and why the signing key matters.
 | Screen Recording | the picture | no stream; `state.perm.capture` is false and the page says so |
 | Accessibility | classifying windows (file-panel guard) and sending input | the picture works, all input is off (`input: no_permission` or `no_panel_guard`) |
 | Event posting (`CGRequestPostEventAccess`; macOS lists the grant under Accessibility) | sending input | input is off |
+| Paste from Other Apps (macOS 15.4 and later; only with a transfer option) | reading the clipboard: `--allow-clipboard-out`, and saving the owner's clipboard before a remote paste | clipboard-out reports `clip_denied`; after a remote paste the clipboard is cleared instead of restored. `doctor` shows it as `pasteboard-access` |
 
 Which of the last two gates the background input path is not known yet (uncertainty register,
 item 8 of the design); both are requested.
 
-`keyhole serve` never shows a permission prompt. Prompts come only from `setup`:
+Keyhole reads the clipboard only while macOS reports "allow" for it, so the clipboard setting never
+raises a prompt. The one exception to "no prompt from `serve`" is `--allow-clipboard-out` for
+files: opening a copied file below a folder macOS protects (Downloads, Documents and the like) can
+show a consent prompt for Keyhole (`docs/transfer.md` T2.2).
+
+`keyhole serve` never shows a permission prompt otherwise. Prompts come only from `setup`:
 
 ```sh
 open -n -W -a ~/Applications/Keyhole.app --args setup
@@ -112,11 +118,13 @@ Started from a terminal the same failure exits with code 4.
 | `~/Library/Application Support/Keyhole/config.json` | options of `serve` (long option names without dashes) |
 | `.../auth.json`, `device.key`, `limiter.json` | password hashes (PBKDF2), the key of the device marker, the daily sign-in count; mode 0600 |
 | `.../signing/` | the signing keychain and `identity.env` (mode, identity name, certificate hash; no secret) |
+| `.../transfer/` | with `--allow-upload` or `--allow-clipboard-out` only: uploads (one private directory each, kept up to 24 h) and the spool of offered images; mode 0700 (`docs/transfer.md` T7) |
 | `~/Library/Logs/Keyhole/keyhole.log`, `audit.log` | server log and audit log, 5 MB x 3 |
 | `~/Library/Logs/Keyhole/agent.log` | what `serve` printed under launchd before its own log existed |
 
 Never logged: passwords, cookie or token values, typed text, key codes, pointer coordinates, window
-titles, frame contents, clipboard contents.
+titles, frame contents, clipboard contents, transferred file contents and names, upload ids and
+download tokens.
 
 ## Not run yet
 

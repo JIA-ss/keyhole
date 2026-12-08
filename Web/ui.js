@@ -96,6 +96,48 @@ export const STRINGS = {
     'hint.copy_off': 'Copy and cut are turned off; the Mac clipboard is not shared.',
     'hint.right_click_off': 'Right click is turned off.',
     'hint.text_truncated': 'The text was too long and was cut.',
+
+    'btn.close': 'Close',
+
+    'note.clip_concealed': 'What was copied on the Mac is marked private; it is not shared.',
+    'note.clip_denied': 'macOS does not let Keyhole read the Mac clipboard.',
+    'note.clip_too_large': 'What was copied on the Mac is too large to share.',
+    'note.clip_unreadable': 'Keyhole could not read what was copied on the Mac.',
+    'note.clip_refused': 'Those files may not be shared.',
+    'note.clip_unsupported': 'What was copied on the Mac cannot be shared.',
+    'note.clip_rate': 'Too many copies in a short time; this one was not shared.',
+    'note.bad_upload': 'The upload is no longer on the Mac. Send it again.',
+    'note.bad_image': 'The Mac could not read that image.',
+    'note.paste_busy': 'The Mac clipboard is busy. Try again.',
+
+    'clip_copied': 'Copied from the Mac.',
+    'clip_copy': 'Copy',
+    'clip_copy_image': 'Copy image',
+    'clip_save': 'Save',
+    'clip_text': 'Text was copied on the Mac.',
+    'clip_image': 'An image was copied on the Mac ({size}).',
+    'clip_files': 'Files copied on the Mac:',
+    'clip_skipped': 'Not offered: {n} more.',
+    'clip_expired': 'That copy from the Mac is no longer available.',
+    'clip_failed': 'This browser did not allow the copy. Try again.',
+    'clip_used': 'Each link works once. If no file was saved, copy it again on the Mac.',
+
+    'up_drop': 'Drop files here to send them to the Mac',
+    'up_sending': 'Sending {n} of {m} to the Mac… {p}%',
+    'up_pasting': 'Pasting on the Mac…',
+    'up_cancel': 'Cancel',
+    'up_done': 'Pasted on the Mac.',
+    'up_failed': 'Sending failed: {n} of {m} sent.',
+    'up_too_large': 'Not sent: {n} larger than {max}.',
+    'up_empty': 'Not sent: {n} empty.',
+    'up_too_many': 'Only the first {n} files are sent.',
+    'up_dir': 'Folders cannot be sent.',
+    'up_off': 'File transfer is off on this Mac.',
+    'up_not_controller': 'You are not in control; nothing was sent.',
+    'up_input_off': 'Input is off right now; nothing was sent.',
+    'up_no_answer': 'No answer from the Mac.',
+    'up_err_too_large': 'The file is larger than this Mac accepts.',
+    'up_err_quota': 'The Mac has no room for more uploads.',
   },
   'zh-CN': {
     'title': 'Keyhole',
@@ -190,6 +232,48 @@ export const STRINGS = {
     'hint.copy_off': '复制和剪切已关闭，Mac 剪贴板不会共享。',
     'hint.right_click_off': '右键点击已关闭。',
     'hint.text_truncated': '文本过长，已被截断。',
+
+    'btn.close': '关闭',
+
+    'note.clip_concealed': 'Mac 上复制的内容被标记为私密，不会共享。',
+    'note.clip_denied': 'macOS 不允许 Keyhole 读取 Mac 剪贴板。',
+    'note.clip_too_large': 'Mac 上复制的内容过大，无法共享。',
+    'note.clip_unreadable': 'Keyhole 无法读取 Mac 上复制的内容。',
+    'note.clip_refused': '这些文件不允许共享。',
+    'note.clip_unsupported': 'Mac 上复制的内容无法共享。',
+    'note.clip_rate': '短时间内复制次数过多，本次内容未共享。',
+    'note.bad_upload': '上传的文件已不在 Mac 上，请重新发送。',
+    'note.bad_image': 'Mac 无法读取该图片。',
+    'note.paste_busy': 'Mac 剪贴板正忙，请重试。',
+
+    'clip_copied': '已从 Mac 复制。',
+    'clip_copy': '复制',
+    'clip_copy_image': '复制图片',
+    'clip_save': '保存',
+    'clip_text': 'Mac 上复制了文本。',
+    'clip_image': 'Mac 上复制了一张图片（{size}）。',
+    'clip_files': 'Mac 上复制的文件：',
+    'clip_skipped': '另有 {n} 项未提供。',
+    'clip_expired': '来自 Mac 的这次复制已失效。',
+    'clip_failed': '浏览器未允许复制，请重试。',
+    'clip_used': '每个链接只能使用一次。如果文件没有保存下来，请在 Mac 上重新复制。',
+
+    'up_drop': '将文件拖放到此处以发送到 Mac',
+    'up_sending': '正在发送到 Mac：第 {n} 个，共 {m} 个… {p}%',
+    'up_pasting': '正在 Mac 上粘贴…',
+    'up_cancel': '取消',
+    'up_done': '已在 Mac 上粘贴。',
+    'up_failed': '发送失败：已发送 {n} 个，共 {m} 个。',
+    'up_too_large': '未发送：{n} 个文件超过 {max}。',
+    'up_empty': '未发送：{n} 个空文件。',
+    'up_too_many': '只发送前 {n} 个文件。',
+    'up_dir': '无法发送文件夹。',
+    'up_off': '这台 Mac 未开启文件传输。',
+    'up_not_controller': '你当前没有控制权，未发送任何内容。',
+    'up_input_off': '输入当前已关闭，未发送任何内容。',
+    'up_no_answer': 'Mac 没有应答。',
+    'up_err_too_large': '文件超过了这台 Mac 接受的大小。',
+    'up_err_quota': 'Mac 上已没有空间存放更多上传文件。',
   },
 };
 
@@ -287,6 +371,7 @@ export class UI {
     this.$ = (id) => doc.getElementById(id);
     this.banners = new Map(); // id -> element
     this.toasts = new Map(); // text -> { el, timer }
+    this.cards = new Map(); // slot -> element
     this.handlers = {};
     this.localize();
   }
@@ -429,8 +514,173 @@ export class UI {
     this.toasts.delete(text);
   }
 
-  // A server `note`: why the last input was not delivered.
+  // A toast that stays until it is replaced or closed, one per slot ('upload', 'clip'), for
+  // transfers (docs/transfer.md T5.5, T6.1). spec: { text, progress?: 0..1, rows?: [{ name, detail,
+  // href, download, once }], note?, usedNote?, actions?: [{ id, label, onClick } | { id, label, href,
+  // download, once }], onClose? }. A link marked `once` is a single-use download and is marked used
+  // after its click; `usedNote` is shown from then on. The page cannot tell whether the browser (or
+  // an embedding host that refuses downloads) saved the file, so the note says what to do if not.
+  // The link stays clickable: a download the server refused as busy (429, two already running)
+  // left its token valid, and the page cannot tell that case apart either.
+  // Names and texts go in through textContent and setAttribute; nothing is rendered.
+  card(slot, spec) {
+    this.dropCard(slot);
+    const d = this.doc;
+    const el = d.createElement('div');
+    el.className = 'toast card';
+    el.dataset.card = slot;
+    el.setAttribute('role', 'status');
+    if (spec.progress !== undefined) el.setAttribute('aria-live', 'off'); // not announced per percent
+
+    const head = d.createElement('div');
+    head.className = 'card-head';
+    const text = d.createElement('span');
+    text.className = 'card-text';
+    text.id = `card-text-${slot}`;
+    text.textContent = spec.text || '';
+    head.appendChild(text);
+    if (spec.onClose) {
+      const close = d.createElement('button');
+      close.type = 'button';
+      close.className = 'card-close';
+      close.textContent = '\u00d7';
+      close.setAttribute('aria-label', this.t('btn.close'));
+      close.title = this.t('btn.close');
+      close.addEventListener('click', () => {
+        spec.onClose();
+        if (this.cards.get(slot) === el) this.dropCard(slot);
+      });
+      head.appendChild(close);
+    }
+    el.appendChild(head);
+
+    let bar = null;
+    if (spec.progress !== undefined) {
+      bar = d.createElement('progress');
+      bar.className = 'card-progress';
+      bar.setAttribute('aria-labelledby', text.id); // "Sending 1 of 2…" names the bar
+      bar.max = 1;
+      bar.value = spec.progress;
+      el.appendChild(bar);
+    }
+    let usedNote = null; // created at the first use of a `once` link, placed before the actions
+    const link = (o, className) => {
+      const a = d.createElement('a');
+      a.className = className;
+      a.textContent = o.label !== undefined ? o.label : o.name;
+      a.setAttribute('href', o.href);
+      a.setAttribute('download', o.download || '');
+      if (o.once) {
+        // After the click has started the download: the token behind the link is, in all
+        // likelihood, used up.
+        a.addEventListener('click', () => setTimeout(() => {
+          a.classList.add('used');
+          if (spec.usedNote && !usedNote) {
+            usedNote = d.createElement('p');
+            usedNote.className = 'card-note card-used';
+            usedNote.textContent = spec.usedNote;
+            el.insertBefore(usedNote, actions);
+          }
+        }, 0));
+      }
+      return a;
+    };
+    if (spec.rows && spec.rows.length) {
+      const list = d.createElement('ul');
+      list.className = 'card-rows';
+      for (const row of spec.rows) {
+        const li = d.createElement('li');
+        li.appendChild(link(row, 'card-link'));
+        const detail = d.createElement('span');
+        detail.className = 'card-detail';
+        detail.textContent = row.detail || '';
+        li.appendChild(detail);
+        list.appendChild(li);
+      }
+      el.appendChild(list);
+    }
+    if (spec.note) {
+      const note = d.createElement('p');
+      note.className = 'card-note';
+      note.textContent = spec.note;
+      el.appendChild(note);
+    }
+    const actions = d.createElement('div');
+    actions.className = 'card-actions';
+    const setActions = (list) => {
+      actions.replaceChildren();
+      for (const a of list || []) {
+        let node;
+        if (a.href) {
+          node = link(a, 'card-button');
+        } else {
+          node = d.createElement('button');
+          node.type = 'button';
+          node.textContent = a.label;
+          node.addEventListener('click', () => a.onClick());
+        }
+        node.dataset.action = a.id;
+        actions.appendChild(node);
+      }
+      actions.hidden = !(list && list.length);
+    };
+    setActions(spec.actions);
+    el.appendChild(actions);
+
+    this.$('toasts').appendChild(el);
+    this.cards.set(slot, el);
+    return {
+      // Changes the text, the progress and (when given) the actions of the card in place, so that
+      // a button under the pointer is not replaced while it is being clicked.
+      update: (next) => {
+        if (next.text !== undefined) text.textContent = next.text;
+        if (next.progress !== undefined && bar) bar.value = next.progress;
+        if (next.actions !== undefined) setActions(next.actions);
+      },
+    };
+  }
+  dropCard(slot) {
+    const el = this.cards.get(slot);
+    if (!el) return;
+    el.remove();
+    this.cards.delete(slot);
+  }
+
+  // Copies text without the asynchronous clipboard API (a cleartext origin has none): a temporary
+  // off-screen field and the browser's own copy command. Must run inside a click handler.
+  copyText(s) {
+    const d = this.doc;
+    const previous = d.activeElement;
+    const field = d.createElement('textarea');
+    field.className = 'clip-scratch';
+    field.setAttribute('readonly', '');
+    field.setAttribute('aria-hidden', 'true');
+    field.value = s;
+    d.body.appendChild(field);
+    let ok = false;
+    try {
+      field.select();
+      field.setSelectionRange(0, s.length);
+      ok = d.execCommand('copy') === true;
+    } catch {
+      ok = false;
+    }
+    field.remove();
+    if (previous && typeof previous.focus === 'function') {
+      try {
+        previous.focus({ preventScroll: true });
+      } catch { /* the element is gone */ }
+    }
+    return ok;
+  }
+
+  // A server `note`: why the last input was not delivered, or why a copy on the Mac is not offered.
   note(m) {
+    const own = `note.${m.kind}_${m.why}`; // a reason that reads differently for this kind (clip + rate)
+    if (Object.hasOwn(STRINGS.en, own)) {
+      this.toast(this.t(own));
+      return;
+    }
     const key = `note.${m.why}`;
     this.toast(Object.hasOwn(STRINGS.en, key) ? this.t(key) : this.t('note.unknown', { why: m.why }));
   }

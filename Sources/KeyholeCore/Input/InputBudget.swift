@@ -6,6 +6,8 @@ public enum InputJobKind: Sendable, Equatable {
     case event
     /// Text of this many UTF-16 units: counted against 8192 pending units.
     case text(units: Int)
+    /// One upload paste (docs/transfer.md T6.2): one of the 64 slots, with the age limit of text.
+    case paste
 }
 
 /// Bounded pending counts, staleness and overflow accounting of the input queue (design 5.6, 9.1).
@@ -36,7 +38,7 @@ public struct InputBudget: Sendable {
     public mutating func admit(_ kind: InputJobKind, now: TimeInterval) -> Admission {
         let fits: Bool
         switch kind {
-        case .event: fits = pendingJobs < maxJobs
+        case .event, .paste: fits = pendingJobs < maxJobs
         case .text(let units): fits = units >= 0 && pendingTextUnits + units <= maxTextUnits
         }
         guard fits else {
@@ -46,7 +48,7 @@ public struct InputBudget: Sendable {
             return .overflow(close: overflowTimes.count >= WireLimits.inputOverflowLimit)
         }
         switch kind {
-        case .event: pendingJobs += 1
+        case .event, .paste: pendingJobs += 1
         case .text(let units): pendingTextUnits += units
         }
         return .accepted
@@ -55,7 +57,7 @@ public struct InputBudget: Sendable {
     /// Returns the room of a job that left the queue (posted, dropped or flushed).
     public mutating func release(_ kind: InputJobKind) {
         switch kind {
-        case .event: pendingJobs = max(0, pendingJobs - 1)
+        case .event, .paste: pendingJobs = max(0, pendingJobs - 1)
         case .text(let units): pendingTextUnits = max(0, pendingTextUnits - units)
         }
     }
@@ -71,6 +73,7 @@ public struct InputBudget: Sendable {
         switch kind {
         case .event: return now - enqueuedAt > WireLimits.inputJobTTL
         case .text: return now - enqueuedAt > WireLimits.textJobTTL
+        case .paste: return now - enqueuedAt > WireLimits.pasteJobTTL
         }
     }
 }

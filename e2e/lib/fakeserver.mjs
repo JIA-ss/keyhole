@@ -2,7 +2,13 @@
 // with the response headers of docs/design.md 5.1 (including the Content-Security-Policy) and
 // speaks the WebSocket protocol of section 5 under the test's control. It binds 127.0.0.1 only,
 // checks no password, captures nothing and injects nothing. Dependency-free.
+//
+// It also implements the HTTP contract of docs/transfer.md T4.1 (`srv.transfer`): POST
+// /transfer/put records what arrived and stores nothing; GET /transfer/get/<token> serves bytes a
+// test registered, once, with the headers of the real route. There are no sessions here, so the
+// session, controller and quota checks are scripted by the test (`transfer.refuse`).
 import http from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +18,46 @@ import { encodeFrame } from '../../Web/proto.js';
 export const WEB_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'Web');
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml' };
-const STATIC = ['login.css', 'app.css', 'app.js', 'proto.js', 'video.js', 'layout.js', 'input.js', 'keymap.js', 'winkeys.js', 'ui.js', 'favicon.svg'];
+const STATIC = ['login.css', 'app.css', 'app.js', 'proto.js', 'video.js', 'layout.js', 'input.js', 'keymap.js', 'winkeys.js', 'ui.js', 'transfer.js', 'favicon.svg'];
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_IMAGE = 33554432;
+
+// The Content-Disposition of a download (docs/transfer.md T4.1): an ASCII fallback in which every
+// byte outside [A-Za-z0-9._ -] is "_", and the UTF-8 name with everything outside RFC 5987
+// attr-char percent-encoded.
+export function contentDisposition(name) {
+  const bytes = Buffer.from(name, 'utf8');
+  let ascii = '';
+  let star = '';
+  for (const b of bytes) {
+    const ch = String.fromCharCode(b);
+    ascii += /[A-Za-z0-9._ -]/.test(ch) ? ch : '_';
+    star += /[A-Za-z0-9!#$&+.^_`|~-]/.test(ch) ? ch : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${star}`;
+}
+
+// The raw query as [key, undecoded value] pairs: URLSearchParams would repair invalid escapes.
+function rawQuery(search) {
+  return search.replace(/^\?/, '').split('&').filter(Boolean).map((part) => {
+    const i = part.indexOf('=');
+    return i < 0 ? [part, ''] : [part.slice(0, i), part.slice(i + 1)];
+  });
+}
+
+// The decoded `name` of an upload, or null: valid percent-encoded UTF-8 of 1 to 255 bytes.
+function uploadName(raw) {
+  if (raw === undefined) return null;
+  let name;
+  try {
+    name = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  const n = Buffer.byteLength(name, 'utf8');
+  return n >= 1 && n <= 255 ? name : null;
+}
 
 export function securityHeaders(hostText) {
   return {
@@ -28,8 +73,8 @@ export function securityHeaders(hostText) {
 
 export const DEFAULT_HELLO = Object.freeze({
   t: 'hello', v: 1, server: 'fake', role: 'control', target: { name: 'Fixture', bundle: 'dev.keyhole.fixture' }, conn: 'loopback',
-  caps: { input: true, rightClick: false, hover: false, takeover: false, drag: true, pointerMods: false, paste: false, copy: false },
-  limits: { maxText: 4096, maxFps: 30, maxKbps: 12000, maxScale: 2 }, chords: [],
+  caps: { input: true, rightClick: false, hover: false, takeover: false, drag: true, pointerMods: false, paste: false, copy: false, clipOut: false, upload: false },
+  limits: { maxText: 4096, maxFps: 30, maxKbps: 12000, maxScale: 2, maxTransfer: 104857600 }, chords: [],
 });
 export const DEFAULT_STATE = Object.freeze({
   t: 'state', target: 'visible', session: 'ok', perm: { capture: true, input: true }, capture: 'running', input: 'on',
@@ -144,6 +189,20 @@ export async function startFakeServer({ webRoot = WEB_ROOT, hostName = '127.0.0.
     requests: [], // { method, url, headers }
     connections: 0, // TCP connections accepted so far
     clientWaiters: [],
+    transfer: {
+      upload: true, // the routes exist (--allow-upload / --allow-clipboard-out)
+      clipOut: true,
+      maxTransfer: 104857600,
+      puts: [], // one per POST /transfer/put: { method, kind, name, query, headers, length, sha256, status, error?, id?, aborted? }
+      gets: [], // one per GET /transfer/get/...: { method, status, site }
+      refuse: null, // (put) => ({ status, error }) for the checks this server cannot make, or null
+      delayMs: 0, // wait this long before answering an accepted upload
+      offers: new Map(), // token -> { kind: 'image' | 'files', name, bytes, used }
+      // Registers what GET /transfer/get/<token> sends, once.
+      offer(token, { kind = 'files', name = 'image.png', bytes }) {
+        srv.transfer.offers.set(token, { kind, name: kind === 'image' ? 'image.png' : name, bytes: Buffer.from(bytes), used: false });
+      },
+    },
     // Resolves with the next WebSocket client that connects from now on.
     nextClient(ms = 5000) {
       return new Promise((resolve, reject) => {
@@ -179,6 +238,8 @@ export async function startFakeServer({ webRoot = WEB_ROOT, hostName = '127.0.0.
       if (url.pathname === '/logout' && req.method === 'POST') return send(303, 'text/plain', '', { Location: '/login' });
       if (url.pathname === '/login' && req.method === 'POST') return send(303, 'text/plain', '', { Location: '/' });
       if (url.pathname === '/ws') return send(srv.refuseWs || 426, 'text/plain', '');
+      if (url.pathname === '/transfer/put') return put(req, res, url, send);
+      if (url.pathname.startsWith('/transfer/get/')) return get(req, url, send);
       let file = null;
       if (url.pathname === '/') file = 'index.html';
       else if (url.pathname === '/login') file = 'login.html';
@@ -193,6 +254,81 @@ export async function startFakeServer({ webRoot = WEB_ROOT, hostName = '127.0.0.
       return send(500, 'text/plain', String(e && e.message));
     }
   });
+  // POST /transfer/put: the checks of T4.1 that need no session, in the order of the real route.
+  function put(req, res, url, send) {
+    const tr = srv.transfer;
+    if (!tr.upload) return send(404, 'text/plain', 'not found');
+    const query = rawQuery(url.search);
+    const kind = (query.find(([k]) => k === 'kind') || [])[1];
+    const name = uploadName((query.find(([k]) => k === 'name') || [])[1]);
+    const rec = { method: req.method, kind, name, query: url.search, headers: req.headers, length: 0, sha256: null, status: 0 };
+    tr.puts.push(rec);
+    const fail = (status, error, extra = {}) => {
+      rec.status = status;
+      rec.error = error;
+      req.resume(); // the real server also discards what a browser is still sending
+      return send(status, 'application/json', JSON.stringify({ error }), { Connection: 'close', ...extra });
+    };
+    if (req.method !== 'POST') return fail(405, 'method');
+    if (req.headers.origin !== undefined && req.headers.origin !== srv.origin) return fail(403, 'origin');
+    const scripted = tr.refuse ? tr.refuse(rec) : null;
+    if (scripted && [401, 403].includes(scripted.status)) return fail(scripted.status, scripted.error);
+    const lengthText = req.headers['content-length'];
+    if (lengthText === undefined) return fail(411, 'length_required');
+    const length = /^[0-9]{1,9}$/.test(lengthText) ? Number(lengthText) : -1;
+    const params = query.map(([k]) => k);
+    const known = params.every((k) => k === 'kind' || k === 'name') && new Set(params).size === params.length;
+    const named = name !== null || (kind === 'image' && !params.includes('name')); // ignored for an image, but never malformed
+    if (length < 1 || !known || (kind !== 'file' && kind !== 'image') || !named) return fail(400, 'bad_request');
+    if (length > tr.maxTransfer || (kind === 'image' && length > MAX_IMAGE)) return fail(413, 'too_large');
+    if (scripted) return fail(scripted.status, scripted.error, scripted.status === 429 ? { 'Retry-After': '2' } : {});
+    const hash = createHash('sha256');
+    let head = Buffer.alloc(0);
+    req.on('data', (d) => {
+      rec.length += d.length;
+      hash.update(d);
+      if (head.length < PNG_SIGNATURE.length) head = Buffer.concat([head, d]).subarray(0, PNG_SIGNATURE.length);
+    });
+    req.on('close', () => {
+      if (!req.complete) rec.aborted = true;
+    });
+    req.on('end', () => {
+      rec.sha256 = hash.digest('hex');
+      if (rec.length !== length) return fail(400, 'bad_request');
+      if (kind === 'image' && !head.equals(PNG_SIGNATURE)) return fail(400, 'bad_request');
+      const answer = () => {
+        if (res.destroyed) return;
+        rec.status = 200;
+        rec.id = randomBytes(16).toString('base64url');
+        send(200, 'application/json', JSON.stringify({ id: rec.id, size: rec.length }));
+      };
+      if (tr.delayMs > 0) setTimeout(answer, tr.delayMs);
+      else answer();
+      return undefined;
+    });
+    return undefined;
+  }
+
+  // GET /transfer/get/<token>: single use; every token failure is the same 404.
+  function get(req, url, send) {
+    const tr = srv.transfer;
+    const rec = { method: req.method, status: 0, site: req.headers['sec-fetch-site'] };
+    tr.gets.push(rec);
+    const done = (status, type, body, extra) => {
+      rec.status = status;
+      return send(status, type, body, extra);
+    };
+    const m = /^\/transfer\/get\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+    if (!tr.clipOut || !m || url.search) return done(404, 'text/plain', 'not found');
+    if (req.method !== 'GET') return done(405, 'text/plain', 'method not allowed');
+    if (rec.site !== undefined && rec.site !== 'same-origin') return done(403, 'text/plain', 'forbidden');
+    const offer = tr.offers.get(m[1]);
+    if (!offer || offer.used) return done(404, 'text/plain', 'not found');
+    offer.used = true; // consumed when the response starts
+    return done(200, offer.kind === 'image' ? 'image/png' : 'application/octet-stream', offer.bytes,
+      { 'Content-Disposition': contentDisposition(offer.name) });
+  }
+
   server.on('connection', (s) => {
     srv.connections += 1;
     sockets.add(s);

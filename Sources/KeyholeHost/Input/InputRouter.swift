@@ -137,6 +137,14 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         var keysWanted: Set<UInt16> = []
         var lastStatus: InputSinkStatus?
         var stats = Stats()
+        /// Paste jobs that are queued and not yet taken by the `input` queue.
+        var pasteTickets: [UInt64: PasteWaiter] = [:]
+        var nextPasteTicket: UInt64 = 0
+    }
+
+    private struct PasteWaiter: @unchecked Sendable {
+        var request: PasteRequest
+        var completion: (NoteReason?) -> Void
     }
 
     private let options: Options
@@ -167,6 +175,9 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     private var tickCount = 0
 
     public var text = TextInjector()
+    /// The transfer feature (docs/transfer.md): told before input is posted, and asked to put
+    /// uploads on the pasteboard. Set before the first event; `nil` when the feature is off.
+    public weak var transfer: PasteEngine?
     public var reactions = Reactions()
     public var onStatusChange: (() -> Void)?
     /// A refusal that was decided after `submit` returned, for the controller.
@@ -421,8 +432,56 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         return nil
     }
 
+    /// What a paste that was still queued at a flush is answered with.
+    static func pasteAnswer(for reason: InputFlushReason) -> NoteReason {
+        switch reason {
+        case .hostLocked: return .locked
+        case .controllerChanged, .controllerDisconnected, .sessionEnded: return .notController
+        case .controllerSilent, .released, .shutdown: return .viewOnly
+        }
+    }
+
+    private func takePasteTicket(_ id: UInt64) -> PasteWaiter? {
+        shared.withLock { $0.pasteTickets.removeValue(forKey: id) }
+    }
+
+    /// Answers every paste that is still queued: the flush that follows drops their jobs.
+    private func failQueuedPastes(_ why: NoteReason) {
+        let waiting = shared.withLock { s -> [PasteWaiter] in
+            let all = Array(s.pasteTickets.values)
+            s.pasteTickets.removeAll()
+            return all
+        }
+        for waiter in waiting { waiter.completion(why) }
+    }
+
+    public func submitPaste(_ request: PasteRequest, completion: @escaping (NoteReason?) -> Void) {
+        // Gate A at arrival.
+        if let why = InputGate.refusal(gateState) {
+            completion(why)
+            return
+        }
+        guard transfer != nil else {
+            completion(.viewOnly)
+            return
+        }
+        let ticket = shared.withLock { s -> UInt64 in
+            s.nextPasteTicket &+= 1
+            s.pasteTickets[s.nextPasteTicket] = PasteWaiter(request: request, completion: completion)
+            return s.nextPasteTicket
+        }
+        switch jobs.enqueue(.paste(ticket: ticket), now: clock.monotonic()) {
+        case .overflow:
+            takePasteTicket(ticket)?.completion(.inputOverflow)
+        case .accepted:
+            shared.withLock { $0.stats.accepted += 1 }
+            queue.async { [weak self] in self?.drain() }
+        }
+    }
+
     public func flush(_ reason: InputFlushReason) {
         let dropped = jobs.flush()
+        failQueuedPastes(InputRouter.pasteAnswer(for: reason))
         shared.withLock {
             $0.stats.flushed += dropped
             $0.buttonWanted = false
@@ -472,6 +531,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         if changed {
             // Held buttons belong to the backend that got the down.
             jobs.flush()
+            failQueuedPastes(.viewOnly)
             shared.withLock {
                 $0.buttonWanted = false
                 $0.keysWanted.removeAll()
@@ -499,8 +559,12 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             switch jobs.next(now: clock.monotonic()) {
             case .empty:
                 return
-            case .dropped:
+            case .dropped(let job, let reason):
                 shared.withLock { $0.stats.dropped += 1 }
+                // A paste is always answered: too old, or flushed (the flush answered it already).
+                if case .paste(let ticket) = job.payload {
+                    takePasteTicket(ticket)?.completion(reason == .tooOld ? .inputOverflow : .notController)
+                }
             case .job(let job):
                 process(job)
             }
@@ -526,6 +590,11 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     private func process(_ job: InputQueue.Job) {
+        if case .paste(let ticket) = job.payload {
+            // Its refusals are answers to the `paste` message, never notes.
+            paste(job, ticket: ticket)
+            return
+        }
         if job.isRelease {
             // Only the epoch counts for a release: a flush has released everything by itself.
             guard jobs.isCurrent(job) else {
@@ -550,7 +619,86 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             key(job, vk: vk, down: down, intent: intent, flags: flags, isRepeat: isRepeat)
         case .text(let plan):
             text(job, plan: plan)
+        case .paste:
+            break
         }
+    }
+
+    // MARK: Upload paste
+
+    /// One upload paste (docs/transfer.md T6.2): the checks of a key event, the uploads onto the
+    /// pasteboard, then Cmd+V through the same backend call as an allowed Command chord. Only the
+    /// `--allow-paste` policy check is bypassed: this Cmd+V pastes what Keyhole itself put there.
+    private func paste(_ job: InputQueue.Job, ticket: UInt64) {
+        guard let waiter = takePasteTicket(ticket) else { return }
+        func answer(_ why: NoteReason?) {
+            if why != nil { shared.withLock { $0.stats.dropped += 1 } }
+            waiter.completion(why)
+        }
+        guard jobs.isCurrent(job) else { return answer(.notController) }
+        if let why = InputGate.refusal(gateState) { return answer(why) }
+        guard !disabledKinds.contains(.key) else { return answer(.sideEffect) }
+        guard let transfer else { return answer(.viewOnly) }
+        guard let focus = focus() else { return answer(.outsideTarget) }
+        guard focus.cls.allowsKeys else { return answer(.blockedWindow) }
+
+        let prepared: PasteTicket
+        switch transfer.preparePaste(waiter.request) {
+        case .failure(let why): return answer(why)
+        case .success(let value): prepared = value
+        }
+        // Taking the pasteboard can wait for its lock: gate A and the epoch once more.
+        guard jobs.isCurrent(job) else {
+            transfer.pasteRefused(prepared, why: .notController)
+            return answer(.notController)
+        }
+        if let why = InputGate.refusal(gateState) {
+            transfer.pasteRefused(prepared, why: why)
+            return answer(why)
+        }
+
+        // "v" under the Mac's layout; the ANSI position when the layout has none without Shift.
+        var vk = VK.v
+        if let entry = layout.keyCode(for: "v"), !entry.shift { vk = entry.vk }
+        let flags = CGEventFlags(cgFlags(mods: .command, vk: vk))
+        let route = focus.route(.menuShortcut)
+        let backend = activePointerBackend
+        if let why = attempt(.key, { try backend.key(vk: vk, down: true, flags: flags, route: route, repeat: false) }) {
+            transfer.pasteRefused(prepared, why: why)
+            return answer(why)
+        }
+        // The up belongs to a delivered down: it is posted whatever the state is now.
+        let up = attempt(.key, isRelease: true) { try backend.key(vk: vk, down: false, flags: flags, route: route, repeat: false) }
+        if let up {
+            transfer.pasteRefused(prepared, why: up)
+            return answer(up)
+        }
+        transfer.pasteDelivered(prepared)
+        answer(nil)
+    }
+
+    /// One backend call under the side-effect monitor, for a caller that reports the refusal itself.
+    /// Returns the reason when the call was refused.
+    private func attempt(_ kind: ActionKind, isRelease: Bool = false, _ body: () throws -> Void) -> NoteReason? {
+        if !isRelease, disabledKinds.contains(kind) { return .sideEffect }
+        let watching = shared.value.mode == .background ? monitor : nil
+        let before = watching?.sample()
+        do {
+            try body()
+        } catch let refusal as BackendRefusal {
+            return refusal.reason
+        } catch {
+            return .noPermission
+        }
+        shared.withLock { $0.stats.delivered += 1 }
+        if let watching, let before {
+            for delay in SideEffectMonitor.checkDelays {
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.handle(watching.check(since: before), kind: kind)
+                }
+            }
+        }
+        return nil
     }
 
     /// Runs one backend call under the side-effect monitor.
@@ -655,6 +803,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         guard stillAllowed(job) else { return }
         let pointer = ResolvedPointer(point)
         let backend = activePointerBackend
+        // The clipboard is watched from just before a down goes out (docs/transfer.md T5.1).
+        transfer?.willDeliverInput()
         guard deliver(.pointer, job: job, { try backend.press(pointer, button: button, down: true, count: count, flags: CGEventFlags(flags)) }) else { return }
         _ = grab.down(windowId: pointer.windowId, button: button, at: pointer.global)
         grabPointer = pointer
@@ -791,6 +941,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         }
         let route = focus.route(kind)
         let backend = activePointerBackend
+        transfer?.willDeliverInput()
         if deliver(.key, job: job, { try backend.key(vk: vk, down: true, flags: CGEventFlags(flags), route: route, repeat: repeated) }) {
             keyRoutes[vk] = route
         } else if !repeated {
@@ -813,6 +964,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             }
             let route = focus.route(.typed)
             let injector = text
+            transfer?.willDeliverInput()
             guard deliver(.text, job: job, { try injector.deliver(chunk: chunk, route: route, backend: backend) }) else { return }
         }
     }

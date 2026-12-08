@@ -73,6 +73,9 @@ public enum ClientMessage: Sendable, Equatable {
     case text(String)
     case act(ActAction)
     case ctl(ControlAction)
+    /// `paste`: paste these uploads into the target (docs/transfer.md T4.2). `ids` holds 1 to 16
+    /// distinct upload ids.
+    case paste(n: UInt32, ids: [String])
 
     public struct Hello: Sendable, Equatable {
         /// Protocol version the client speaks. Anything but 1 is answered with close code 4004.
@@ -192,6 +195,7 @@ public enum ClientMessage: Sendable, Equatable {
         case .text: return "text"
         case .act: return "act"
         case .ctl: return "ctl"
+        case .paste: return "paste"
         }
     }
 
@@ -199,7 +203,7 @@ public enum ClientMessage: Sendable, Equatable {
     /// `m`, `b`, `w`, `k`, `text`, `ctl`, `act`, `ua`. Not `ping`, `ack`, `set`, `idr`, `hello`.
     public var isUserActivity: Bool {
         switch self {
-        case .m, .b, .w, .k, .text, .ctl, .act, .ua: return true
+        case .m, .b, .w, .k, .text, .ctl, .act, .ua, .paste: return true
         case .hello, .set, .idr, .ack, .ping: return false
         }
     }
@@ -291,6 +295,19 @@ extension ClientMessage {
             return .act(try f.choice("a"))
         case "ctl":
             return .ctl(try f.choice("a"))
+        case "paste":
+            let n = UInt32(try f.int("n", in: 0...Int(UInt32.max)))
+            guard let raw = dict["ids"] as? [Any], (1...WireLimits.maxPasteIds).contains(raw.count) else {
+                throw .badField("ids")
+            }
+            var ids: [String] = []
+            for item in raw {
+                guard let id = item as? String, TransferName.isUploadId(id), !ids.contains(id) else {
+                    throw .badField("ids")
+                }
+                ids.append(id)
+            }
+            return .paste(n: n, ids: ids)
         default:
             throw .unknownType
         }

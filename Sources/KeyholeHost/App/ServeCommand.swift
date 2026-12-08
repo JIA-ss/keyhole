@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Network
 import KeyholeCore
@@ -104,9 +105,9 @@ public enum ServeCommand {
         case .failure(let failure): fail(failure.message, code: failure.code)
         case .success(let value): plan = value
         }
-        let config = plan.config
+        var planned = plan.config
         let directory = plan.directory
-        for warning in config.warnings { CLI.note("keyhole: warning: \(warning)") }
+        for warning in planned.warnings { CLI.note("keyhole: warning: \(warning)") }
 
         // Single instance per support directory.
         let lock: Int32
@@ -119,6 +120,24 @@ public enum ServeCommand {
             fail(error.message)
         }
         _ = lock  // Held until the process exits.
+
+        // The transfer directory (docs/transfer.md T7.1): created when a transfer option is on. If
+        // it is not a private directory of this user, both options are off for this run.
+        var transferStore: TransferStore?
+        var transferDirectoryRefused = false
+        if planned.allowUpload || planned.allowClipboardOut {
+            let store = TransferStore(root: directory.transferDirectory, quotaBytes: planned.transferQuotaBytes)
+            if store.prepare() {
+                transferStore = store
+            } else {
+                transferDirectoryRefused = true
+                planned.allowUpload = false
+                planned.allowClipboardOut = false
+                CLI.note("keyhole: warning: the transfer directory is not a private directory of this user; "
+                    + "--allow-upload and --allow-clipboard-out are off for this run")
+            }
+        }
+        let config = planned
 
         // Passwords.
         var auth: AuthFile?
@@ -197,6 +216,9 @@ public enum ServeCommand {
         let log = Log(level: config.logLevel,
                       sinks: [RotatingFileSink(path: plan.logDirectory + "/keyhole.log"), StderrSink()], clock: clock)
         let audit = AuditLog(sink: RotatingFileSink(path: plan.logDirectory + "/audit.log"), clock: clock)
+        if transferDirectoryRefused {
+            log.error("the transfer directory is not a private directory of this user; uploads and clipboard-out are off")
+        }
 
         // The pieces. Everything below lives on the `net` queue.
         let queue = DispatchQueue(label: "dev.keyhole.net")
@@ -206,8 +228,11 @@ public enum ServeCommand {
 
         let source: FrameSource
         let target: ServerMessage.Target
+        var targetBundles: () -> Set<String> = { [] }
         var recorder: RecordingInputSink?
         var recordingPoster: RecordingPoster?
+        // The local idle time of clipboard-out, which must not count Keyhole's own posts.
+        let localIdle = LocalIdle(clock: clock)
         var stack: InputStack?
         let sink: InputSink?
         if config.testPattern {
@@ -229,6 +254,10 @@ public enum ServeCommand {
                                         classifier: panelGuard ?? UnguardedClassifier())
             capture.onGroupChange = { [weak panelGuard] pids in panelGuard?.setGroup(pids) }
             source = capture
+            // The target and its helpers, for the `org.nspasteboard.source` rule of clipboard-out.
+            targetBundles = { [weak capture] in
+                Set((capture?.targetGroup?.pids ?? []).compactMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier })
+            }
             let bundleId = identity.bundleId ?? resolved?.bundleId
             target = ServerMessage.Target(name: resolved?.name ?? identity.name, bundle: bundleId ?? "")
             if config.viewOnly {
@@ -246,7 +275,7 @@ public enum ServeCommand {
                     poster = recording
                     permitted = { true }
                 } else {
-                    poster = LivePoster()
+                    poster = IdleTrackingPoster(LivePoster(), idle: localIdle)
                     permitted = { SystemState.preflightPermissions().input }
                 }
                 let built = InputStack(InputStack.Parameters(
@@ -285,8 +314,46 @@ public enum ServeCommand {
                                   trustedProxies: config.trustedProxies, maxWebSockets: config.maxClients,
                                   queue: queue, clock: clock, log: log)
         server.delegate = router
+
+        // Transfer: the store, the pasteboard bridge, the watcher (docs/transfer.md).
+        var transfer: TransferCoordinator?
+        if let transferStore {
+            // `serve` runs on the main thread: the one place the access behaviour may be read.
+            let named = config.testPasteboard != nil
+            let initial: PasteboardAccessState = named ? .allow : PasteboardAccessState.readOnMainThread()
+            let access = PasteboardAccessMonitor(initial: initial, fixed: named, now: clock.monotonic())
+            log.info("pasteboard access", ["behaviour": OwnerText(initial.report)])
+            access.onChange = { value in log.info("pasteboard access", ["behaviour": OwnerText(value.report)]) }
+            let bundle = target.bundle
+            let groupBundles = targetBundles
+            let dependencies = TransferCoordinator.Dependencies(
+                inputPossible: { [weak sink] in
+                    let status = source.status
+                    return status.session == .ok && status.target == .visible && sink?.status.state == .on
+                },
+                localIdle: { localIdle.seconds() },
+                targetBundles: { groupBundles().union(bundle.isEmpty ? [] : [bundle]) },
+                home: NSHomeDirectory(), privateDirectories: [directory.path, plan.logDirectory])
+            let coordinator = TransferCoordinator(config: config, store: transferStore,
+                                                  pasteboard: SystemPasteboard(name: config.testPasteboard), access: access,
+                                                  dependencies: dependencies, net: queue, clock: clock, log: log, audit: audit)
+            coordinator.touchSession = { id, now in authState.sessions.userActivity(id: id, now: now) }
+            if config.testHooks {
+                // A person using the development Mac must not make the tests flaky.
+                coordinator.idleOverride.set(3600)
+            }
+            if named { coordinator.opener.exemptDirectories = [directory.testClipDirectory] }
+            coordinator.start()
+            hub.transfer = coordinator
+            router.transfer = coordinator
+            stack?.router.transfer = coordinator
+            recorder?.transfer = coordinator
+            transfer = coordinator
+        }
         if let offsetClock {
             let hooks = TestHooks(clock: offsetClock, sink: recorder)
+            hooks.transfer = transfer
+            hooks.testClipDirectory = config.testPasteboard != nil ? directory.testClipDirectory : nil
             hooks.poster = recordingPoster
             hooks.afterClockChange = { [weak server] in server?.tick() }
             hooks.stats = { [weak server, weak hub] in
@@ -382,7 +449,7 @@ public enum ServeCommand {
         let keepAlive = Timer(timeInterval: 3600, repeats: true) { _ in }
         RunLoop.main.add(keepAlive, forMode: .common)
         while true {
-            withExtendedLifetime((signalSources, watcher, router, hub, server, stack)) {
+            withExtendedLifetime((signalSources, watcher, router, hub, server, stack, transfer)) {
                 if CFRunLoopRunInMode(.defaultMode, 3600, false) == .finished {
                     Thread.sleep(forTimeInterval: 0.2)
                 }

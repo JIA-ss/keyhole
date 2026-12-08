@@ -325,7 +325,7 @@ final class ServerMessageTests: XCTestCase {
             caps: .init(input: true, rightClick: false, hover: false, takeover: false, drag: false, pointerMods: false, paste: false, copy: false),
             limits: .init(maxFps: 30, maxKbps: 12000, maxScale: 2),
             chords: ["Cmd+A", "Cmd+Z"]))
-        let expected = #"{"t":"hello","v":1,"server":"0.1.0","role":"control","target":{"name":"Fixture","bundle":"dev.keyhole.fixture"},"conn":"loopback","caps":{"input":true,"rightClick":false,"hover":false,"takeover":false,"drag":false,"pointerMods":false,"paste":false,"copy":false},"limits":{"maxText":4096,"maxFps":30,"maxKbps":12000,"maxScale":2},"chords":["Cmd+A","Cmd+Z"]}"#
+        let expected = #"{"t":"hello","v":1,"server":"0.1.0","role":"control","target":{"name":"Fixture","bundle":"dev.keyhole.fixture"},"conn":"loopback","caps":{"input":true,"rightClick":false,"hover":false,"takeover":false,"drag":false,"pointerMods":false,"paste":false,"copy":false,"clipOut":false,"upload":false},"limits":{"maxText":4096,"maxFps":30,"maxKbps":12000,"maxScale":2,"maxTransfer":104857600},"chords":["Cmd+A","Cmd+Z"]}"#
         XCTAssertEqual(hello.json(), expected)
         XCTAssertEqual(hello.json(), hello.json())
     }

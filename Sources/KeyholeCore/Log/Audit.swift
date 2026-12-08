@@ -24,6 +24,15 @@ public enum AuditEvent: Sendable, Equatable {
     case unsafeFlag(name: String)
     /// Requests refused by the Host allowlist, aggregated.
     case hostRejected(count: Int)
+    // Transfer (docs/transfer.md T9). Kinds are fixed words; no name, path, id or token.
+    case transferUpload(logId: String, kind: TransferKind, bytes: Int)
+    case transferPaste(logId: String, kind: TransferKind, count: Int, bytes: Int)
+    case clipOffer(logId: String, kind: TransferKind, count: Int, bytes: Int)
+    case transferDownload(logId: String, kind: TransferKind, bytes: Int, complete: Bool)
+
+    public enum TransferKind: String, Sendable, Equatable {
+        case file, image, files, text
+    }
 
     public enum SessionEndReason: String, Sendable, Equatable {
         case logout, expired, revoked, evicted, passwordChanged = "password_changed", shutdown
@@ -49,6 +58,10 @@ public enum AuditEvent: Sendable, Equatable {
         case .cleartextBind: return "cleartext_bind"
         case .unsafeFlag: return "unsafe_flag"
         case .hostRejected: return "host_rejected"
+        case .transferUpload: return "transfer_upload"
+        case .transferPaste: return "transfer_paste"
+        case .clipOffer: return "clip_offer"
+        case .transferDownload: return "transfer_download"
         }
     }
 
@@ -88,6 +101,14 @@ public enum AuditEvent: Sendable, Equatable {
             return [("name", .string(name))]
         case .hostRejected(let count):
             return [("count", .int(count))]
+        case .transferUpload(let logId, let kind, let bytes):
+            return [("session", .string(logId)), ("kind", .string(kind.rawValue)), ("bytes", .int(bytes))]
+        case .transferPaste(let logId, let kind, let count, let bytes):
+            return [("session", .string(logId)), ("kind", .string(kind.rawValue)), ("count", .int(count)), ("bytes", .int(bytes))]
+        case .clipOffer(let logId, let kind, let count, let bytes):
+            return [("session", .string(logId)), ("kind", .string(kind.rawValue)), ("count", .int(count)), ("bytes", .int(bytes))]
+        case .transferDownload(let logId, let kind, let bytes, let complete):
+            return [("session", .string(logId)), ("kind", .string(kind.rawValue)), ("bytes", .int(bytes)), ("complete", .bool(complete))]
         }
     }
 
