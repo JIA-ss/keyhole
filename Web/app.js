@@ -206,6 +206,7 @@ class App {
     conn.ws.onmessage = (ev) => {
       if (this.conn !== conn || conn.closed) return;
       conn.lastRx = win.performance.now();
+      conn.pingAt = null; // anything that arrives answers the question the ping asked
       if (typeof ev.data === 'string') this.onText(conn, ev.data);
       else this.player.onBinary(ev.data);
     };
@@ -227,12 +228,19 @@ class App {
     this.send(msg.hello({ codec: this.player.codec, role: this.role, dpr: win.devicePixelRatio || 1, vw: this.layout.vw, vh: this.layout.vh }));
     if (win.document.hidden) this.send(msg.set({ paused: true }));
     this.ui.setConnection('live');
+    // The connection is dead when a ping that really went out has been unanswered for the silence
+    // limit. Time since the last message alone does not say that: in a hidden tab the stream is
+    // paused and the timer itself may run a minute late (timer throttling, a stalled main thread, a
+    // short system sleep), and then "nothing for 60 s" only means that nothing was asked.
+    conn.pingAt = null;
     const ping = () => {
-      if (win.performance.now() - conn.lastRx > SILENCE_LIMIT_MS) {
-        this.onClose(conn, 1006); // the server pings every 15 s; this connection is dead
+      const now = win.performance.now();
+      if (conn.pingAt !== null && now - conn.pingAt > SILENCE_LIMIT_MS) {
+        this.onClose(conn, 1006);
         return;
       }
-      this.send(msg.ping(win.performance.now()));
+      if (conn.pingAt === null) conn.pingAt = now;
+      this.send(msg.ping(now));
     };
     ping();
     this.pingTimer = win.setInterval(ping, PING_MS);

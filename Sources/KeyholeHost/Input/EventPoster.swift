@@ -46,6 +46,7 @@ public final class LivePoster: EventPoster {
         built.event.post(tap: .cghidEventTap)
     }
 
+    @discardableResult
     public func postRecord(_ bytes: [UInt8], toWindow windowId: UInt32) -> Bool {
         skylight.postRecord(bytes, toWindow: windowId)
     }
@@ -90,6 +91,7 @@ public final class RecordingPoster: EventPoster, @unchecked Sendable {
         append(.hid(built.info))
     }
 
+    @discardableResult
     public func postRecord(_ bytes: [UInt8], toWindow windowId: UInt32) -> Bool {
         var focus: Bool?
         if bytes.count == EventFactory.recordLength, bytes[0x08] == 0x0D { focus = bytes[0x8A] == 0x01 }

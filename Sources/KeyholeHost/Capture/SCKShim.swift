@@ -13,6 +13,8 @@ public enum CaptureFailure: Error, Equatable, CustomStringConvertible {
     /// ScreenCaptureKit does not list the target application (yet).
     case targetNotListed
     case noDisplay
+    /// Somebody at the Mac ended the capture with the system's own control ("Stop Sharing").
+    case userStopped
 
     public var description: String {
         switch self {
@@ -21,6 +23,7 @@ public enum CaptureFailure: Error, Equatable, CustomStringConvertible {
         case .failed(let what): return what
         case .targetNotListed: return "the target application is not capturable yet"
         case .noDisplay: return "no display"
+        case .userStopped: return "the capture was stopped at the Mac"
         }
     }
 
@@ -32,6 +35,7 @@ public enum CaptureFailure: Error, Equatable, CustomStringConvertible {
         case .failed: return "failed"
         case .targetNotListed: return "target_not_listed"
         case .noDisplay: return "no_display"
+        case .userStopped: return "user_stopped"
         }
     }
 }
@@ -170,10 +174,27 @@ public final class SCKShim {
     /// One still picture through the same filter and configuration as the stream (the stall probe).
     public func screenshot(filter: SCContentFilter, configuration: SCStreamConfiguration, queue: DispatchQueue,
                            completion: @escaping (Result<CVPixelBuffer, CaptureFailure>) -> Void) {
+        screenshotSample(filter: filter, configuration: configuration, queue: queue) { result in
+            switch result {
+            case .success(let sample):
+                if let buffer = CMSampleBufferGetImageBuffer(sample) {
+                    completion(.success(buffer))
+                } else {
+                    completion(.failure(.failed("no picture")))
+                }
+            case .failure(let failure):
+                completion(.failure(failure))
+            }
+        }
+    }
+
+    /// The same as a sample buffer (the mask refresh of the frame gate).
+    public func screenshotSample(filter: SCContentFilter, configuration: SCStreamConfiguration, queue: DispatchQueue,
+                                 completion: @escaping (Result<CMSampleBuffer, CaptureFailure>) -> Void) {
         race("screenshot", timeout: SCKShim.screenshotTimeout, queue: queue, completion: completion, { finish in
             SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: configuration) { sample, error in
-                if let sample, let buffer = CMSampleBufferGetImageBuffer(sample) {
-                    finish(.success(buffer))
+                if let sample, CMSampleBufferGetImageBuffer(sample) != nil {
+                    finish(.success(sample))
                 } else {
                     finish(.failure(.failed(error.map(SCKShim.describe) ?? "no picture")))
                 }

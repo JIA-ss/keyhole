@@ -218,6 +218,10 @@ extension ClientMessage {
 
     public static func parse(_ data: Data) throws(WireError) -> ClientMessage {
         guard data.count <= WireLimits.maxClientMessage else { throw .invalidJSON }
+        // JSONSerialization parses recursively and overflows the stack of the calling queue on a few
+        // hundred nested containers, which is a crash, not a thrown error. No message of this protocol
+        // nests at all, so anything deeper than a small constant is refused before it is parsed.
+        guard JSONNesting.isWithin(data, limit: WireLimits.maxClientMessageNesting) else { throw .invalidJSON }
         let any: Any
         do {
             any = try JSONSerialization.jsonObject(with: data, options: [])
@@ -290,6 +294,42 @@ extension ClientMessage {
         default:
             throw .unknownType
         }
+    }
+}
+
+/// A byte scan that bounds how deeply the containers of a JSON text are nested, without parsing it.
+public enum JSONNesting {
+    /// True when no `[` or `{` outside a string is opened more than `limit` levels deep. The scan is
+    /// iterative and reads each byte once. It does not validate the text: a text that is not JSON is
+    /// left for the parser to refuse, and the only promise is that the parser is never handed more
+    /// than `limit` nested containers.
+    public static func isWithin(_ data: Data, limit: Int) -> Bool {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for byte in data {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5C {          // backslash
+                    escaped = true
+                } else if byte == 0x22 {          // closing quote
+                    inString = false
+                }
+                continue
+            }
+            switch byte {
+            case 0x22: inString = true
+            case 0x5B, 0x7B:                      // [ {
+                depth += 1
+                if depth > limit { return false }
+            case 0x5D, 0x7D:                      // ] }
+                // An unbalanced close is invalid JSON; never let it buy extra depth.
+                if depth > 0 { depth -= 1 }
+            default: break
+            }
+        }
+        return true
     }
 }
 

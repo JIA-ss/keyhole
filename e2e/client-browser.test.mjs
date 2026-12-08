@@ -557,7 +557,7 @@ test('hidden tab: act release and paused; browser resize: new viewport', opts, a
   await page.close();
 });
 
-test('H.264 path: WebCodecs decode, epochs, acks every 2nd frame', opts, async (t) => {
+test('H.264 path: WebCodecs decode, epochs, a lone frame acknowledged at once and then every 2nd', opts, async (t) => {
   const page = await newPage();
   const c = await open(page, { query: '' });
   if (c.hello.codec !== 'h264') {
@@ -620,9 +620,10 @@ test('H.264 path: WebCodecs decode, epochs, acks every 2nd frame', opts, async (
   assert.equal(await text(page, 'badge-codec'), 'H.264');
   const r = await rectOf(page);
   assert.deepEqual([r.width, r.height], [320, 200]);
-  // cumulative acks: 2, 4, then 5 within 100 ms
+  // Cumulative acks for five frames that arrive together: the first at once (no ack is younger
+  // than 100 ms, and the server reads the age of an ack as path delay), then every 2nd frame.
   await c.waitFor((m) => m.t === 'ack' && m.seq === 5, { includePast: true });
-  assert.deepEqual(c.of('ack').map((m) => m.seq), [2, 4, 5]);
+  assert.deepEqual(c.of('ack').map((m) => m.seq), [1, 3, 5]);
   assert.deepEqual(c.of('idr'), []);
 
   // new epoch with another size: the old picture and its geometry stay until the first new frame is drawn

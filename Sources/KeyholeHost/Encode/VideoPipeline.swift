@@ -83,6 +83,16 @@ public final class VideoPipeline {
     /// Called on the pipeline queue when a keyframe was asked for and there is no picture to encode:
     /// the frame gate must let the next captured frame through.
     public var onNeedFrame: (() -> Void)?
+    /// Called on the pipeline queue when H.264 encoding failed `encoderFailureLimit` times in a row,
+    /// each time with a new session: whoever owns the pipeline should serve those clients JPEG.
+    public var onEncoderGaveUp: (() -> Void)?
+
+    /// Consecutive failures, each on a fresh session, before H.264 is given up on for a while.
+    static let encoderFailureLimit = 3
+    /// After that many failures a new session is tried this often at most.
+    static let encoderRetryInterval: TimeInterval = 5
+    /// At most one "encode failed" log line in this time.
+    static let encoderErrorLogInterval: TimeInterval = 5
 
     // Confined to `queue`.
     private let store = FrameStore()
@@ -110,6 +120,11 @@ public final class VideoPipeline {
     private var h264CreditAt: TimeInterval?
     private var jpegForcePending = false
     private var processing = false
+    /// Encode errors since the last frame that came out.
+    private var h264Failures = 0
+    private var h264RetryAt: TimeInterval = 0
+    private var lastEncodeErrorLog = -TimeInterval.infinity
+    private var encodeErrorsUnlogged = 0
 
     // Shared.
     private let history = Locked(GeometryHistory())
@@ -207,7 +222,7 @@ public final class VideoPipeline {
             self.jpegTrailing = false
             if teardownEncoder {
                 self.encoder?.teardown()
-                self.rateSize = nil
+                self.endH264Session()
             }
             self.updateRetained()
         }
@@ -246,10 +261,9 @@ public final class VideoPipeline {
         if !new.h264, old.h264 {
             // No H.264 client is left: the session is closed; the next one starts with a keyframe.
             encoder?.teardown()
-            rateSize = nil
+            endH264Session()
             lastH264Ts = -1
             lastEmittedH264Ts = -1
-            h264CreditAt = nil
         }
         if new.h264, new.fps != old.fps || new.kbps != old.kbps {
             rateSize = nil  // recomputed with the next frame
@@ -261,6 +275,53 @@ public final class VideoPipeline {
             if new.h264, h264KeyPending { encodeH264(forceKey: true, now: now) }
             if !new.jpegCaps.isEmpty, jpegForcePending { encodeJPEG(force: true, now: now) }
         }
+    }
+
+    /// The H.264 session ended (nobody watches it, or capture stopped). What rate adaptation learned
+    /// belongs to the clients and the link of that session: the next one starts at the configured
+    /// bitrate and frame rate, with no debt and no failure count.
+    private func endH264Session() {
+        rate = nil
+        rateSize = nil
+        h264Credit = 0
+        h264CreditAt = nil
+        h264Failures = 0
+        h264RetryAt = 0
+    }
+
+    /// The encoder reported an error, at submission or for a frame it had accepted. A session that
+    /// failed once is not fed again (an invalid session fails every frame from then on, and the
+    /// clients' pictures freeze): it is closed, and the next frame makes a new one, which starts with
+    /// a keyframe. After `encoderFailureLimit` failures in a row the owner is told and new sessions
+    /// are tried only every `encoderRetryInterval`.
+    private func encoderFailed(_ status: OSStatus) {
+        let now = clock.monotonic()
+        statsBox.withLock { $0.encodeErrors += 1 }
+        h264Failures += 1
+        encodeErrorsUnlogged += 1
+        if now - lastEncodeErrorLog >= VideoPipeline.encoderErrorLogInterval {
+            log?.warn("h264 encode failed; the encoder session is rebuilt",
+                      ["status": Int(status), "failures_in_a_row": h264Failures, "since_last_line": encodeErrorsUnlogged])
+            lastEncodeErrorLog = now
+            encodeErrorsUnlogged = 0
+        }
+        encoder?.teardown(completeFrames: false)
+        // Whatever the decoder has is now of unknown use: start over with a keyframe, from the
+        // stored picture if no new one comes.
+        h264KeyPending = true
+        h264Trailing = true
+        if h264Failures >= VideoPipeline.encoderFailureLimit {
+            h264RetryAt = now + VideoPipeline.encoderRetryInterval
+            if h264Failures == VideoPipeline.encoderFailureLimit {
+                log?.error("h264 encoding keeps failing", ["failures_in_a_row": h264Failures])
+                onEncoderGaveUp?()
+            }
+        }
+    }
+
+    /// Test hook: what the encoder's error callback does.
+    func simulateEncoderError(_ status: OSStatus) {
+        queue.async { self.encoderFailed(status) }
     }
 
     // MARK: Bitrate budget
@@ -401,13 +462,7 @@ public final class VideoPipeline {
         let created = H264Encoder(queue: queue, settings: H264Encoder.Settings(fps: targetFps, kbps: targetKbps,
                                                                                mode: options.encoderMode, annexB: options.annexB))
         created.onOutput = { [weak self] output in self?.emit(output) }
-        created.onError = { [weak self] (status: OSStatus) in
-            guard let self else { return }
-            self.statsBox.withLock { $0.encodeErrors += 1 }
-            self.log?.warn("h264 encode failed", ["status": Int(status)])
-            // Whatever the decoder has is now of unknown use: start over with a keyframe.
-            self.h264KeyPending = true
-        }
+        created.onError = { [weak self] (status: OSStatus) in self?.encoderFailed(status) }
         created.onDropped = { [weak self] _ in
             // Rate control left the frame out. The picture it showed is still the newest one, so
             // it is offered again; otherwise a still screen would stay on an older picture.
@@ -419,6 +474,12 @@ public final class VideoPipeline {
 
     private func encodeH264(forceKey: Bool, now: TimeInterval) {
         guard let stored = store.last else { return }
+        guard now >= h264RetryAt else {
+            // The encoder keeps failing: wait for the next try, and start it with a keyframe.
+            if forceKey { h264KeyPending = true }
+            h264Trailing = true
+            return
+        }
         let width = CVPixelBufferGetWidth(stored.pixelBuffer), height = CVPixelBufferGetHeight(stored.pixelBuffer)
         let encoder = ensureEncoder(width: width, height: height)
         let isNewContent = stored.contentTsMs > lastH264Ts
@@ -459,6 +520,7 @@ public final class VideoPipeline {
             $0.h264Bytes += output.payload.count
             if output.isKey { $0.h264Keys += 1 }
         }
+        h264Failures = 0
         payForH264(bytes: output.payload.count, now: clock.monotonic())
         // The same content as the frame before it: a refresh.
         var flags = output.tag.flags

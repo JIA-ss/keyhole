@@ -70,7 +70,8 @@ public struct WindowSnapshot: Sendable, Equatable {
 /// bounds and alpha.
 public final class WindowTracker {
     /// `kCGStatusWindowLevel`: menu-bar status items. A target's status item is not part of what is
-    /// streamed; it would stretch the stage from the menu bar to the window.
+    /// streamed; it would stretch the stage from the menu bar to the window. Overlays on this layer
+    /// are kept (see `build`).
     static let statusItemLayer = 25
 
     private let clock: any KeyholeClock
@@ -183,7 +184,13 @@ public final class WindowTracker {
             let entry = WindowRect(id: window.id, pid: window.pid, layer: window.layer, rect: window.rect,
                                    alpha: window.alpha, cls: cls)
             all.append(entry)
-            if window.layer >= 0, window.layer != statusItemLayer, WindowRules.isEligible(rect: window.rect, alpha: window.alpha) {
+            // A window on the status-item layer is left out unless it is an overlay: the layer is
+            // also `NSWindow.Level.statusBar`, a usual level for "always on top" overlays such as
+            // an in-app screenshot tool showing a frozen picture of the desktop. The gate masks from
+            // this list, so an overlay must be in it whatever its layer; the stage planner skips
+            // overlays, so it still cannot stretch the stage.
+            let statusItem = window.layer == statusItemLayer && cls != .overlay
+            if window.layer >= 0, !statusItem, WindowRules.isEligible(rect: window.rect, alpha: window.alpha) {
                 target.append(entry)
             }
         }

@@ -152,11 +152,15 @@ public protocol FrameSource: AnyObject {
     func flowFeedback(ewmaMs: Double?, unacked: Int)
     /// Counters for `/api/test/stats` and diagnostics; `nil` when the source has none.
     var debugStats: JSONValue? { get }
+    /// `POST /api/test/source?do=<name>` (`--test-hooks` only): makes the source do something a test
+    /// cannot bring about from outside. False for a name the source does not know.
+    func testCommand(_ name: String) -> Bool
 }
 
 extension FrameSource {
     public func flowFeedback(ewmaMs: Double?, unacked: Int) {}
     public var debugStats: JSONValue? { nil }
+    public func testCommand(_ name: String) -> Bool { false }
 }
 
 /// The source of a build or a run that has no capture: produces nothing and says so in `state`.

@@ -27,6 +27,9 @@ public struct LoginLimiter: Sendable {
         public var dailyFailures = 200
         public var deviceFailures = 5
         public var deviceRevokeFailures = 10
+        /// New device ids one client key may be given per rolling 24 h. Each id is a limiter lane
+        /// with its own failure budget, so the supply must be bounded.
+        public var deviceIdsPerKeyPerDay = 16
         public var tableCapacity = 4096
         public var maxPendingVerifications = 4
         public init() {}
@@ -92,6 +95,8 @@ public struct LoginLimiter: Sendable {
     private var globalLockedUntil: TimeInterval = 0
     private var globalLevel = 0
     private var daily: [Int: Int] = [:]
+    /// Times at which each client key was given a new device id (rolling 24 h).
+    private var deviceIssues: [ClientKey: [TimeInterval]] = [:]
     public private(set) var denylist = DeviceDenylist()
     public private(set) var pendingVerifications = 0
 
@@ -221,6 +226,26 @@ public struct LoginLimiter: Sendable {
         }
     }
 
+    /// Whether a login from `key` that succeeded without a device marker may be given a new device
+    /// id, and counts it. Past the daily cap the login still succeeds; it just gets no marker, so its
+    /// next attempts stay in the client-key lane.
+    public mutating func allowNewDevice(for key: ClientKey, now: TimeInterval) -> Bool {
+        var times = (deviceIssues[key] ?? []).filter { now - $0 < 86400 && $0 <= now }
+        guard times.count < limits.deviceIdsPerKeyPerDay else {
+            deviceIssues[key] = times
+            return false
+        }
+        if deviceIssues[key] == nil, deviceIssues.count >= limits.tableCapacity {
+            // Bounded table: forget the key whose last issue is the oldest.
+            if let victim = deviceIssues.min(by: { ($0.value.last ?? 0) < ($1.value.last ?? 0) })?.key {
+                deviceIssues[victim] = nil
+            }
+        }
+        times.append(now)
+        deviceIssues[key] = times
+        return true
+    }
+
     /// Inserts with an LRU bound. Entries that are not locked are evicted first, so flooding the
     /// table with new keys does not release an existing lock early.
     private func store<K: Hashable>(_ table: inout [K: Entry], _ key: K, _ entry: Entry, now: TimeInterval) {
@@ -243,6 +268,7 @@ public struct LoginLimiter: Sendable {
         globalLockedUntil = 0
         globalLevel = 0
         daily.removeAll()
+        deviceIssues.removeAll()
     }
 
     /// Number of client keys currently tracked.

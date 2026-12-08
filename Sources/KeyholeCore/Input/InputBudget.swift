@@ -87,6 +87,10 @@ public struct InputJobQueue<Payload: Sendable>: Sendable {
         public let kind: InputJobKind
         public let enqueuedAt: TimeInterval
         public let payload: Payload
+        /// A release (button up, key up) of something an earlier job pressed: it took no slot of the
+        /// budget and never goes stale. A flush still discards it, because a flush releases
+        /// everything that is held by itself.
+        public let isRelease: Bool
     }
 
     public enum DropReason: Sendable, Equatable {
@@ -118,9 +122,16 @@ public struct InputJobQueue<Payload: Sendable>: Sendable {
     public mutating func enqueue(_ payload: Payload, kind: InputJobKind, now: TimeInterval) -> InputBudget.Admission {
         let admission = budget.admit(kind, now: now)
         if admission == .accepted {
-            jobs.append(Job(epoch: epoch, kind: kind, enqueuedAt: now, payload: payload))
+            jobs.append(Job(epoch: epoch, kind: kind, enqueuedAt: now, payload: payload, isRelease: false))
         }
         return admission
+    }
+
+    /// Queues the release of something that is pressed. It is always accepted: a full queue or an
+    /// old job must not leave a key or a button held in the target (design 9.1). The caller queues a
+    /// release only for a down it accepted before, so releases are bounded by the downs.
+    public mutating func enqueueRelease(_ payload: Payload, now: TimeInterval) {
+        jobs.append(Job(epoch: epoch, kind: .event, enqueuedAt: now, payload: payload, isRelease: true))
     }
 
     /// Takes the oldest job, deciding whether it may still be delivered.
@@ -132,9 +143,9 @@ public struct InputJobQueue<Payload: Sendable>: Sendable {
             jobs.removeFirst(head)
             head = 0
         }
-        budget.release(job.kind)
+        if !job.isRelease { budget.release(job.kind) }
         if job.epoch != epoch { return .dropped(job, .staleEpoch) }
-        if InputBudget.isStale(job.kind, enqueuedAt: job.enqueuedAt, now: now) { return .dropped(job, .tooOld) }
+        if !job.isRelease, InputBudget.isStale(job.kind, enqueuedAt: job.enqueuedAt, now: now) { return .dropped(job, .tooOld) }
         return .job(job)
     }
 

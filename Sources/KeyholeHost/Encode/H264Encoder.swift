@@ -199,9 +199,13 @@ public final class H264Encoder {
 
     /// Finishes what is in flight and invalidates the session. Output that arrives afterwards belongs
     /// to an older generation and is discarded.
-    public func teardown() {
+    /// - Parameter completeFrames: `false` after an error: a session that failed is not asked to
+    ///   finish anything, it is only closed.
+    public func teardown(completeFrames: Bool = true) {
         guard let session else { return }
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        if completeFrames {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        }
         VTCompressionSessionInvalidate(session)
         self.session = nil
         generation += 1

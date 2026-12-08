@@ -25,14 +25,22 @@ export async function chooseCodec(env = globalThis) {
 
 // ---- acks --------------------------------------------------------------------------------
 
-// H.264: cumulative ack on every 2nd frame and within 100 ms of any unacked frame.
+// H.264: cumulative ack on every 2nd frame and within 100 ms of any unacked frame. A frame that
+// arrives alone (the previous ack is at least 100 ms old) is acknowledged at once: the server
+// reads `now - sentAt` of every ack as the delay of the path, and a hold on a lone frame would be
+// added to it. Batching is for load only, when the next frame is a few milliseconds away.
 export class H264Acker {
-  constructor({ send, every = 2, maxDelayMs = 100, setTimer = (cb, ms) => setTimeout(cb, ms), clearTimer = (id) => clearTimeout(id) }) {
+  constructor({
+    send, every = 2, maxDelayMs = 100,
+    setTimer = (cb, ms) => setTimeout(cb, ms), clearTimer = (id) => clearTimeout(id),
+    now = () => performance.now(),
+  }) {
     this.send = send;
     this.every = every;
     this.maxDelayMs = maxDelayMs;
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
+    this.now = now;
     this.reset();
   }
   reset() {
@@ -40,12 +48,16 @@ export class H264Acker {
     this.timer = null;
     this.unacked = 0;
     this.last = null;
+    this.lastAckAt = -Infinity;
   }
   received(seq) {
     this.last = seq;
     this.unacked += 1;
-    if (this.unacked >= this.every) this.flush();
-    else if (this.timer === null) this.timer = this.setTimer(() => { this.timer = null; this.flush(); }, this.maxDelayMs);
+    const sinceAck = this.now() - this.lastAckAt;
+    if (this.unacked >= this.every || !(sinceAck < this.maxDelayMs)) this.flush();
+    else if (this.timer === null) {
+      this.timer = this.setTimer(() => { this.timer = null; this.flush(); }, Math.max(0, this.maxDelayMs - sinceAck));
+    }
   }
   flush() {
     if (this.timer !== null) {
@@ -54,6 +66,7 @@ export class H264Acker {
     }
     if (this.unacked === 0) return;
     this.unacked = 0;
+    this.lastAckAt = this.now();
     this.send(this.last);
   }
 }

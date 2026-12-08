@@ -155,8 +155,26 @@ export class OrderedSender {
     this.sent = []; // { t, units } within the last second
     this.timer = null;
   }
+  // Text that has to wait for a send slot is merged into the piece already waiting (up to
+  // `chunkUnits`), so a key that repeats faster than `msgsPerSec` does not build a queue of
+  // one-character messages that keeps typing after the key is up. Order is kept: text is only
+  // ever added to the last queued item, never moved in front of a key.
   text(s) {
-    for (const piece of splitText(s, this.chunkUnits)) this.queue.push({ m: msg.text(piece), units: piece.length });
+    let rest = s;
+    const last = this.queue[this.queue.length - 1];
+    if (last && last.units > 0 && last.units < this.chunkUnits && rest) {
+      const room = this.chunkUnits - last.units;
+      let head = '';
+      if (rest.length <= room) head = rest;
+      else if (room >= 2) [head] = splitText(rest, room);
+      else if (!/^[\ud800-\udbff]/.test(rest)) head = rest[0];
+      if (head) {
+        last.m = msg.text(last.m.s + head);
+        last.units += head.length;
+        rest = rest.slice(head.length);
+      }
+    }
+    for (const piece of splitText(rest, this.chunkUnits)) this.queue.push({ m: msg.text(piece), units: piece.length });
     this.flush();
   }
   key(m) {
@@ -235,6 +253,7 @@ export class InputController {
     this.pressed = new Map(); // code -> { vk, mods, ch }
     this.composing = false;
     this.swallowNextInput = false;
+    this.committed = '';
     this.lastClick = { x: 0, y: 0 };
     this.lastUA = -Infinity;
     this.listeners = [];
@@ -414,6 +433,10 @@ export class InputController {
       grab.x = clampNorm(nx);
       grab.y = clampNorm(ny);
       grab.mods = pointerMods(ev, this.isMac);
+      // A target that cannot be dragged in the background (hello.caps.drag false) refuses every
+      // move between a down and an up with a note; a click during which the mouse moved by a pixel
+      // would show "dragging is not supported". The up carries the final position anyway.
+      if (this.caps.drag === false) return;
       this.pendingMove = { x: grab.x, y: grab.y, b: grab.mask, mods: grab.mods };
       this.schedule();
       return;
@@ -535,7 +558,10 @@ export class InputController {
     this.composing = false;
     if (ev.data) this.sendText(ev.data);
     this.ime.value = '';
-    this.swallowNextInput = true; // Firefox fires one more `input` after compositionend
+    // Firefox fires one more `input` for the committed text after compositionend; Chrome and
+    // Safari do not. Only that repeat is swallowed (see onInput); the timer just clears the flag.
+    this.swallowNextInput = true;
+    this.committed = ev.data || '';
     this.win.setTimeout(() => {
       this.swallowNextInput = false;
     }, 0);
@@ -546,8 +572,16 @@ export class InputController {
     if (ev.isComposing || this.composing) return;
     if (this.swallowNextInput) {
       this.swallowNextInput = false;
-      this.ime.value = '';
-      return;
+      // Is this the commit once more, or the next thing the user typed? An IME that ends a
+      // composition because a space or punctuation key was pressed delivers that character right
+      // behind the commit, before any timer runs; it must not be dropped.
+      const type = ev.inputType;
+      const repeat = type === 'insertCompositionText' || type === 'insertFromComposition'
+        || (!type && (ev.data === this.committed || this.ime.value === this.committed));
+      if (repeat) {
+        this.ime.value = '';
+        return;
+      }
     }
     const v = this.ime.value;
     this.ime.value = '';

@@ -43,9 +43,9 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     public static let stageBackground: CGColor = CGColor(srgbRed: 30.0 / 255, green: 30.0 / 255, blue: 30.0 / 255, alpha: 1)
     public static let stageBackgroundRGB = (r: 30, g: 30, b: 30)
 
-    static let restartBackoff: [TimeInterval] = [0.5, 1, 2]
-    static let failedRetryInterval: TimeInterval = 30
     static let notListedRetryInterval: TimeInterval = 1
+    /// `SCStreamError.Code.userStopped`: ended from the system's screen-recording menu.
+    static let userStoppedCode = -3817
 
     private enum Phase { case idle, starting, running }
 
@@ -69,7 +69,9 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     private var appliedPids: [pid_t] = []
     private var updateInFlight = false
     private var filterUpdateInFlight = false
-    private var attempt = 0
+    private var budget = RestartBudget()
+    /// When the current stream reported that it runs (system uptime).
+    private var runningSince: TimeInterval?
     private var retry: DispatchWorkItem?
     private var startToken = 0
     public private(set) var state = State.stopped
@@ -81,6 +83,8 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         var generation = 0
         var displayFrame: CGRect?
         var pointPixelScale = 1.0
+        /// The stream of this generation delivered at least one sample.
+        var delivered = false
     }
     private let live = Locked(Live())
 
@@ -140,7 +144,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         case .idle:
             retry?.cancel()
             retry = nil
-            attempt = 0
+            budget.reset()
             begin()
         case .starting:
             break  // picks up `wanted` when the start completes
@@ -168,7 +172,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         wanted = nil
         retry?.cancel()
         retry = nil
-        attempt = 0
+        budget.reset()
         tearDownStream()
         setState(.stopped)
     }
@@ -192,10 +196,12 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         updateInFlight = false
         filterUpdateInFlight = false
         phase = .idle
+        runningSince = nil
         live.withLock {
             $0.stream = nil
             $0.generation += 1
             $0.displayFrame = nil
+            $0.delivered = false
         }
         if let old {
             shim.stop(old, queue: control) {}
@@ -260,6 +266,7 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             $0.generation += 1
             $0.displayFrame = display.frame
             $0.pointPixelScale = Double(filter.pointPixelScale)
+            $0.delivered = false
         }
         shim.start(stream, queue: control) { [weak self] failure in
             guard let self, token == self.startToken, self.stream === stream else { return }
@@ -267,8 +274,11 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.failed(failure)
                 return
             }
+            // The restart budget is not given back here: a stream that starts and is stopped
+            // again right away would restart for ever. It is given back when a stream that ran
+            // for a while fails (see `failed`).
             self.phase = .running
-            self.attempt = 0
+            self.runningSince = ProcessInfo.processInfo.systemUptime
             self.setState(.running)
             self.reconcileRunning()
         }
@@ -327,7 +337,9 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// A start, an update or the stream itself failed: bounded restart (design 6.2).
     private func failed(_ failure: CaptureFailure) {
-        log?.warn("capture failed", ["why": failure.logCode, "attempt": attempt])
+        let ranFor = runningSince.map { ProcessInfo.processInfo.systemUptime - $0 }
+        let delivered = live.value.delivered
+        log?.warn("capture failed", ["why": failure.logCode, "attempt": budget.attempt])
         tearDownStream()
         onWillRestart?()
         guard wanted != nil else {
@@ -338,20 +350,27 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         switch failure {
         case .noPermission:
             setState(.failed, failure: failure)
-            delay = CaptureEngine.failedRetryInterval
+            delay = RestartBudget.failedRetryInterval
         case .targetNotListed:
             // The application exists but has nothing ScreenCaptureKit can share yet; not an error.
             setState(.starting)
             delay = CaptureEngine.notListedRetryInterval
+        case .userStopped:
+            // Not restarted: the person at the Mac said stop. The owner of the engine decides when
+            // capture may be asked for again (`start` after a `stop`).
+            retry?.cancel()
+            retry = nil
+            setState(.failed, failure: failure)
+            return
         default:
-            if attempt < CaptureEngine.restartBackoff.count {
-                delay = CaptureEngine.restartBackoff[attempt]
-                attempt += 1
+            switch budget.next(ranFor: ranFor, deliveredSample: delivered) {
+            case .restart(let after):
+                delay = after
                 restarts += 1
                 setState(.starting)
-            } else {
+            case .failed(let retryAfter):
                 setState(.failed, failure: failure)
-                delay = CaptureEngine.failedRetryInterval
+                delay = retryAfter
             }
         }
         let work = DispatchWorkItem { [weak self] in
@@ -367,9 +386,13 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
-        let current = live.value
+        let id = ObjectIdentifier(stream)
+        let current = live.withLock { live -> Live in
+            if live.stream == id { live.delivered = true }
+            return live
+        }
         // Samples of a stream that was already replaced are dropped.
-        guard current.stream == ObjectIdentifier(stream) else { return }
+        guard current.stream == id else { return }
         onSample?(sampleBuffer, current.generation)
     }
 
@@ -378,7 +401,45 @@ public final class CaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self, self.stream === stream else { return }
             let code = (error as NSError).code
             self.log?.warn("capture stream stopped", ["code": code])
-            self.failed(.failed("stream stopped (\(code))"))
+            self.failed(code == CaptureEngine.userStoppedCode ? .userStopped : .failed("stream stopped (\(code))"))
         }
+    }
+}
+
+/// The bounded-restart rule of design 6.2 as a value: three restarts with backoff, then `failed`
+/// and one retry every 30 s.
+///
+/// The budget is given back only by a stream that proved itself: it ran for `stableAfter` and
+/// delivered a sample. A stream that starts without an error and is stopped again right away (a
+/// persistent fault after a successful start) uses the budget up like a start that fails.
+public struct RestartBudget: Sendable, Equatable {
+    public static let backoff: [TimeInterval] = [0.5, 1, 2]
+    public static let failedRetryInterval: TimeInterval = 30
+    public static let stableAfter: TimeInterval = 10
+
+    public enum Verdict: Sendable, Equatable {
+        case restart(after: TimeInterval)
+        /// Report `capture: failed` and try once more after the interval.
+        case failed(retryAfter: TimeInterval)
+    }
+
+    public private(set) var attempt = 0
+
+    public init() {}
+
+    /// A start or a stream failed.
+    /// - Parameters:
+    ///   - ranFor: how long the stream had reported that it runs; `nil` when it never got there.
+    ///   - deliveredSample: whether it delivered any sample.
+    public mutating func next(ranFor: TimeInterval?, deliveredSample: Bool) -> Verdict {
+        if let ranFor, ranFor >= RestartBudget.stableAfter, deliveredSample { attempt = 0 }
+        guard attempt < RestartBudget.backoff.count else { return .failed(retryAfter: RestartBudget.failedRetryInterval) }
+        defer { attempt += 1 }
+        return .restart(after: RestartBudget.backoff[attempt])
+    }
+
+    /// Capture is asked for anew (after a stop).
+    public mutating func reset() {
+        attempt = 0
     }
 }

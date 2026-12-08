@@ -58,6 +58,12 @@ public final class ClientSession {
     var framesSkipped = 0
     /// Ack-delay estimate of this client's H.264 stream (design 7.3).
     var ackDelay = AckDelayEstimator()
+    /// The page asked for control (`hello role:"control"`, `ctl take`) and has not given it up or
+    /// lost it to another client since. Such a connection inherits control when the controller of
+    /// its own session goes away.
+    var wantsControl = false
+    /// `ackDelay.samples` at the last rate-adaptation step this client led.
+    var ackSamplesFed: UInt64 = 0
     /// A frame for this client was skipped by flow control and nothing newer was sent since: its
     /// picture is behind. Cleared by the next frame that is sent.
     var stale = false

@@ -138,6 +138,16 @@ public struct EventFlags: OptionSet, Sendable, Hashable {
         if mods.contains(.command) { f.insert(.command) }
         self = f
     }
+
+    /// The four client-controlled modifiers these flags carry.
+    public var mods: Mods {
+        var m: Mods = []
+        if contains(.shift) { m.insert(.shift) }
+        if contains(.control) { m.insert(.control) }
+        if contains(.option) { m.insert(.option) }
+        if contains(.command) { m.insert(.command) }
+        return m
+    }
 }
 
 /// Flags for a key event: the wire modifiers plus SecondaryFn/NumericPad derived from the key code

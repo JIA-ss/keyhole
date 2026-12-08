@@ -2,8 +2,8 @@
 // side (KeyholeCore/Wire, KeyholeHost/Session/Hub.swift). Each test states the user-visible failure
 // in its name and the reason in its comment. Pure Node: no server, no browser.
 //
-// These are EXPECTED TO FAIL until Web/input.js and Web/proto.js are fixed; nothing here is a style
-// preference. The real-browser and real-server counterparts are in review-client-browser.test.mjs
+// They were written as reproductions that failed until Web/input.js and Web/proto.js were fixed, and
+// stay as regression tests; nothing here is a style preference. The real-browser and real-server counterparts are in review-client-browser.test.mjs
 // and review-ackdelay.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';

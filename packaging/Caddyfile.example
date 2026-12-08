@@ -1,0 +1,18 @@
+# Caddy in front of Keyhole (docs/caddy.md). Replace keyhole.example.com with your host name and
+# start Keyhole with:
+#
+#   keyhole serve --target <bundle id> --behind-proxy --allowed-host keyhole.example.com
+#
+# Caddy obtains the certificate, upgrades WebSockets and sets X-Forwarded-For, -Proto and -Host.
+# Not run against a real Caddy by the project's tests; check it against your Caddy version.
+keyhole.example.com {
+    reverse_proxy 127.0.0.1:8787 {
+        # Keep running WebSockets open across a configuration reload.
+        stream_close_delay 5m
+        transport http {
+            # Shorter than the 150 s Keyhole keeps an idle proxy connection, so that Caddy never
+            # reuses a connection Keyhole is closing.
+            keepalive 60s
+        }
+    }
+}

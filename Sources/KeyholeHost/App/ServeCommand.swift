@@ -71,9 +71,25 @@ public enum ServeCommand {
         return .success(Plan(config: config, directory: directory, logDirectory: expand(config.logDir), assets: assets))
     }
 
+    /// The exit code of a `serve` that could not start. Started by launchd, a start failure ends
+    /// with 0: the LaunchAgent restarts the server after every other exit code (`KeepAlive` with
+    /// `SuccessfulExit` false), and a missing password, a typo in config.json or a busy port would
+    /// otherwise be a respawn every ten seconds for as long as the user is logged in. A crash and a
+    /// signal still restart it.
+    static func startFailureExitCode(_ code: Int32, underLaunchd: Bool) -> Int32 {
+        underLaunchd ? CLI.exitOK : code
+    }
+
+    /// Says why `serve` cannot start (on stderr, which the LaunchAgent sends to `agent.log` in the
+    /// log directory) and ends the process.
     private static func fail(_ message: String, code: Int32 = CLI.exitConfig) -> Never {
         CLI.error(message)
-        exit(code)
+        let underLaunchd = SystemState.runsUnderLaunchd()
+        if underLaunchd {
+            CLI.note("keyhole: not started, and not asking launchd to try again. Fix the problem above, then run: "
+                + "launchctl kickstart -k gui/\(getuid())/dev.keyhole.app")
+        }
+        exit(startFailureExitCode(code, underLaunchd: underLaunchd))
     }
 
     /// Runs the server until SIGINT or SIGTERM.
@@ -139,11 +155,25 @@ public enum ServeCommand {
         let permissions = SystemState.preflightPermissions()
 
         // Target identity and the full-access rule.
-        let identity = SystemState.identifyTarget(config.target)
-        // The kind is detected from the running target's bundle unless --target-kind names it.
-        let resolved = config.testPattern
-            ? nil : TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind).resolve()
-        let targetKind = config.targetKind ?? resolved?.kind ?? .appkit
+        var identity = SystemState.identifyTarget(config.target)
+        // The kind is detected from the running target's bundle unless --target-kind names it. The
+        // rule is evaluated here for the message and the exit code; the resolver of the capture
+        // source applies it again to whatever process is the target later.
+        let startResolver = config.testPattern ? nil : TargetResolver(
+            target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind, fullAccessAcknowledged: true)
+        let resolved = startResolver?.resolve()
+        if let startResolver, !startResolver.pidTargetExists {
+            fail("--target \(config.target): no such process. A pid names one running process; start the application first, or name it by bundle identifier.")
+        }
+        // Not running: look the application up on disk, so that a risky target named by display
+        // name ("Script Editor") is refused now and not attached when it is launched later.
+        var installedKind: TargetKind?
+        if !config.testPattern, !identity.running, resolved == nil,
+           let installed = TargetResolver.installedApplication(named: config.target) {
+            if identity.bundleId == nil { identity.bundleId = installed.bundleId }
+            installedKind = installed.kind
+        }
+        let targetKind = config.targetKind ?? resolved?.kind ?? installedKind ?? .appkit
         switch FullAccessRule.evaluate(bundleId: identity.bundleId ?? resolved?.bundleId, kind: targetKind,
                                        acknowledged: config.iUnderstandFullAccess) {
         case .allowed:
@@ -256,6 +286,7 @@ public enum ServeCommand {
                      ("sessions", .int(authState.sessions.count)), ("source", source.debugStats ?? .null),
                      ("input", stack?.router.debugStats ?? .null))
             }
+            hooks.sourceCommand = { source.testCommand($0) }
             router.hooks = hooks
         }
         queue.sync { hub.start() }

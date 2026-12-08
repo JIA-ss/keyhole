@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- LaunchAgent template (docs/design.md 12.4). scripts/install.sh replaces @APP@ with the path of
-     the installed Keyhole.app. The agent runs in the logged-in user's graphical session only:
-     capture and input do not exist anywhere else. `serve` reads its options from config.json in
-     the Keyhole support directory. -->
+     the installed Keyhole.app and @LOGS@ with the log directory (~/Library/Logs/Keyhole). The
+     agent runs in the logged-in user's graphical session only: capture and input do not exist
+     anywhere else. `serve` reads its options from config.json in the Keyhole support directory. -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
@@ -22,7 +22,12 @@
 	<string>Interactive</string>
 	<key>RunAtLoad</key>
 	<true/>
-	<!-- Restart after a crash, not after a clean exit or a configuration error. -->
+	<!-- Restart after every exit with a non-zero code or by a signal (a crash), at most once per
+	     ThrottleInterval. Not after exit code 0: that is a clean stop, and it is also what `serve`
+	     returns under launchd when it cannot start (no password, no target, a mistake in
+	     config.json, a busy port, a full-access target without the acknowledgement), so that such a
+	     mistake is one line in agent.log and not a respawn every ten seconds. After fixing it:
+	     launchctl kickstart -k gui/$(id -u)/dev.keyhole.app -->
 	<key>KeepAlive</key>
 	<dict>
 		<key>SuccessfulExit</key>
@@ -30,5 +35,11 @@
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
+	<!-- What `serve` says before its own log files exist: why it could not start. launchd appends;
+	     the file stays small because a start failure is not retried. -->
+	<key>StandardErrorPath</key>
+	<string>@LOGS@/agent.log</string>
+	<key>StandardOutPath</key>
+	<string>@LOGS@/agent.log</string>
 </dict>
 </plist>

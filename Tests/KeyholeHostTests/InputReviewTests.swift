@@ -3,11 +3,8 @@ import CoreGraphics
 import KeyholeCore
 @testable import KeyholeHost
 
-// Reproductions from the input-correctness review. Every test here states behaviour the design
-// asks for and that the code does not have yet, so each assertion block is wrapped in
-// `XCTExpectFailure`: the suite stays green while the defect exists. When a defect is fixed its
-// test reports "expected failure did not occur"; remove the `XCTExpectFailure` line of that test
-// then and keep the test as the regression test.
+// Regression tests from the input-correctness review. Each one was committed as a reproduction
+// (wrapped in `XCTExpectFailure`) and became a plain test when its defect was fixed.
 //
 // Nothing is posted to any application: the router runs over `RecordingBackend`, the backend over
 // `RecordingPoster`.
@@ -53,7 +50,6 @@ final class InputReviewReleaseTests: XCTestCase {
         h.router.apply(profile: InputReviewReleaseTests.off)
         h.router.waitUntilIdle()
         h.button(50, 60, down: false)
-        XCTExpectFailure("the up of a delivered down is refused once the kind is in disabledKinds")
         XCTAssertTrue(h.backend.calls.contains(where: \.isButtonUp), "calls: \(h.backend.calls)")
     }
 
@@ -67,7 +63,6 @@ final class InputReviewReleaseTests: XCTestCase {
         h.router.waitUntilIdle()
         h.router.flush(.controllerDisconnected)
         h.router.waitUntilIdle()
-        XCTExpectFailure("releaseAll goes through deliver(), which refuses switched-off kinds")
         XCTAssertTrue(h.backend.calls.contains(where: \.isButtonUp), "calls: \(h.backend.calls)")
         XCTAssertTrue(h.backend.calls.contains { $0.isKeyUp(0) }, "calls: \(h.backend.calls)")
     }
@@ -80,7 +75,6 @@ final class InputReviewReleaseTests: XCTestCase {
         XCTAssertEqual(h.backend.calls.count, 1)
         h.environment.status = SourceStatus(target: .noWindow, session: .ok, capturePermitted: true, capture: .running)
         h.key(VK.return, down: false)
-        XCTExpectFailure("gate A at arrival refuses ups too, and nothing releases the held key")
         XCTAssertTrue(h.backend.calls.contains { $0.isKeyUp(VK.return) }, "calls: \(h.backend.calls)")
     }
 
@@ -92,7 +86,6 @@ final class InputReviewReleaseTests: XCTestCase {
         h.key(VK.right, down: true)
         XCTAssertEqual(h.backend.calls.count, 1)
         let refusal = h.key(VK.right, down: false, mods: [.control])
-        XCTExpectFailure("submit() runs KeyPolicy on ups with the modifiers of the up")
         XCTAssertNil(refusal)
         XCTAssertTrue(h.backend.calls.contains { $0.isKeyUp(VK.right) }, "calls: \(h.backend.calls)")
     }
@@ -108,7 +101,6 @@ final class InputReviewReleaseTests: XCTestCase {
         h.clock.advance(by: WireLimits.inputJobTTL + 0.5)
         h.queue.resume()
         h.router.waitUntilIdle()
-        XCTExpectFailure("the stale-job rule drops ups as well; the button stays down in the target")
         XCTAssertTrue(h.backend.calls.contains(where: \.isButtonUp), "calls: \(h.backend.calls)")
     }
 
@@ -132,7 +124,6 @@ final class InputReviewReleaseTests: XCTestCase {
         _ = router.submit(.key(vk: 0, down: true, mods: [], isRepeat: true, ch: "a"), from: "t")
         router.waitUntilIdle()
         router.waitUntilIdle()
-        XCTExpectFailure("key() calls keys.up(vk) for a repeat that failed gate A, so releaseAll finds nothing held")
         XCTAssertTrue(backend.calls.contains { $0.isKeyUp(0) }, "calls: \(backend.calls)")
     }
 }
@@ -157,7 +148,6 @@ final class InputReviewBackendTests: XCTestCase {
             if case .pid(_, let auth) = entry { return auth }
             return nil
         }
-        XCTExpectFailure("BackgroundBackend.text posts with auth: false")
         XCTAssertEqual(auth, [true, true])
     }
 
@@ -171,7 +161,55 @@ final class InputReviewBackendTests: XCTestCase {
         try backend.key(vk: VK.z, down: false, flags: [.maskCommand], route: route, repeat: false)
         let up = try XCTUnwrap(poster.events.last)
         XCTAssertEqual(up.kind, .keyUp)
-        XCTExpectFailure("the up is posted with the flags of the down, Command included")
         XCTAssertEqual(up.flags & CGEventFlags.maskCommand.rawValue, 0)
+    }
+}
+
+final class InputReviewFocusTests: XCTestCase {
+    /// Review finding: the defocus record after 5 s of silence was posted even when the target had
+    /// become the real front application (the local user clicked it): it took the key focus away
+    /// from the window the user was typing in. No record goes to a target that is really in front.
+    func testNoDefocusRecordIsPostedToATargetThatBecameFrontmost() {
+        let poster = RecordingPoster()
+        let clock = ManualClock()
+        var front = false
+        let session = FocusSession(poster: poster, clock: clock, enabled: true, ownerIsFront: { _ in front }, sleeper: { _ in })
+        session.ensureFocus(windowId: 7)
+        XCTAssertEqual(poster.entries, [.record(focus: true, windowId: 7)])
+        front = true   // the local user brings the target to the front
+        clock.advance(by: FocusSession.idleSeconds + 1)
+        session.idle()
+        XCTAssertEqual(poster.entries, [.record(focus: true, windowId: 7)], "no defocus record: \(poster.entries)")
+        XCTAssertNil(session.focusedWindow)
+        // While it is in front nothing is faked either.
+        session.ensureFocus(windowId: 7)
+        session.ensureFocus(windowId: 8)
+        XCTAssertEqual(poster.entries.count, 1)
+        // Back in the background: the burst starts with a focus record again and ends with a defocus.
+        front = false
+        session.ensureFocus(windowId: 7)
+        clock.advance(by: FocusSession.idleSeconds + 1)
+        session.idle()
+        XCTAssertEqual(Array(poster.entries.dropFirst()), [.record(focus: true, windowId: 7), .record(focus: false, windowId: 7)])
+    }
+}
+
+// MARK: - The self-test's text sample
+
+final class InputReviewSelfTestSampleTests: XCTestCase {
+    /// The capability report may only say "16-unit chunks are accepted" on the strength of a sample
+    /// that really crosses a chunk boundary, with a surrogate pair on it.
+    func testTheChunkedSampleCrossesAChunkBoundaryWithASurrogatePairOnIt() throws {
+        let sample = SelfTestRun.chunkedTextSample
+        let units = Array(sample.utf16)
+        let size = WireLimits.textChunkUnits
+        XCTAssertGreaterThan(units.count, 2 * size)
+        XCTAssertTrue(UTF16.isLeadSurrogate(units[size - 1]) && UTF16.isTrailSurrogate(units[size]),
+                      "a pair lies across units \(size - 1) and \(size)")
+        let plan = try TextPlan.sanitize(sample).get()
+        XCTAssertFalse(plan.removedAnything, "nothing is removed from it")
+        XCTAssertGreaterThanOrEqual(plan.chunks.count, 3)
+        XCTAssertEqual(Array(plan.chunks.joined()), units)
+        XCTAssertEqual(plan.chunks[0].count, size - 1, "the pair moved to the second chunk whole")
     }
 }

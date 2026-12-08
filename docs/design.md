@@ -1,8 +1,8 @@
 # Keyhole v0.1 — Architecture and Implementation Design (revision 2)
 
-Status: design, not yet implemented. Date: 2026-12-07. Research host: Mac mini M4, macOS 27.0.1, Swift 6.4.2, Node 26.13.1, Google Chrome installed.
+Status: the design that the code in this repository implements. Where the code differs, `docs/deviations.md` says so and wins: its "Current status" section lists what is missing or different at HEAD. What has been run and what has not is in `docs/testing.md`. Date of the design: 2026-12-07. Research host: Mac mini M4, macOS 27.0.1, Swift 6.4.2, Node 26.13.1, Google Chrome installed.
 
-Evidence tags: **[V]** verified-by-local-test, **[V2]** verified-by-local-test in this revision, **[S]** confirmed-in-source-or-official-docs, **[A]** author-claim, **[I]** inference, **[U]** unverified. `R/` means `research/`.
+Evidence tags: **[V]** verified-by-local-test, **[V2]** verified-by-local-test in this revision, **[S]** confirmed-in-source-or-official-docs, **[A]** author-claim, **[I]** inference, **[U]** unverified. `R/` means `research/`: the spike sources and logs written while this design was researched. **They are not part of this repository and are not published.** An `R/...` reference therefore names where a result came from, not a file a reader can open; the results that matter for the product are re-checked by the tests listed in `docs/testing.md`.
 
 New local evidence in this revision (capture-only or compile-only; nothing clicked or typed; the only capture target was the self-made spike window):
 
@@ -947,12 +947,3 @@ Every blocker and major finding was adopted. Four suggestions were adopted in a 
 | Gate text injection on Secure Input (or remove the field) | Partial gate | Secure Input is a global flag that the Mac owner's own apps can hold for hours (terminal "secure keyboard entry", a focused password field elsewhere). Gating all pid-routed typing on it would block the remote user for reasons unrelated to the target. It gates the two paths where it matters: the AX text fallback (together with the `AXSecureTextField` role check) and `--unsafe-takeover-hid-keys` |
 
 Deviations that go further than the review asked: takeover keys stay pid-routed, with HID keys available only as an explicitly named unsafe flag; LAN cleartext is its own request class with its own password and cookie; every forwarded frame and button-down uses a fresh window list instead of forcing extra polls.
-
----
-
-## Appendix: host state the research left behind
-
-- A macOS privacy alert asking whether "T3 Code (Nightly)" may bypass the system window picker was triggered by the capture spikes and left unanswered. Tier 2 runs from this dev session hit the same policy.
-- A `kh_session` cookie for 127.0.0.1 remains in the Camofox `general` profile (spike server stopped; harmless).
-- Throwaway signing keychain and test app exist only under `R/platsec`.
-- This revision added only scratch sources, binaries and one throwaway SwiftPM package under `R/revise/`; the spike window process was terminated.

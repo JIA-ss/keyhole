@@ -122,7 +122,9 @@ public enum DoctorCommand {
             let raw = WindowTracker.readWindowList()
             var owners: [pid_t] = []
             for window in raw where !owners.contains(window.pid) { owners.append(window.pid) }
-            let resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind)
+            // A report, not an attach: the full-access rule is not applied here.
+            let resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind,
+                                          fullAccessAcknowledged: true)
             if let group = resolver.resolve(windowOwners: owners) {
                 let windows = raw.filter { group.contains($0.pid) && $0.layer == 0 }.count
                 facts.target = .init(running: true, kind: group.kind, processes: group.pids.count, windows: windows,

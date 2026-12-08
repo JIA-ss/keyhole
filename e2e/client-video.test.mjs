@@ -31,29 +31,45 @@ test('codec choice: ?codec= override', async () => {
 
 // ---- acks ---------------------------------------------------------------------------------
 
-test('H.264 acks: every 2nd frame, and within 100 ms of any unacked frame', () => {
+test('H.264 acks: a lone frame at once, every 2nd frame under load, and within 100 ms of any unacked frame', () => {
   const acks = [];
   const timers = [];
-  const a = new H264Acker({ send: (s) => acks.push(s), setTimer: (cb, ms) => { timers.push({ cb, ms }); return timers.length; }, clearTimer: (id) => { timers[id - 1] = null; } });
-  a.received(1);
-  assert.deepEqual(acks, []);
-  assert.equal(timers[0].ms, 100);
-  a.received(2);
-  assert.deepEqual(acks, [2]);
-  assert.equal(timers[0], null); // timer cancelled by the ack
+  let clock = 1000;
+  const a = new H264Acker({
+    send: (s) => acks.push(s), now: () => clock,
+    setTimer: (cb, ms) => { timers.push({ cb, ms }); return timers.length; }, clearTimer: (id) => { timers[id - 1] = null; },
+  });
+  a.received(1); // nothing was acknowledged before: no reason to hold it
+  assert.deepEqual(acks, [1]);
+  assert.equal(timers.length, 0);
+  clock += 10;
+  a.received(2); // 10 ms after an ack: load, wait for the next frame or for the rest of the 100 ms
+  assert.deepEqual(acks, [1]);
+  assert.equal(timers[0].ms, 90);
+  clock += 10;
   a.received(3);
-  timers[1].cb(); // 100 ms pass with frame 3 unacked
-  assert.deepEqual(acks, [2, 3]);
+  assert.deepEqual(acks, [1, 3]);
+  assert.equal(timers[0], null); // timer cancelled by the ack
+  clock += 30;
   a.received(4);
-  a.received(5);
-  a.received(6);
-  a.received(7);
-  assert.deepEqual(acks, [2, 3, 5, 7]);
+  assert.equal(timers[1].ms, 70);
+  clock += 70;
+  timers[1].cb(); // 100 ms after the last ack with frame 4 unacked
+  assert.deepEqual(acks, [1, 3, 4]);
+  for (const seq of [5, 6, 7, 8]) { clock += 16; a.received(seq); }
+  assert.deepEqual(acks, [1, 3, 4, 6, 8]);
   a.flush();
-  assert.deepEqual(acks, [2, 3, 5, 7]); // nothing unacked
+  assert.deepEqual(acks, [1, 3, 4, 6, 8]); // nothing unacked
+  clock += 600;
+  a.received(9); // a caret blink, a settle refresh: alone again, acknowledged on arrival
+  assert.deepEqual(acks, [1, 3, 4, 6, 8, 9]);
+  clock += 5;
   a.received(0xffffffff);
   a.received(0); // wraps
   assert.equal(acks.at(-1), 0);
+  a.reset();
+  a.received(1);
+  assert.equal(acks.at(-1), 1, 'after a reset the first frame is a lone frame again');
 });
 
 test('JPEG acks: cumulative, only when finished, never above a frame still decoding', () => {
@@ -350,13 +366,14 @@ test('H.264: an unsupported config falls back to JPEG after the re-check', async
   assert.deepEqual(y.of('set'), [{ t: 'set', codec: 'jpeg' }]);
 });
 
-test('H.264: cumulative ack on every 2nd received frame, whether decoded or skipped', () => {
+test('H.264: cumulative ack for a lone frame at once, then on every 2nd received frame, whether decoded or skipped', () => {
   const x = world();
   x.player.onConfig(config(1));
-  for (let s = 1; s <= 5; s++) x.player.onBinary(h264(s, { key: s === 1 }));
-  assert.deepEqual(x.of('ack').map((m) => m.seq), [2, 4]);
-  x.player.h264Ack.flush(); // what the 100 ms timer does
-  assert.deepEqual(x.of('ack').map((m) => m.seq), [2, 4, 5]);
+  for (let s = 1; s <= 6; s++) x.player.onBinary(h264(s, { key: s === 1 }));
+  // Frame 1 arrives alone (nothing was acknowledged before); the burst behind it is batched.
+  assert.deepEqual(x.of('ack').map((m) => m.seq), [1, 3, 5]);
+  x.player.h264Ack.flush(); // what the timer does within 100 ms
+  assert.deepEqual(x.of('ack').map((m) => m.seq), [1, 3, 5, 6]);
   x.player.reset();
 });
 
@@ -509,11 +526,12 @@ test('default timers are not invoked as methods of the acker', () => {
   try {
     const acks = [];
     const a = new H264Acker({ send: (n) => acks.push(n) });
-    a.received(1); // arms the 100 ms timer
-    a.received(2); // clears it and acks
-    a.received(3);
-    a.reset();
-    assert.deepEqual(acks, [2]);
+    a.received(1); // alone: acknowledged at once
+    a.received(2); // arms the timer
+    a.received(3); // clears it and acks
+    a.received(4); // arms it again
+    a.reset(); // and clears it
+    assert.deepEqual(acks, [1, 3]);
   } finally {
     globalThis.setTimeout = realSet;
     globalThis.clearTimeout = realClear;

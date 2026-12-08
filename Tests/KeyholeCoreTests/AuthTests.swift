@@ -334,9 +334,9 @@ final class DeviceCookieTests: XCTestCase {
     func testIssueAndVerify() {
         let id = DeviceCookie.newDeviceId()
         XCTAssertEqual(Base64URL.decode(id)?.count, 16)
-        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall)
-        XCTAssertTrue(cookie.hasPrefix("v1.\(id).1800000000."))
-        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall + 10), id)
+        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall, requestClass: .loopback)
+        XCTAssertTrue(cookie.hasPrefix("v2.\(id).1800000000.o."))
+        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall + 10, requestClass: .loopback), id)
         // The value is a cookie-octet string: no quoting needed.
         XCTAssertTrue(cookie.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 | 0x20 >= 0x61 && $0 | 0x20 <= 0x7A) || $0 == 0x2E || $0 == 0x2D || $0 == 0x5F })
     }
@@ -349,41 +349,42 @@ final class DeviceCookieTests: XCTestCase {
 
     func testWrongKeyOrTamperingFails() {
         let id = DeviceCookie.newDeviceId()
-        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall)
-        XCTAssertNil(DeviceCookie.verify(cookie, key: [UInt8](repeating: 0x12, count: 32), wallNow: wall))
+        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall, requestClass: .loopback)
+        XCTAssertNil(DeviceCookie.verify(cookie, key: [UInt8](repeating: 0x12, count: 32), wallNow: wall, requestClass: .loopback))
         let other = DeviceCookie.newDeviceId()
-        XCTAssertNil(DeviceCookie.verify(cookie.replacingOccurrences(of: id, with: other), key: key, wallNow: wall))
-        XCTAssertNil(DeviceCookie.verify(cookie.replacingOccurrences(of: "1800000000", with: "1800000001"), key: key, wallNow: wall))
-        XCTAssertNil(DeviceCookie.verify(String(cookie.dropLast()), key: key, wallNow: wall))
-        XCTAssertNil(DeviceCookie.verify(cookie + "A", key: key, wallNow: wall))
-        XCTAssertNil(DeviceCookie.verify("v2" + cookie.dropFirst(2), key: key, wallNow: wall))
+        XCTAssertNil(DeviceCookie.verify(cookie.replacingOccurrences(of: id, with: other), key: key, wallNow: wall, requestClass: .loopback))
+        XCTAssertNil(DeviceCookie.verify(cookie.replacingOccurrences(of: "1800000000", with: "1800000001"), key: key, wallNow: wall, requestClass: .loopback))
+        XCTAssertNil(DeviceCookie.verify(String(cookie.dropLast()), key: key, wallNow: wall, requestClass: .loopback))
+        XCTAssertNil(DeviceCookie.verify(cookie + "A", key: key, wallNow: wall, requestClass: .loopback))
+        XCTAssertNil(DeviceCookie.verify("v1" + cookie.dropFirst(2), key: key, wallNow: wall, requestClass: .loopback))
     }
 
     func testGarbageIsRejected() {
-        for bad in ["", "v1", "v1...", "v1.a.b.c", "....", "v1.\(DeviceCookie.newDeviceId()).-5.AAAA", String(repeating: "A", count: 5000),
-                    "v1.\(DeviceCookie.newDeviceId()).1800000000.", "v1.\(DeviceCookie.newDeviceId()).1800000000.AAAA.extra"] {
-            XCTAssertNil(DeviceCookie.verify(bad, key: key, wallNow: wall), bad)
+        for bad in ["", "v2", "v2....", "v2.a.b.o.c", ".....", "v2.\(DeviceCookie.newDeviceId()).-5.o.AAAA", String(repeating: "A", count: 5000),
+                    "v2.\(DeviceCookie.newDeviceId()).1800000000.o.", "v2.\(DeviceCookie.newDeviceId()).1800000000.o.AAAA.extra",
+                    "v1.\(DeviceCookie.newDeviceId()).1800000000.AAAA"] {
+            XCTAssertNil(DeviceCookie.verify(bad, key: key, wallNow: wall, requestClass: .loopback), bad)
         }
     }
 
     func testExpiry() {
         let id = DeviceCookie.newDeviceId()
-        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall)
-        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall + 2_592_000), id)
-        XCTAssertNil(DeviceCookie.verify(cookie, key: key, wallNow: wall + 2_592_001), "30 days")
-        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall - 3600), id, "a small backwards clock step is tolerated")
-        XCTAssertNil(DeviceCookie.verify(cookie, key: key, wallNow: wall - 90_000))
+        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall, requestClass: .loopback)
+        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall + 2_592_000, requestClass: .loopback), id)
+        XCTAssertNil(DeviceCookie.verify(cookie, key: key, wallNow: wall + 2_592_001, requestClass: .loopback), "30 days")
+        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall - 3600, requestClass: .loopback), id, "a small backwards clock step is tolerated")
+        XCTAssertNil(DeviceCookie.verify(cookie, key: key, wallNow: wall - 90_000, requestClass: .loopback))
     }
 
     func testDenylist() {
         let id = DeviceCookie.newDeviceId()
-        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall)
+        let cookie = DeviceCookie.issue(deviceId: id, key: key, wallNow: wall, requestClass: .loopback)
         var deny = DeviceDenylist()
-        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall, denylist: deny), id)
+        XCTAssertEqual(DeviceCookie.verify(cookie, key: key, wallNow: wall, requestClass: .loopback, denylist: deny), id)
         deny.add(id)
         deny.add(id)
         XCTAssertEqual(deny.ids, [id])
-        XCTAssertNil(DeviceCookie.verify(cookie, key: key, wallNow: wall, denylist: deny))
+        XCTAssertNil(DeviceCookie.verify(cookie, key: key, wallNow: wall, requestClass: .loopback, denylist: deny))
     }
 
     func testDenylistIsBounded() {

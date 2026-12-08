@@ -9,6 +9,11 @@
 #
 # --adhoc (also used when no identity exists): an ad-hoc signature. Good for a first look; macOS
 # then treats every rebuild as a new program and the permission grants do not carry over.
+#
+# With a one-time identity (make-signing-identity.sh --mode once) the private key was deleted
+# right after the bundles in build/ were signed. Nothing can be signed with it again: this script
+# then only checks that the bundle still carries that signature (a copy made with ditto does) and
+# leaves it as it is. A bundle that does not carry it needs a new identity, or --adhoc.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=scripts/lib-signing.sh
@@ -60,6 +65,27 @@ KEYHOLE_SIGNING_IDENTITY=""
 KEYHOLE_LEAF_SHA1=""
 # shellcheck disable=SC1090
 . "$KEYHOLE_SIGNING_INFO"
+
+if [ "$KEYHOLE_SIGNING_MODE" = once ] && [ "${KEYHOLE_KEYCHAIN_UNLOCKED:-0}" != 1 ] && [ ! -e "$KEYHOLE_KEYCHAIN" ]; then
+  expected="$(requirement_for "$bundle_id" "$KEYHOLE_LEAF_SHA1")"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "would check that $app carries the signature of the one-time identity: $expected"
+    exit 0
+  fi
+  if codesign --verify --strict "$app" 2>/dev/null; then
+    actual="$(codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')"
+    if [ "$actual" = "$expected" ]; then
+      echo "Signature kept: $app"
+      echo "Designated requirement: $actual"
+      exit 0
+    fi
+  fi
+  echo "sign: $app is not signed with the one-time identity, and that identity cannot sign again:" >&2
+  echo "sign: its private key was deleted after its first use (mode 'once')." >&2
+  echo "sign: make a new identity (scripts/make-signing-identity.sh; the permissions have to be granted again)" >&2
+  echo "sign: or sign ad hoc (--adhoc)." >&2
+  exit 1
+fi
 
 sign_args=(--force --options runtime --timestamp=none --identifier "$bundle_id" --sign "$KEYHOLE_SIGNING_IDENTITY")
 expected=""

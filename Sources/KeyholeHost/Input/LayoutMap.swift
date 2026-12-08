@@ -35,6 +35,11 @@ public final class LayoutMap: @unchecked Sendable {
                                              VK.pageUp, VK.pageDown, VK.help, VK.keypadEnter, VK.keypadClear])
         .sorted()
 
+    /// `UCKeyTranslate` options: dead keys off, so a dead key reports the character it stands for
+    /// instead of an empty string. The constant in the headers is the bit **number** (0); the
+    /// option is the mask.
+    static let noDeadKeys = OptionBits(1 << kUCKeyTranslateNoDeadKeysBit)
+
     private let tables: Locked<Tables>
 
     /// - Parameter tables: fixed tables (tests); `nil` reads the current layout now.
@@ -109,7 +114,7 @@ public final class LayoutMap: @unchecked Sendable {
                 var units = [UniChar](repeating: 0, count: 4)
                 let modifiers: UInt32 = shift ? UInt32(shiftKey >> 8) & 0xFF : 0
                 let status = UCKeyTranslate(layout, vk, UInt16(kUCKeyActionDown), modifiers, keyboardType,
-                                            OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeys, units.count, &length, &units)
+                                            LayoutMap.noDeadKeys, &deadKeys, units.count, &length, &units)
                 guard status == noErr, length > 0 else { return nil }
                 let text = String(decoding: units.prefix(length), as: UTF16.self)
                 return text.count == 1 ? text.first : nil

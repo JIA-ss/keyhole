@@ -137,11 +137,27 @@ public final class Hub: FrameSourceDelegate {
         if controller == client.id {
             controller = nil
             sink?.flush(.controllerDisconnected)
+            if !shuttingDown { inheritControl(from: client) }
         }
         if !shuttingDown {
             updateDemand()
             broadcastState()
         }
+    }
+
+    /// The controller's connection is gone. A page that lost its path without a close reconnects
+    /// while the server still holds the dead socket (the page gives up after 20 s of silence, the
+    /// server after 45 s), so its new connection may have been told "viewer". Control goes to the
+    /// newest live connection of the same session that asked for it; connections of other sessions
+    /// never inherit, they take control with `ctl take` as before.
+    private func inheritControl(from gone: ClientSession) {
+        let heirs = clients.values.filter {
+            $0.isActive && $0.wantsControl && $0.session.id == gone.session.id && inputRefused(for: $0.requestClass) == nil
+        }
+        guard let heir = heirs.max(by: { $0.openedAt < $1.openedAt }) else { return }
+        controller = heir.id
+        audit.record(.controlTaken(by: heir.session.logId, from: gone.session.logId))
+        log.debug("control passed to another connection of the same session")
     }
 
     /// Sends a close frame and forgets the client at once, so control and the client slot are free
@@ -215,7 +231,13 @@ public final class Hub: FrameSourceDelegate {
         let lead = controller.flatMap { id in watching.first { $0.id == id } }
             ?? watching.min { ($0.ackDelay.ewmaMs ?? .infinity) < ($1.ackDelay.ewmaMs ?? .infinity) }
         guard let lead else { return }
-        source.flowFeedback(ewmaMs: lead.ackDelay.ewmaMs, unacked: lead.h264.unacked)
+        // The estimate only moves when an ack arrives. Without a new sample since the last step
+        // and with nothing outstanding it is history (one large frame, then a still screen), and
+        // cutting the rate on it every 500 ms would leave the next burst at the floor.
+        let fresh = lead.ackDelay.samples != lead.ackSamplesFed
+        lead.ackSamplesFed = lead.ackDelay.samples
+        let delay = fresh || lead.h264.unacked > 0 ? lead.ackDelay.queueMs : nil
+        source.flowFeedback(ewmaMs: delay, unacked: lead.h264.unacked)
     }
 
     /// A client whose last frame was skipped by flow control gets the newest picture as soon as it
@@ -298,7 +320,7 @@ public final class Hub: FrameSourceDelegate {
                 handleUnparsed(.badField("seq"), from: client, now: now)
             case .success:
                 if case .success(let delay?) = client.h264.ack(seq, now: now), client.codec == .h264 {
-                    client.ackDelay.add(delayMs: delay)
+                    client.ackDelay.add(delayMs: delay, now: now)
                 }
                 recoverStale(client, now: now)
             }
@@ -357,6 +379,25 @@ public final class Hub: FrameSourceDelegate {
         return available.contains(requested) ? requested : (available.first ?? .jpeg)
     }
 
+    /// The codecs the source offers changed (its H.264 encoder keeps failing, or works again):
+    /// every client is moved to the codec it would be given if it said hello now. The frames of the
+    /// new codec start a new `config` epoch, which is all a page needs to follow.
+    private func reviewCodecs() {
+        let now = clock.monotonic()
+        var moved: [VideoCodec] = []
+        for client in clients.values where client.isActive {
+            let effective = effectiveCodec(client.requestedCodec)
+            guard effective != client.codec else { continue }
+            client.codec = effective
+            client.h264.requireKey()
+            moved.append(effective)
+        }
+        guard !moved.isEmpty else { return }
+        log.info("clients moved to another codec", ["clients": moved.count])
+        updateDemand()
+        for codec in Set(moved) { requestKeyframe(codec: codec, now: now, force: true) }
+    }
+
     private func handleHello(_ hello: ClientMessage.Hello, from client: ClientSession, now: TimeInterval) {
         guard hello.v == KeyholeVersion.protocolVersion else {
             close(client, code: WSCloseCode.versionUnsupported, reason: "protocol version")
@@ -369,12 +410,28 @@ public final class Hub: FrameSourceDelegate {
         client.vh = hello.vh
         client.dpr = hello.dpr
 
-        // The first client that asks for control gets it (design 10.4).
+        // The first client that asks for control gets it (design 10.4). One exception: the
+        // controller is a connection of the same session that has been silent for the
+        // controller-silence limit (its held input was already released). That is the page itself
+        // coming back on a new socket after a path loss the server has not noticed yet; making it a
+        // viewer would have it refused with `not_controller` until the user "took control" from
+        // itself.
         let refused = inputRefused(for: client.requestClass)
         var role = ClientRole.view
-        if hello.role == .control, refused == nil, controller == nil {
-            controller = client.id
-            role = .control
+        if hello.role == .control, refused == nil {
+            client.wantsControl = true
+            if controller == nil {
+                controller = client.id
+                role = .control
+            } else if let old = controller.flatMap({ clients[$0] }), old !== client, old.session.id == client.session.id,
+                      now - old.lastMessageAt >= WireLimits.controllerSilenceRelease {
+                controller = client.id
+                role = .control
+                old.wantsControl = false
+                sink?.flush(.controllerChanged)
+                audit.record(.controlTaken(by: client.session.logId, from: old.session.logId))
+                log.debug("control moved to a new connection of the same session; the old one was silent")
+            }
         }
         let sinkStatus = sink?.status
         let caps = ServerMessage.Caps(
@@ -458,6 +515,16 @@ public final class Hub: FrameSourceDelegate {
             note(client, kind: event.noteKind, why: .notController, now: now)
             return
         }
+        if event.isRelease {
+            // A button up or key up from the controller always reaches the sink (design 9.1: an
+            // accepted down gets its up). The target may have stopped being visible because of the
+            // very key that is now coming up; the sink posts the up when it holds the down and drops
+            // it otherwise. Nothing is held across a lock: that transition flushes.
+            if let why = sink.submit(event, from: client.session.logId) {
+                note(client, kind: event.noteKind, why: why, now: now)
+            }
+            return
+        }
         let sourceStatus = source.status
         guard sourceStatus.session == .ok else {
             note(client, kind: event.noteKind, why: .locked, now: now)
@@ -522,12 +589,15 @@ public final class Hub: FrameSourceDelegate {
             }
             let previous = controller.flatMap { clients[$0] }
             controller = client.id
+            client.wantsControl = true
+            previous?.wantsControl = false
             sink?.flush(.controllerChanged)
             if let previous {
                 note(previous, kind: .control, why: .controlTaken, by: client.session.logId, now: now)
             }
             audit.record(.controlTaken(by: client.session.logId, from: previous?.session.logId))
         case .release:
+            client.wantsControl = false
             guard controller == client.id else { return }
             controller = nil
             sink?.flush(.controllerChanged)
@@ -598,6 +668,7 @@ public final class Hub: FrameSourceDelegate {
             let ok = source.status.session == .ok
             if self.sessionWasOK && !ok { self.sink?.flush(.hostLocked) }
             self.sessionWasOK = ok
+            self.reviewCodecs()
             self.broadcastState()
         }
     }

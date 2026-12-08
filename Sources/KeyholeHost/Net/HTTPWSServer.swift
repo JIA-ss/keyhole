@@ -50,6 +50,12 @@ public final class Peer: ClientTransport {
     private var lastReceiveAt: TimeInterval
     private var lastPingAt: TimeInterval
 
+    /// Ping and pong frames in the last second. The 300 messages per second rule of the Hub counts
+    /// text messages; control frames never reach it.
+    private var controlFrames = SlidingWindowRate(limit: WireLimits.maxMessagesPerSecond)
+    private var pongInFlight = false
+    /// The payload of the newest ping that arrived while a pong was being written.
+    private var pongWaiting: Data?
     private var onText: ((String) -> Void)?
     private var onClose: ((UInt16) -> Void)?
     private var closeNotified = false
@@ -229,9 +235,16 @@ public final class Peer: ClientTransport {
             case .text(let text):
                 onText?(text)
             case .ping(let payload):
-                send(WSFrameEncoder.pong(payload))
+                guard controlFrames.allow(now: server.now()) else {
+                    floodClose()
+                    return
+                }
+                answerPing(payload)
             case .pong:
-                break
+                guard controlFrames.allow(now: server.now()) else {
+                    floodClose()
+                    return
+                }
             case .close(let code, _):
                 // Echo the code, then close TCP after the flush (design 5.2).
                 notifyClosed(code ?? 1005)
@@ -241,6 +254,31 @@ public final class Peer: ClientTransport {
                 sendFinal(WSFrameEncoder.close(code: code), webSocket: true)
             }
         }
+    }
+
+    /// At most one pong waits to be written. A ping that arrives meanwhile replaces the one that
+    /// waits (RFC 6455 5.5.3 allows answering only the most recent ping), so a peer that sends
+    /// pings and never reads cannot make the server queue an answer for each of them.
+    private func answerPing(_ payload: Data) {
+        if pongInFlight {
+            pongWaiting = payload
+            return
+        }
+        pongInFlight = true
+        send(WSFrameEncoder.pong(payload)) { [weak self] in
+            guard let self else { return }
+            self.pongInFlight = false
+            if let next = self.pongWaiting {
+                self.pongWaiting = nil
+                self.answerPing(next)
+            }
+        }
+    }
+
+    /// More control frames than any client sends: closed like a flood of messages.
+    private func floodClose() {
+        notifyClosed(WSCloseCode.policyViolation)
+        sendFinal(WSFrameEncoder.close(code: WSCloseCode.policyViolation, reason: "flood"), webSocket: true)
     }
 
     private func notifyClosed(_ code: UInt16) {
@@ -276,6 +314,11 @@ public final class Peer: ClientTransport {
     private func send(_ data: Data, final: Bool = false, then completion: (() -> Void)? = nil) {
         guard !isClosed else { return }
         let count = data.count
+        if case .webSocket = mode, pendingBytes + count > WireLimits.wsMaxPendingBytes {
+            // The peer does not read. Nothing more is queued for it.
+            terminate()
+            return
+        }
         // A stall is measured from the moment bytes start waiting, not from the last write of an
         // earlier burst: a connection that was quiet for a while is not stalled by its next write.
         if pendingBytes == 0 { lastWriteProgress = server.now() }

@@ -138,7 +138,9 @@ public struct Config: Sendable, Equatable {
     }
 
     /// The `--allow-*` and `--unsafe-*` switches that are on, for `unsafe_flag` audit events and the
-    /// start-up summary.
+    /// start-up summary. Only switches that change what this build does: `--allow-pasteboard-text`
+    /// is accepted but has nothing behind it (see `unimplementedOptions`), and an audit line for a
+    /// risk that cannot happen would be wrong.
     public var riskFlags: [String] {
         var out: [String] = []
         if bindAll { out.append("bind-all") }
@@ -151,7 +153,6 @@ public struct Config: Sendable, Equatable {
         if allowTakeover { out.append("allow-takeover") }
         if unsafeTakeoverHIDKeys { out.append("unsafe-takeover-hid-keys") }
         if unsafeNoPanelGuard { out.append("unsafe-no-panel-guard") }
-        if allowPasteboardText { out.append("allow-pasteboard-text") }
         if iUnderstandFullAccess { out.append("i-understand-full-access") }
         if testHooks { out.append("test-hooks") }
         if testPasswordFromEnv { out.append("test-password-from-env") }
@@ -160,6 +161,12 @@ public struct Config: Sendable, Equatable {
         if testDeliverInput { out.append("test-deliver-input") }
         return out
     }
+}
+
+extension Config {
+    /// Options from docs/design.md section 11 that are parsed and have no implementation yet
+    /// (docs/deviations.md): the pasteboard text fallback of 9.4 and the display wake.
+    public static let unimplementedOptions = ["allow-pasteboard-text", "wake-display-on-connect"]
 }
 
 // MARK: - Loading
@@ -430,6 +437,12 @@ extension Config {
                 throw ConfigError("--test-dry-input and --test-deliver-input cannot be combined")
             }
             guard !c.testPattern else { throw ConfigError("--test-pattern has no target to send input to") }
+        }
+
+        // Options of the design that this build accepts and does nothing with. They stay accepted
+        // so that a config.json written for a later build still loads, and they are never silent.
+        for name in Config.unimplementedOptions where flag(name) {
+            c.warnings.append("--\(name) is not implemented in this build and has no effect")
         }
 
         // Warnings: consistent but probably not what was meant.

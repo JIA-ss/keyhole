@@ -50,11 +50,13 @@ public final class AuthState {
         return nil
     }
 
-    /// The limiter lane of a login attempt: the device lane when the request carries a valid device
-    /// cookie, else the client-key lane.
+    /// The limiter lane of a login attempt: the device lane when the request carries a device cookie
+    /// that is valid for this request class (a marker earned on another class, that is with the other
+    /// password, selects nothing), else the client-key lane.
     func lane(for headers: HTTPHeaders, requestClass: RequestClass, clientKey: ClientKey, wallNow: TimeInterval) -> LoginLimiter.Lane {
         for value in RequestSecurity.deviceCookies(headers, requestClass: requestClass) {
-            if let id = DeviceCookie.verify(value, key: deviceKey, wallNow: wallNow, denylist: limiter.denylist) {
+            if let id = DeviceCookie.verify(value, key: deviceKey, wallNow: wallNow, requestClass: requestClass,
+                                            denylist: limiter.denylist) {
                 return .device(id)
             }
         }

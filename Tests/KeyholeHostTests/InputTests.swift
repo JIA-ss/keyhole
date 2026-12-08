@@ -478,7 +478,7 @@ final class BackgroundBackendTests: XCTestCase {
         let poster = RecordingPoster()
         let clock = ManualClock()
         var sleeps: [TimeInterval] = []
-        let session = FocusSession(poster: poster, clock: clock, enabled: true) { sleeps.append($0) }
+        let session = FocusSession(poster: poster, clock: clock, enabled: true, sleeper: { sleeps.append($0) })
         session.ensureFocus(windowId: 7)
         session.ensureFocus(windowId: 7)
         XCTAssertEqual(poster.entries, [.record(focus: true, windowId: 7)], "once per window")
@@ -1089,10 +1089,14 @@ final class InputRouterTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(leaks, 1)
         XCTAssertEqual(h.reasons, [.sideEffect])
         h.backend.before = nil
+        // Switching the kind off released the button the target was still holding (review finding:
+        // a refused up leaves the target in a drag), so the up of the page has nothing left to do.
+        XCTAssertEqual(h.backend.calls.count, 2, "calls: \(h.backend.calls)")
         h.button(50, 60, down: false)
         h.button(50, 60, down: true)
+        h.router.waitUntilIdle()
         XCTAssertTrue(h.reasons.contains(.sideEffect))
-        XCTAssertEqual(h.backend.calls.count, 1, "pointer input is off for the rest of the run")
+        XCTAssertEqual(h.backend.calls.count, 2, "pointer input is off for the rest of the run: \(h.backend.calls)")
     }
 }
 

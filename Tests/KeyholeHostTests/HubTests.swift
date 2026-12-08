@@ -279,6 +279,128 @@ final class HubTests: XCTestCase {
         XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, true)
     }
 
+    // MARK: Reconnect (review: a page that comes back after a silent path loss)
+
+    func testAPageThatReconnectsWhileItsDeadSocketStillControlsGetsControlBack() {
+        let h = HubHarness()
+        let session = h.session()
+        let (a, ta) = h.connect(session: session)
+        let (_, tc) = h.connect()   // somebody else, watching
+        h.hub.received(text: #"{"t":"b","g":1,"x":0.5,"y":0.5,"btn":0,"down":true}"#, from: a)
+        // The path dies without a close. The page gives up after 20 s and opens a new socket; the
+        // server keeps the old one for 45 s.
+        h.clock.advance(by: 25)
+        h.hub.tick(now: h.clock.monotonic())
+        let (b, tb) = h.connect(session: session)
+        XCTAssertEqual(tb.messages("hello")[0]["role"] as? String, "control")
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, true)
+        XCTAssertEqual(ta.messages("state").last?["controller"] as? Bool, false)
+        XCTAssertEqual(tc.messages("state").last?["controller"] as? Bool, false)
+        XCTAssertEqual(h.sink?.entries.last?.serialized().contains("controller_changed"), true, "held input of the old socket is released")
+        h.hub.received(text: #"{"t":"k","vk":0,"down":true,"ch":"a"}"#, from: b)
+        XCTAssertTrue(tb.messages("note").isEmpty)
+        // The dead socket going away later changes nothing.
+        h.hub.detached(a, code: 1001)
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, true)
+    }
+
+    func testAnotherSessionDoesNotGetControlFromASilentController() {
+        let h = HubHarness()
+        _ = h.connect()
+        h.clock.advance(by: 25)
+        h.hub.tick(now: h.clock.monotonic())
+        let (_, tb) = h.connect()
+        XCTAssertEqual(tb.messages("hello")[0]["role"] as? String, "view")
+    }
+
+    func testAControllerThatIsStillTalkingKeepsControlFromItsOwnSession() {
+        let h = HubHarness()
+        let session = h.session()
+        let (a, ta) = h.connect(session: session)
+        h.clock.advance(by: 5)
+        h.hub.received(text: #"{"t":"ping","c":1}"#, from: a)
+        let (_, tb) = h.connect(session: session)   // a second tab of the same browser
+        XCTAssertEqual(tb.messages("hello")[0]["role"] as? String, "view")
+        XCTAssertNotEqual(ta.messages("state").last?["controller"] as? Bool, false)
+    }
+
+    func testControlPassesToAWaitingConnectionOfTheSameSessionWhenTheControllerLeaves() {
+        let h = HubHarness()
+        let session = h.session()
+        let (a, _) = h.connect(session: session)
+        let (_, tOther) = h.connect()                               // another session that asked first
+        let (_, tViewer) = h.connect(session: session, role: "view") // same session, never asked
+        let (b, tb) = h.connect(session: session)
+        XCTAssertEqual(tb.messages("hello")[0]["role"] as? String, "view")
+        h.hub.detached(a, code: 1001)
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, true)
+        XCTAssertEqual(tOther.messages("state").last?["controller"] as? Bool, false)
+        XCTAssertEqual(tViewer.messages("state").last?["controller"] as? Bool, false)
+        // A connection that gave control up does not inherit it.
+        h.hub.received(text: #"{"t":"ctl","a":"release"}"#, from: b)
+        let (c, _) = h.connect(session: session)
+        h.hub.detached(c, code: 1001)
+        XCTAssertEqual(tb.messages("state").last?["controller"] as? Bool, false)
+    }
+
+    // MARK: Rate adaptation input (review: ack delay is not path delay, and history is not news)
+
+    func testRateAdaptationIsFedTheDelayAboveThePathAndOnlyNewSamples() {
+        let h = HubHarness()
+        h.source.codecs = [.jpeg, .h264]
+        let (client, _) = h.connect(codec: "h264")
+        XCTAssertEqual(client.codec, .h264)
+        var frame = FakeSource.jpegFrame()
+        frame.format = StreamFormat(codec: .h264, codecString: "avc1.640028", width: 640, height: 400, description: Data([1, 2, 3]))
+        func roundTrip(_ seconds: TimeInterval) {
+            h.hub.deliver(frame)
+            h.clock.advance(by: seconds)
+            h.hub.received(text: #"{"t":"ack","seq":\#(client.seq)}"#, from: client)
+        }
+        // A far-away client: every ack takes 240 ms. That is the path, not a queue.
+        for _ in 0..<6 { roundTrip(0.24) }
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertEqual(h.source.feedback.last?.delay ?? -1, 0, accuracy: 1)
+        XCTAssertEqual(h.source.feedback.last?.unacked, 0)
+        // One large frame takes 3 s, then the screen is still.
+        roundTrip(3)
+        h.hub.tick(now: h.clock.monotonic())
+        XCTAssertGreaterThan(h.source.feedback.last?.delay ?? 0, RateAdapt.congestedDelayMs, "a new sample well above the path")
+        let fed = h.source.feedback.count
+        for _ in 0..<6 {
+            h.clock.advance(by: RateAdapt.stepInterval)
+            h.hub.tick(now: h.clock.monotonic())
+        }
+        XCTAssertEqual(h.source.feedback.count, fed + 6)
+        XCTAssertTrue(h.source.feedback[fed...].allSatisfy { $0.delay == nil && $0.unacked == 0 },
+                      "without a new ack and with nothing outstanding the old estimate is not congestion: \(h.source.feedback[fed...])")
+    }
+
+    /// Review: an H.264 encoder that keeps failing must not leave its clients on a frozen picture.
+    func testClientsFollowTheCodecsTheSourceOffers() {
+        let h = HubHarness()
+        h.source.codecs = [.h264, .jpeg]
+        let (client, t) = h.connect(codec: "h264")
+        XCTAssertEqual(client.codec, .h264)
+        XCTAssertEqual(h.source.demands.last?.h264Clients, 1)
+        h.source.codecs = [.jpeg]
+        h.hub.frameSourceStatusDidChange(h.source)
+        h.queue.sync {}
+        XCTAssertEqual(client.codec, .jpeg)
+        XCTAssertEqual(h.source.demands.last?.h264Clients, 0)
+        XCTAssertEqual(h.source.demands.last?.jpegClients, 1)
+        XCTAssertEqual(h.source.keyframeRequests.last, .jpeg)
+        h.hub.deliver(FakeSource.jpegFrame())
+        XCTAssertEqual(t.messages("config").last?["codec"] as? String, "jpeg")
+        XCTAssertEqual(t.binaries.count, 1)
+        // And back when the source offers H.264 again.
+        h.source.codecs = [.h264, .jpeg]
+        h.hub.frameSourceStatusDidChange(h.source)
+        h.queue.sync {}
+        XCTAssertEqual(client.codec, .h264)
+        XCTAssertEqual(h.source.keyframeRequests.last, .h264)
+    }
+
     func testViewOnlyRefusesInputAndControl() {
         let h = HubHarness(["--view-only"])
         let (client, t) = h.connect()

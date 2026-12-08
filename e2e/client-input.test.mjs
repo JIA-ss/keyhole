@@ -153,12 +153,32 @@ test('paced text: a long paste stays below 2000 units and 30 messages per second
   assert.equal(o.pending, 0);
 });
 
-test('paced text: at most 20 text messages per second; clear() drops what is queued', () => {
+test('paced text: at most 20 text messages per second, what waits is merged; clear() drops what is queued', () => {
   const { o, sent, advance } = pacer();
   for (let i = 0; i < 25; i++) o.text('a');
   assert.equal(sent.length, 20);
+  assert.equal(o.pending, 1, 'the five that wait are one piece');
   advance(1000);
-  assert.equal(sent.length, 25);
+  assert.equal(sent.length, 21);
+  assert.equal(sent[20].s, 'aaaaa');
+  assert.equal(sent.map((m) => m.s).join(''), 'a'.repeat(25));
+  // Text is merged only into the last queued item: a key between two texts keeps its place.
+  const q = pacer();
+  for (let i = 0; i < 20; i++) q.o.text('a');
+  q.o.text('b');
+  q.o.text('c');
+  q.o.key({ t: 'k', vk: 36, down: true });
+  q.o.text('d');
+  q.o.text('e');
+  assert.equal(q.o.pending, 3);
+  q.advance(1000);
+  assert.deepEqual(q.sent.slice(20).map((m) => m.s ?? `k${m.vk}`), ['bc', 'k36', 'de']);
+  // A merged piece never exceeds the chunk size and never splits a surrogate pair.
+  const r = pacer();
+  for (let i = 0; i < 20; i++) r.o.text('a');
+  r.o.text('x'.repeat(899));
+  r.o.text('😀😀');
+  assert.deepEqual(r.o.queue.map((item) => item.units), [899, 4]);
   const p = pacer();
   p.o.text('y'.repeat(3000));
   p.o.clear();

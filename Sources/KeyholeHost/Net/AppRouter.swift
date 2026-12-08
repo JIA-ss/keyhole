@@ -362,13 +362,20 @@ public final class AppRouter: HTTPWSServerDelegate {
         log.info("login ok", ["client": clientKey, "class": requestClass, "session": OwnerText(created.session.logId)])
 
         // The device marker selects a limiter lane next time; it authenticates nothing (design 10.3).
-        let deviceId: String
-        if case .device(let id) = lane { deviceId = id } else { deviceId = DeviceCookie.newDeviceId() }
-        let device = DeviceCookie.issue(deviceId: deviceId, key: auth.deviceKey, wallNow: wallNow)
+        // It is bound to this request class, and a client key gets a bounded number of new device ids
+        // per day, so successful logins cannot be turned into an unlimited supply of fresh lanes.
+        var device: String?
+        if case .device(let id) = lane {
+            device = DeviceCookie.issue(deviceId: id, key: auth.deviceKey, wallNow: wallNow, requestClass: requestClass)
+        } else if auth.limiter.allowNewDevice(for: clientKey, now: wallNow) {
+            device = DeviceCookie.issue(key: auth.deviceKey, wallNow: wallNow, requestClass: requestClass)
+        }
 
         var response = HTTPResponse.seeOther("/")
         response.add("Set-Cookie", RequestSecurity.sessionSetCookie(token: created.token, requestClass: requestClass))
-        response.add("Set-Cookie", RequestSecurity.deviceSetCookie(value: device, requestClass: requestClass))
+        if let device {
+            response.add("Set-Cookie", RequestSecurity.deviceSetCookie(value: device, requestClass: requestClass))
+        }
         respond(response)
     }
 }

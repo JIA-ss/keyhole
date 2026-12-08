@@ -129,10 +129,28 @@ export function singleScalarLower(key) {
   const cp = key.codePointAt(0);
   if (String.fromCodePoint(cp) !== key) return undefined; // two BMP characters
   if (cp >= 0xd800 && cp <= 0xdfff) return undefined; // lone surrogate
-  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return undefined; // controls
+  if (!isKeyCharacter(cp)) return undefined;
   const lower = key.toLowerCase();
   if ([...lower].length !== 1) return undefined;
+  if (!isKeyCharacter(lower.codePointAt(0))) return undefined;
   return lower;
+}
+
+// The code points the server accepts in `k.ch`: the same set as KeyCharacterRules.isAcceptable in
+// Sources/KeyholeCore/Wire/ClientMessage.swift (a character outside it is answered with bad_msg,
+// and three of those close the connection). Not accepted: controls, line and paragraph
+// separators, AppKit's function-key code points (U+F700-U+F8FF: on a Mac keyboard Option+Shift+K
+// is U+F8FF), interlinear annotation marks, the replacement character and the non-characters.
+// e2e/proto.test.mjs holds the vector both sides are checked against.
+export function isKeyCharacter(cp) {
+  if (!Number.isInteger(cp) || cp < 0x20 || cp > 0x10ffff) return false;
+  if (cp >= 0x7f && cp <= 0x9f) return false;
+  if (cp >= 0xd800 && cp <= 0xdfff) return false;
+  if (cp === 0x2028 || cp === 0x2029) return false;
+  if (cp >= 0xf700 && cp <= 0xf8ff) return false;
+  if ((cp >= 0xfff9 && cp <= 0xfffb) || cp === 0xfffd) return false;
+  if (cp >= 0xfdd0 && cp <= 0xfdef) return false;
+  return (cp & 0xfffe) !== 0xfffe;
 }
 
 // Splits text into pieces of at most `maxUnits` UTF-16 units without cutting a surrogate pair.

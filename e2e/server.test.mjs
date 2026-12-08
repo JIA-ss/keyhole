@@ -202,7 +202,9 @@ describe('login', opts, () => {
     assert.deepEqual([...attributes].sort(), ['HttpOnly', 'Path=/', 'SameSite=Strict']);
     assert.match(session, /^kh=[A-Za-z0-9_-]{43};/, '32 random bytes, base64url');
     const device = r.setCookie.find((c) => c.startsWith('khd='));
-    assert.match(device, /^khd=v1\.[A-Za-z0-9_-]+\.\d+\.[A-Za-z0-9_-]+; /);
+    // Version 2: the marker names the request class it was earned on ("o" = loopback) under the MAC,
+    // so that one earned with the LAN password cannot select a lane for the main password.
+    assert.match(device, /^khd=v2\.[A-Za-z0-9_-]+\.\d+\.o\.[A-Za-z0-9_-]+; /);
     assert.match(device, /HttpOnly/);
     assert.match(device, /SameSite=Strict/);
     assert.match(device, /Max-Age=2592000/);
@@ -238,7 +240,10 @@ describe('login', opts, () => {
   test('a made-up or foreign-class cookie opens nothing', opts, async () => {
     const { cookie } = await signIn(srv);
     const token = cookie.match(/kh=([^;]+)/)[1];
-    for (const c of ['kh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'kh=x', `khl=${token}`, `__Host-kh=${token}`, `kh=${token.slice(0, 42)}A`]) {
+    // The token with its last character changed. (Not simply "...A": the last character of 32
+    // bytes in base64url is one of 16, and one token in 16 already ends with A.)
+    const altered = token.slice(0, 42) + (token.endsWith('A') ? 'E' : 'A');
+    for (const c of ['kh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'kh=x', `khl=${token}`, `__Host-kh=${token}`, `kh=${altered}`]) {
       assert.equal((await http(srv, { path: '/api/status', headers: { Cookie: c } })).status, 401, c);
     }
     assert.equal((await http(srv, { path: '/api/status', headers: { Cookie: `other=1; kh=${token}` } })).status, 200);

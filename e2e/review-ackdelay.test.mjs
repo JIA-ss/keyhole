@@ -1,11 +1,12 @@
 // Client-protocol review, tier 2 (real capture of the repository's own KeyholeFixture, real server,
-// a Node WebSocket client that acknowledges with the browser's own code). EXPECTED TO FAIL until the
-// ack policy of Web/video.js and the ack-delay estimate of the server agree. Opt-in, and run it
+// a Node WebSocket client that acknowledges with the browser's own code). Written as a reproduction
+// that failed; it passes since a lone frame is acknowledged at once (Web/video.js) and the server
+// adapts on the delay above the path's own baseline (RateAdapt.swift). Opt-in, and run it
 // alone (it starts its own fixture and server at the usual fixture position):
 //
 //   swift build && KEYHOLE_CAPTURE=1 node --test e2e/review-ackdelay.test.mjs
 //
-// The defect. The page acknowledges H.264 frames "every 2nd frame and within 100 ms of any unacked
+// The defect, as it was. The page acknowledges H.264 frames "every 2nd frame and within 100 ms of any unacked
 // frame" (H264Acker, design 5.4). The server reads `now - sentAt[N]` of every ack as the delay of
 // the link (Hub.received -> AckDelayEstimator) and RateAdapt cuts the bitrate by 30% every 500 ms
 // while that estimate is above 300 ms, then halves the frame rate down to 5. When frames arrive one

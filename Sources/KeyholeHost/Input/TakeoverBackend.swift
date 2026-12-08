@@ -163,13 +163,33 @@ public final class TakeoverBackend: InputBackend {
 
     // MARK: Burst
 
+    /// When Keyhole last posted at the HID tap, in any burst.
+    private var lastOwnHIDPost: TimeInterval?
+    /// The moment since which the local keyboard and mouse are known to be untouched.
+    private var localIdleSince: TimeInterval?
+
+    /// How long the local user has been idle, not counting Keyhole's own HID posts. Whether such a
+    /// post resets the system's idle counter is unverified, so both readings are covered: when the
+    /// counter shows no local activity since our last post (`TakeoverCheck.localActivity`), the idle
+    /// period that was established before that post simply continues. Otherwise two takeover clicks
+    /// two to three seconds apart would refuse each other as "local user active".
+    private func localIdle(now: TimeInterval) -> TimeInterval {
+        let hid = probe.hidIdleSeconds()
+        if let own = lastOwnHIDPost, let since = localIdleSince,
+           !TakeoverCheck.localActivity(hidIdleSeconds: hid, sinceOwnPost: now - own) {
+            return max(hid, now - since)
+        }
+        localIdleSince = now - hid
+        return hid
+    }
+
     private func begin(_ p: ResolvedPointer) throws {
         guard burst == nil else { return }
         guard !disabled else { throw BackendRefusal(.sideEffect, "takeover is off after a failed restore") }
         // Step 1: never while someone is using the Mac.
-        guard probe.hidIdleSeconds() >= options.idleSeconds else { throw BackendRefusal(.localUserActive) }
-        // Step 2: what to put back afterwards.
         let now = clock.monotonic()
+        guard localIdle(now: now) >= options.idleSeconds else { throw BackendRefusal(.localUserActive) }
+        // Step 2: what to put back afterwards.
         let saved = Burst(savedCursor: probe.cursorPosition(), previousPid: probe.frontPid(), lastWarp: nil,
                           lastRemote: now, lastOwnPost: now, held: nil)
         abortFlag.set(false)
@@ -205,6 +225,7 @@ public final class TakeoverBackend: InputBackend {
         let now = clock.monotonic()
         burst?.lastWarp = point
         burst?.lastOwnPost = now
+        lastOwnHIDPost = now
         burst?.lastRemote = now
     }
 
@@ -216,6 +237,7 @@ public final class TakeoverBackend: InputBackend {
             // At the last in-target position, without warping. Whether WindowServer routes this up
             // to the window that got the down is unverified.
             poster.postHID(up)
+            lastOwnHIDPost = clock.monotonic()
         }
         // The cursor is not pulled away from a user who has just taken the mouse.
         if !localUserActive, let cursor = ended.savedCursor { poster.warpCursor(to: cursor) }
@@ -288,6 +310,7 @@ public final class TakeoverBackend: InputBackend {
             throw BackendRefusal(.noPermission, "event could not be built")
         }
         poster.postHID(built)
+        lastOwnHIDPost = clock.monotonic()
         burst?.lastOwnPost = clock.monotonic()
     }
 

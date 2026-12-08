@@ -432,9 +432,26 @@ final class ConfigTests: XCTestCase {
         let c = try config(["--target", "X", "--bind-all", "--lan-allow-input", "--allow-takeover", "--unsafe-takeover-hid-keys",
                             "--unsafe-no-panel-guard", "--allow-pasteboard-text", "--i-understand-full-access", "--test-hooks",
                             "--test-password-from-env", "--allow-chord", "Cmd+K"])
+        // `--allow-pasteboard-text` is accepted and does nothing in this build: it is a warning,
+        // not a risk flag in the audit log.
         XCTAssertEqual(c.riskFlags, ["bind-all", "lan-allow-input", "allow-chord", "allow-takeover", "unsafe-takeover-hid-keys",
-                                     "unsafe-no-panel-guard", "allow-pasteboard-text", "i-understand-full-access", "test-hooks",
+                                     "unsafe-no-panel-guard", "i-understand-full-access", "test-hooks",
                                      "test-password-from-env"])
+        XCTAssertTrue(c.warnings.contains { $0.contains("--allow-pasteboard-text is not implemented") }, "\(c.warnings)")
+    }
+
+    func testOptionsWithoutAnImplementationWarnAndSaySoInTheHelp() throws {
+        XCTAssertEqual(Config.unimplementedOptions, ["allow-pasteboard-text", "wake-display-on-connect"])
+        let plain = try config(["--target", "X"])
+        XCTAssertFalse(plain.warnings.contains { $0.contains("not implemented") })
+        for name in Config.unimplementedOptions {
+            let c = try config(["--target", "X", "--\(name)"])
+            XCTAssertEqual(c.warnings.filter { $0.contains("not implemented") },
+                           ["--\(name) is not implemented in this build and has no effect"])
+            XCTAssertFalse(c.riskFlags.contains(name))
+            let spec = try XCTUnwrap(ArgParser.serveOptions.first { $0.name == name })
+            XCTAssertTrue(spec.help.contains("NOT IMPLEMENTED"), spec.help)
+        }
     }
 
     func testMiscellaneousOptions() throws {

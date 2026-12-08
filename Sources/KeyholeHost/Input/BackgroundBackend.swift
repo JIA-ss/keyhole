@@ -113,14 +113,24 @@ public final class BackgroundBackend: InputBackend {
         if down, let window = route.windowId { focus.ensureFocus(windowId: window) }
         // `typed` keys carry the authentication message; menu shortcuts go without it.
         let auth = route.kind == .typed && options.authEnvelope
-        try post(factory.key(vk: vk, down: down, flags: flags, isRepeat: isRepeat, pid: route.pid), pid: route.pid, auth: auth)
+        // A pid-routed key up goes without Command. A Mac Catalyst application that is not frontmost
+        // drops a pid-routed key up that carries Command; UIKit then believes the key is still down
+        // and repeats the key command until the next keyboard event (recorded by the reference
+        // implementation, cua `pid_key_press`; not measured here). The other modifiers stay.
+        var posted = flags
+        if !down { posted.remove(.maskCommand) }
+        try post(factory.key(vk: vk, down: down, flags: posted, isRepeat: isRepeat, pid: route.pid), pid: route.pid, auth: auth)
     }
 
     public func text(chunk: [UInt16], route: KeyRoute) throws {
         if let window = route.windowId { focus.ensureFocus(windowId: window) }
-        try post(factory.text(chunk: chunk, down: true, pid: route.pid), pid: route.pid)
+        // Text chunks are keyboard events of the `typed` route and carry the authentication message
+        // like typed keys do (the reference attaches it to every text key event; Chromium-class
+        // targets are reported to ignore keyboard events without it).
+        let auth = options.authEnvelope
+        try post(factory.text(chunk: chunk, down: true, pid: route.pid), pid: route.pid, auth: auth)
         sleeper(BackgroundBackend.textGap)
-        try post(factory.text(chunk: chunk, down: false, pid: route.pid), pid: route.pid)
+        try post(factory.text(chunk: chunk, down: false, pid: route.pid), pid: route.pid, auth: auth)
         sleeper(BackgroundBackend.textGap)
     }
 

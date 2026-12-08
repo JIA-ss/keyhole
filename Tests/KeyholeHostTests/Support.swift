@@ -113,6 +113,8 @@ final class FakeSource: FrameSource {
     func update(demand: FrameDemand) { demands.append(demand) }
     func requestKeyframe(codec: VideoCodec) { keyframeRequests.append(codec) }
     func stop() { stopped = true }
+    var feedback: [(delay: Double?, unacked: Int)] = []
+    func flowFeedback(ewmaMs: Double?, unacked: Int) { feedback.append((ewmaMs, unacked)) }
 
     static func jpegFrame(geometry id: UInt32 = 1, origin: CGPoint = .zero, payload: [UInt8] = [0xFF, 0xD8, 0xFF, 0xD9],
                           width: Int = 640, height: Int = 400) -> EncodedFrame {

@@ -1,11 +1,49 @@
 # Deviations from docs/design.md
 
-One bullet per deviation, with the reason. Appended by each work package.
+One bullet per deviation, with the reason. Appended by each work package, oldest first. The
+sections below the first one are a log: a bullet that a later stage made untrue carries a note in
+bold brackets at its start that names the stage. **"Current status" is the part to read first**; it
+is rewritten, not appended to, and lists only what is missing or different at HEAD.
+
+## Current status
+
+### Never run (it compiles, and is tested only up to the system call)
+
+- **Every real input event.** The development hosts had no Accessibility and no event-posting grant. `LivePoster`, the pid-routed delivery with focus record, window stamps and authentication message, every Accessibility call of `PanelGuard`, the activation ladder, takeover, `keyhole selftest --input`, tier 3 (`scripts/test-input.sh`, part 2) and the permission prompts of `setup` have never executed. Whether background input is delivered at all on any macOS version is unknown.
+- A real screen lock, display sleep or fast user switch; a second display; a target other than `KeyholeFixture`; a target with helper processes.
+- A real signing identity, `scripts/install.sh` (other than `--dry-run`), a launchd start, grants surviving a rebuild.
+- Any browser other than headless Chrome; a real IME; Caddy, TLS or a VPN.
+- A real VideoToolbox encoder failure and the system's "stop sharing" button (the reactions to both exist; the first is tested through a test hook, the second not at all).
+
+### Not implemented
+
+- **Status item** ("Pause input", takeover indicator, "test password in use", unlock logins), the **setup window**, the **power assertion** while a client is connected. `setup` is a command-line command.
+- **`--wake-display-on-connect`** and **`--allow-pasteboard-text`**: accepted, warned about at start ("not implemented in this build and has no effect"), marked in `keyhole help`, not counted as risk flags. The pasteboard text fallback of 9.4 does not exist.
+- **Layer 2 input** (`AppKitSynthBackend`) and `EffectObserver`. A profile that asks for layer 2 switches that kind of input off.
+- **Hover** on every path; **drag** for Chromium and Qt targets.
+- Target profiles are read, never written. The keyboard layout is not re-read when the input source changes. `LayoutMap` has no tables for the Command and Control layers of a layout (a layout whose Command layer differs from its plain layer resolves shortcuts by the plain layer).
+- `doctor` does not check the signature, the designated requirement, the LaunchAgent, the grants of the installed bundle, or `ScreenCaptureApprovals.plist`.
+- Toolbar controls for `fps`, `kbps` and `scale`; the `view` role is chosen with `?role=view` only.
+- `e2e/lib/bidi.mjs` and every Firefox-engine test.
+- Most of the self-test extensions the input review asked for: the authentication envelope tested with and without, drag, key-up pairing, modifier flags on clicks, and the same cases in `e2e/input.test.mjs`. They could not be run here and were not written blind. (Done, compiled, never run: a `text-chunks` row whose sample crosses the 16-unit boundary with a surrogate pair on it, `unicodeUnits` recorded only by that row, and a failed key row no longer stores `authEnvelopeOK = false`.) `HostProfile.hidPostsResetIdle` is read by takeover and written by nothing.
+- `packaging/AppIcon.icns`.
+
+### Different from the design (and staying that way)
+
+- Wire protocol: everything listed at the end of `docs/protocol.md` (device marker version 2 bound to the request class, control inherited within a session, releases bypass the gates, a lone H.264 frame acknowledged at once, own rate lanes for `ack` and `idr`, nesting and flood limits).
+- Rate adaptation works on the ack delay **above the connection's own baseline**, not on the absolute delay of 7.3.
+- A mask is taken off only by a picture captured after the overlay left the window list (a screenshot when the screen is still), never by a timer (6.6 says nothing; the M2 stage used 150 ms).
+- H.264 encoder errors rebuild the session; after three in a row the source offers JPEG only for a minute.
+- A capture stream the user stopped at the Mac is not restarted until every viewer has left.
+- A `pid:N` target must exist at start and is pinned to that process, not to the number.
+- A start failure of `serve` under launchd ends with exit code 0 (so that the LaunchAgent does not respawn it) after writing the reason to `agent.log`; on a terminal it is exit code 4.
+- Overlays on layers **below** the normal window layer are not masked.
+- The details and reasons are in the stage sections below.
 
 ## Browser client and Node tests (`Web/`, `e2e/`)
 
-- `e2e/proto.test.mjs` covers the client codec only (frame header, client messages, server message parsing against hand-built vectors). The server cases the design lists under that name (slow-header deadline, smuggling shapes, foreign Host -> 421, security headers of the real server) are not written: this work package had no server to run against.
-- `e2e/proxy.test.mjs`, `e2e/stream.test.mjs`, `e2e/browser-input.test.mjs`, `e2e/input.test.mjs`, `e2e/lib/bidi.mjs` and `e2e/lib/fixture.mjs` are not written. Instead: `e2e/lib.test.mjs` tests the helpers (`wsframe`, `wsclient`, `decode`, `proxy`) against a scripted fake server, and `e2e/client-browser.test.mjs` (opt-in, `KEYHOLE_BROWSER=1`) drives the real page in headless Chrome against that fake server. Reason: same as above; the real-server versions have to be added once the Host exists. Real-form login/logout, restart -> `/login` and `__Host-kh` are therefore only exercised against the fake server's stand-ins.
+- **[Resolved in M1: the server cases are `e2e/server.test.mjs` and `e2e/security-review.test.mjs`]** `e2e/proto.test.mjs` covers the client codec only (frame header, client messages, server message parsing against hand-built vectors). The server cases the design lists under that name (slow-header deadline, smuggling shapes, foreign Host -> 421, security headers of the real server) are not written: this work package had no server to run against.
+- **[Mostly resolved: `e2e/server-proxy.test.mjs` and `server-browser.test.mjs` (M1), `stream.test.mjs`, `browser.test.mjs`, `lib/fixture.mjs` (M2), `input.test.mjs`, `browser-input.test.mjs` (M3). Still missing: `e2e/lib/bidi.mjs` and with it every Firefox-engine run]** `e2e/proxy.test.mjs`, `e2e/stream.test.mjs`, `e2e/browser-input.test.mjs`, `e2e/input.test.mjs`, `e2e/lib/bidi.mjs` and `e2e/lib/fixture.mjs` are not written. Instead: `e2e/lib.test.mjs` tests the helpers (`wsframe`, `wsclient`, `decode`, `proxy`) against a scripted fake server, and `e2e/client-browser.test.mjs` (opt-in, `KEYHOLE_BROWSER=1`) drives the real page in headless Chrome against that fake server. Reason: same as above; the real-server versions have to be added once the Host exists. Real-form login/logout, restart -> `/login` and `__Host-kh` are therefore only exercised against the fake server's stand-ins.
 - No Firefox-engine run and no run on Windows browsers or with a real IME. The IME path is tested with Chrome's synthetic composition (`Input.imeSetComposition` / `Input.insertText`) and with both event orders (Chrome and Firefox) in the fake-DOM unit tests.
 - Keys that can never be delivered (F1-F20, CapsLock, Fn, ContextMenu, Help/Insert, volume, Eisu/Kana, ISO section, keypad Clear) are not sent at all and keep their browser default, instead of being sent and refused with a `note`. Reason: the server would drop them anyway, and blocking e.g. F5/F11/F12 in the viewer's browser has a cost and no benefit.
 - On a Mac client, Option+printable is sent as `text` (the composed character), not as a `k` with the Option bit. Reason: that is what the user sees on their own keyboard; an Option chord with Command or Control still goes as `k`.
@@ -30,10 +68,10 @@ One bullet per deviation, with the reason. Appended by each work package.
 
 Not implemented in this work package (placeholders only):
 
-- `KeyholeHost` contains only `App/AppMain.swift` (`keyholeMain`): it parses the command line with Core's `ArgParser`, answers `version` and `help`, exits 4 on a usage error and exits 1 with "not implemented" for every other command. No server, capture, encoder or input code exists yet.
-- `KeyholeFixture` is a placeholder executable that prints one line and exits; it opens no window.
-- `KeyholeHostTests` holds one placeholder test. The tier 1 items that need Host code are not written: encoders on synthetic buffers (increasing PTS across refreshes), record-getter agreement, listener port-in-use exit path, asset drift.
-- `README.md`, `SECURITY.md`, `docs/` other than this file and the design, `scripts/` and `packaging/` are not written.
+- **[Resolved in M1 to M3]** `KeyholeHost` contains only `App/AppMain.swift` (`keyholeMain`): it parses the command line with Core's `ArgParser`, answers `version` and `help`, exits 4 on a usage error and exits 1 with "not implemented" for every other command. No server, capture, encoder or input code exists yet.
+- **[Resolved in M2]** `KeyholeFixture` is a placeholder executable that prints one line and exits; it opens no window.
+- **[Resolved in M1 to M3]** `KeyholeHostTests` holds one placeholder test. The tier 1 items that need Host code are not written: encoders on synthetic buffers (increasing PTS across refreshes), record-getter agreement, listener port-in-use exit path, asset drift.
+- **[Resolved: `scripts/` and `packaging/` in M4; `README.md`, `SECURITY.md`, the other documents and `packaging/Caddyfile.example` in the review-fix stage]** `README.md`, `SECURITY.md`, `docs/` other than this file and the design, `scripts/` and `packaging/` are not written.
 
 Additions to the module list of 3.1:
 
@@ -65,7 +103,7 @@ Auth:
 - After the fifth consecutive failure every further failure locks again, with the duration doubling from 30 s to 1 h; the global lock doubles from 5 min, and its level resets after an hour without a global lock. The design gives the thresholds and "doubling" only.
 - Device lane: 5 failures lock that device marker (same doubling), 10 failures revoke it (denylist of at most 1024 ids, persisted). Device-lane failures do not count towards the global or daily lanes. The design names the lane without numbers.
 - The limiter tables hold at most 4096 entries; the least recently seen unlocked entry is evicted first.
-- `SessionStore` evicts the session with the oldest user activity when 8 exist and a ninth is created. The design gives the cap, not the victim.
+- **[Changed in the review-fix stage: the cap and the eviction are per quota group, see there]** `SessionStore` evicts the session with the oldest user activity when 8 exist and a ninth is created. The design gives the cap, not the victim.
 - Stored password records with fewer than 100,000 iterations (or more than 10,000,000) are refused as malformed. Reason: a tampered or downgraded `auth.json` must not weaken or stall verification.
 - Generated passwords use 32 symbols (a-z without l and o, digits 2-9): 20 characters in four groups, 100 bits.
 
@@ -98,15 +136,15 @@ Configuration:
 
 Not implemented in this work package (the seams exist, the behaviour does not):
 
-- No capture, no H.264, no real input. `Capture/*`, `Encode/H264Encoder.swift`, `Encode/JPEGEncoder.swift`, `Encode/VideoPipeline.swift`, `Target/TargetResolver.swift`, `Target/WindowTracker.swift`, `Target/PanelGuard.swift` and everything under `Input/` are not written. `serve` without `--test-pattern` starts the server with an `UnavailableFrameSource` (clients get `hello`/`state` with `capture: failed` and no picture) and an `UnavailableInputSink` (`state.input` is `no_permission`; every input message is answered with a `note`).
-- A client that asks for `h264` is served JPEG when the frame source offers no H.264 (`hello.codec` says so). The only source in this package is the test pattern, which is JPEG only.
-- `selftest` is recognised and exits 1 with "needs the capture and input stages". `App/SelfTestCommand.swift`, `App/StatusItem.swift` and `App/PowerAssertion.swift` are not written; `serve` runs on `dispatchMain()` without `NSApplication`, so there is no status item and no power assertion.
-- `setup` is a terminal placeholder: it creates the support directory, asks for a main password if none is stored and prints the current permission state. It never requests a permission and opens no System Settings pane (12.3 is not implemented).
-- `doctor` checks configuration, state directory, stored passwords, the three permission preflights, the responsible process and the web assets; capture and input are reported as "not part of this build". When several things are wrong the exit code is the first of 4 (configuration), 3 (not self-responsible), 2 (permission missing).
+- **[Resolved in M2 (capture, video) and M3 (input)]** No capture, no H.264, no real input. `Capture/*`, `Encode/H264Encoder.swift`, `Encode/JPEGEncoder.swift`, `Encode/VideoPipeline.swift`, `Target/TargetResolver.swift`, `Target/WindowTracker.swift`, `Target/PanelGuard.swift` and everything under `Input/` are not written. `serve` without `--test-pattern` starts the server with an `UnavailableFrameSource` (clients get `hello`/`state` with `capture: failed` and no picture) and an `UnavailableInputSink` (`state.input` is `no_permission`; every input message is answered with a `note`).
+- **[Still true as a rule; since M2 the capture source offers H.264, and since the review-fix stage it withdraws it for a minute after repeated encoder failures]** A client that asks for `h264` is served JPEG when the frame source offers no H.264 (`hello.codec` says so). The only source in this package is the test pattern, which is JPEG only.
+- **[Partly resolved in M3: `selftest` exists. Still missing: `App/StatusItem.swift`, `App/PowerAssertion.swift`, the status item and the power assertion]** `selftest` is recognised and exits 1 with "needs the capture and input stages". `App/SelfTestCommand.swift`, `App/StatusItem.swift` and `App/PowerAssertion.swift` are not written; `serve` runs on `dispatchMain()` without `NSApplication`, so there is no status item and no power assertion.
+- **[Partly resolved in M3: `setup` reads the permissions and, in the bundle or with `--request-permissions`, requests them. Still no window and no System Settings buttons]** `setup` is a terminal placeholder: it creates the support directory, asks for a main password if none is stored and prints the current permission state. It never requests a permission and opens no System Settings pane (12.3 is not implemented).
+- **[Partly resolved in M2 and M3: `doctor` has capture and input checks. The exit-code order still holds]** `doctor` checks configuration, state directory, stored passwords, the three permission preflights, the responsible process and the web assets; capture and input are reported as "not part of this build". When several things are wrong the exit code is the first of 4 (configuration), 3 (not self-responsible), 2 (permission missing).
 - `list-apps` prints `bundle-id<TAB>name[<TAB>full-access]` for regular running apps from `NSWorkspace`; it does not check which of them have windows.
-- The target is not resolved or watched. `state.target` is `visible` with the test pattern and is otherwise whatever the frame source reports; `Target/SystemState.swift` holds the permission preflights, the responsible-process diagnostic, the interface list for `--bind-all` and a name/bundle-id lookup among running apps, but no lock, console, display-sleep or Secure Input tracking.
-- `Hub` has no input queue or input epoch yet: accepted input is handed straight to the `InputSink`, and the sink is flushed on release, controller change, controller silence and disconnect. Gates A-D of 9.1 belong to the input stage.
-- No rate adaptation: the test pattern runs at a fixed rate; `set` values are validated, stored and echoed in `config`, nothing else acts on them.
+- **[Resolved in M2]** The target is not resolved or watched. `state.target` is `visible` with the test pattern and is otherwise whatever the frame source reports; `Target/SystemState.swift` holds the permission preflights, the responsible-process diagnostic, the interface list for `--bind-all` and a name/bundle-id lookup among running apps, but no lock, console, display-sleep or Secure Input tracking.
+- **[Resolved in M3]** `Hub` has no input queue or input epoch yet: accepted input is handed straight to the `InputSink`, and the sink is flushed on release, controller change, controller silence and disconnect. Gates A-D of 9.1 belong to the input stage.
+- **[Resolved in M2]** No rate adaptation: the test pattern runs at a fixed rate; `set` values are validated, stored and echoed in `config`, nothing else acts on them.
 
 Additions:
 
@@ -129,12 +167,12 @@ HTTP and WebSocket behaviour the design leaves open:
 - A WebSocket beyond `--max-clients` is refused with 503 before the upgrade (`/api/status` answers 503 `too_many_clients` in the same situation, so the page can tell the user); a login from a locked-out key gets 429 with `Retry-After` and the `s-limited` page; a client key over its connection cap gets 429 with `Retry-After: 5`.
 - If `auth.json` disappears or becomes unreadable while the server runs, logins answer 503 until a password is set again; existing sessions are ended.
 - Input is refused with `note` (`outside_target`) while the frame source reports the target as anything but `visible`, in addition to the `locked` and permission cases.
-- When the controller disconnects or releases control, nobody is promoted: the next `control` hello or `ctl take` gets it (10.4 defines only those two ways).
+- **[Changed in the review-fix stage: control is inherited within a session, see there]** When the controller disconnects or releases control, nobody is promoted: the next `control` hello or `ctl take` gets it (10.4 defines only those two ways).
 - `App/ControlWatcher.swift` polls the `auth.json` stamp and `control/unlock-logins` once per second on the network queue instead of using a file-system event source. Reason: atomic replacement swaps the inode, which a vnode source on the file loses; a one-second poll of two `stat` calls is simpler and has no such gap. `unlock-logins` without a running server edits `limiter.json` directly.
 
 Tests:
 
-- The server cases the design lists under `e2e/proto.test.mjs` are in `e2e/server.test.mjs`; `proto.test.mjs` stays the client codec test. The real-server browser and proxy runs are `e2e/server-browser.test.mjs` and `e2e/server-proxy.test.mjs` (the browser ones opt-in with `KEYHOLE_BROWSER=1`). `e2e/stream.test.mjs`, `e2e/browser-input.test.mjs`, `e2e/input.test.mjs`, `e2e/lib/bidi.mjs` and `e2e/lib/fixture.mjs` are still not written; they need capture and input.
+- **[Its last sentence is resolved in M2 and M3, except `e2e/lib/bidi.mjs`]** The server cases the design lists under `e2e/proto.test.mjs` are in `e2e/server.test.mjs`; `proto.test.mjs` stays the client codec test. The real-server browser and proxy runs are `e2e/server-browser.test.mjs` and `e2e/server-proxy.test.mjs` (the browser ones opt-in with `KEYHOLE_BROWSER=1`). `e2e/stream.test.mjs`, `e2e/browser-input.test.mjs`, `e2e/input.test.mjs`, `e2e/lib/bidi.mjs` and `e2e/lib/fixture.mjs` are still not written; they need capture and input.
 - The proxy tests use the in-repo proxy of `e2e/lib/proxy.mjs`, not Caddy or nginx. The HTTPS class is exercised over plain HTTP with `X-Forwarded-Proto: https`; no TLS is terminated anywhere in the tests, and a browser was only driven through the cleartext class and the loopback class.
 - Never run: `--bind-all` (interface enumeration, path monitor, cleartext audit line), password entry on a real terminal, `setup` interactively, a launchd or app-bundle start, any browser other than headless Chrome.
 - The Swift live-listener tests and the Node launcher probe for a free port and retry on "address already in use", since another process can take the port between probe and bind.
@@ -145,8 +183,8 @@ What this stage delivers: `Target/TargetResolver`, `Target/WindowTracker`, `Targ
 
 Not implemented in this stage (nothing below is stubbed to look done):
 
-- **No Accessibility window classification.** `UnguardedClassifier` gives no verdict, so window classes come from the CoreGraphics facts alone (`WindowRules.combinedClass`): `overlay` is detected and masked, but an open/save panel is not recognised as `filePanel` and is streamed like any other window of the target. The file-panel rule of section 6.3 belongs to the input stage, which owns the AX guard; until then `--view-only` use shows such panels.
-- **`selftest`** still answers that it needs the capture and input stages. Tier 2 is run by `scripts/test-capture.sh`.
+- **[Resolved in M3 (`PanelGuard`); never run with the Accessibility grant]** **No Accessibility window classification.** `UnguardedClassifier` gives no verdict, so window classes come from the CoreGraphics facts alone (`WindowRules.combinedClass`): `overlay` is detected and masked, but an open/save panel is not recognised as `filePanel` and is streamed like any other window of the target. The file-panel rule of section 6.3 belongs to the input stage, which owns the AX guard; until then `--view-only` use shows such panels.
+- **[Resolved in M3]** **`selftest`** still answers that it needs the capture and input stages. Tier 2 is run by `scripts/test-capture.sh`.
 - **`doctor` capture checks** cover: ScreenCaptureKit reachable, display count, H.264 encoder session, target running/kind/window count/listed by ScreenCaptureKit, other processes of the same executable, session state. Not done: the `ScreenCaptureApprovals.plist` warning of section 6.3 (reading another group container can itself raise a privacy prompt, and `doctor` must not prompt), the capability table of section 9.7, and "lock detection verified" (`host-profile.json`); the session line says "unverified in this build". A capture failure found by `doctor` is shown as `fail` but does not change the exit code: section 11 defines no code for it.
 - **Lock, console and display-sleep handling** is implemented (`SessionMonitor`, fail-closed, stream stopped while locked or off console) but was **never run against a real lock**: tier 2 cannot lock the owner's screen. Only `SessionMonitor.combine` is tested. It stays a manual check.
 - **Second display, display reconfiguration, HDR, a target that moves between displays**: the code chooses the display that holds most of the target's windows and restarts the stream when that changes; this host has one display, so none of it was run (register item 10 is still open).
@@ -159,8 +197,8 @@ Deviations in the capture path:
 - **macOS identifies a command-line capture client by its executable path** (found here; `replayd` logs `uniqueClientIdentifierWithPID: using identifier from executablePath`). Consequence, measured on macOS 27: while one `keyhole` process that has streamed before is connected and idle, a stream started by a second process **of the same executable file** stops with `SCStreamError` -3805, and the retries either work (about half of the runs) or start without an error and never deliver a sample, because the daemon delivers the new stream's queues to the older process. A copy of the executable at another path is a separate client (4 of 4 runs clean); a hard link is not. What Keyhole does about it: `serve` warns at start when another process of its executable is running, `doctor` has an `other-instances` check, a stream that runs for 2 s without a single sample is restarted (within the stall budget of 3 per 10 minutes) and then reported as failed with a log line that names the cause. Not solved: two instances from one installed binary can still disturb each other; the fix (one client identity per instance, for example a bundled helper per target) belongs to packaging (M4). The tests that need a second server start it from a copy (`copyBinary` in `e2e/lib/server.mjs`).
 - **Never-delivered watchdog** (`StallPolicy.firstSampleTimeout`, 2 s): not in the design. Section 6.4's probe compares a screenshot with the last streamed frame and so cannot act when there never was one.
 - **Stall probe**: rule (a) of 6.4 only (10 s without any sample, then one screenshot through the same filter, 32x32 luma hash). A masked stored frame is not compared.
-- **Unchanged-content gate** (`FrameCompare.identical`): a frame whose dirty rectangles touch a target window is forwarded only when its pixels differ from the last forwarded frame (row-wise `memcmp`), unless a keyframe is pending or the frame is masked. Reason, measured: ScreenCaptureKit reports dirty rectangles also when an **excluded** application redraws behind the target's window, with a bit-identical picture (82 of 84 frames in one run); without the gate an idle target cost a full frame rate whenever anything behind it animated.
-- **Mask linger**: after an overlay disappears the stream stays masked for 150 ms and one unmasked frame is then forced, so that a frame captured before the window list changed is never shown unmasked.
+- **[Changed in the review-fix stage: masked frames go through the gate too, see there]** **Unchanged-content gate** (`FrameCompare.identical`): a frame whose dirty rectangles touch a target window is forwarded only when its pixels differ from the last forwarded frame (row-wise `memcmp`), unless a keyframe is pending or the frame is masked. Reason, measured: ScreenCaptureKit reports dirty rectangles also when an **excluded** application redraws behind the target's window, with a bit-identical picture (82 of 84 frames in one run); without the gate an idle target cost a full frame rate whenever anything behind it animated.
+- **[Replaced in the review-fix stage by `MaskPlanner` and the mask refresh, see there]** **Mask linger**: after an overlay disappears the stream stays masked for 150 ms and one unmasked frame is then forced, so that a frame captured before the window list changed is never shown unmasked.
 - **Capture generations**: `CaptureEngine` numbers its streams; `VideoPipeline.reset(before:)` discards frames of an older stream that were still on their way. Not in the design; it replaces "release every retained frame" being enough.
 - **Stage and scale**: the output is the stage at the display's native pixel scale, never larger (no upscaling for a client with a bigger viewport) and otherwise limited by the planner's scale ceilings; the stage is planned from the window list once per frame on the capture queue and at 5 Hz on the tracker queue. Windows on the status-item layer (25) and below layer 0 are never part of the stage.
 - **The window list can be one frame newer than the picture**: right after a resize, one frame may still show the old size inside the new geometry. `geom` is sent before the frame either way; the next frame is consistent.
@@ -173,7 +211,7 @@ Deviations in the video path:
 - **H.264 timestamps advance by the time that really passed** between submissions, limited to 1/120 s ... 0.2 s (`H264Encoder.ptsStep`), not by `90000 / fps` per frame. Reason, measured: VideoToolbox's low-latency rate control budgets bits by presentation time; with a fixed step, settle refreshes at 5 Hz were starved and retries after a dropped frame raised the real bitrate above the target.
 - **Bitrate budget in the pipeline** (`h264Credit`, at most 0.25 s of credit): a non-key frame is not submitted while the stream has spent more than its target. Reason, measured: for content the encoder cannot make small (every pixel changing each frame) the real bitrate was about three times the target at 300 kbit/s, which defeated rate adaptation on the 1 Mbit/s test link.
 - **Frames the encoder's rate control leaves out are offered again** (`onDropped` sets a trailing frame), and `REFRESH` is decided when a frame comes out, not when it is submitted. Otherwise a still screen could stay on an older picture.
-- **Rate adaptation** runs in the pipeline on the lead client's ack delay, fed by the Hub (`flowFeedback`) every 500 ms; thresholds are those of `RateAdapt` (Core, unchanged). Stale-frame recovery (keyframe when a client fell behind) stays in the Hub.
+- **[Changed in the review-fix stage: `RateAdapt` is fed the delay above the path's baseline, see there]** **Rate adaptation** runs in the pipeline on the lead client's ack delay, fed by the Hub (`flowFeedback`) every 500 ms; thresholds are those of `RateAdapt` (Core, unchanged). Stale-frame recovery (keyframe when a client fell behind) stays in the Hub.
 - **A keyframe request is remembered when it arrives before the demand that includes its client**, and a client of the second codec that joins a still stream gets the stored picture at once.
 - **JPEG**: `VTCreateCGImageFromCVPixelBuffer`, ImageIO; the size cap is applied by drawing into a `CGContext`. One encode per distinct output size. The JPEG rate cap is 12 fps (`--jpeg-fps`).
 - **Colour**: the stream is what ScreenCaptureKit delivers, 4:2:0 full range with BT.709 signalled (`yuvj420p`, `color_range=pc`, `bt709` in ffprobe); the colour properties of the first buffer are copied to the encoder session. Fixture colours come back within +-2 of 255 through ffmpeg and within the test tolerance (16) on Chrome's canvas for both codecs.
@@ -245,3 +283,75 @@ Tests:
 - `swift test`: the input stage adds `Tests/KeyholeHostTests/InputTests.swift`. Everything there uses `RecordingPoster`, a recording backend or fakes; the two tests that touch the real system only build events and read them back, and read the current keyboard layout.
 - `scripts/test-input.sh`: dry part (Screen Recording only), then `SKIPPED: Accessibility not granted` with exit code 77, verified by running it on the development host. The tier 3 files run directly (`node e2e/input.test.mjs`) also exit with 77; under `node --test` they report every test as skipped with that reason, because the runner would otherwise show a child that exits with 77 as a failure.
 - The fixture's `state` reply gained `controls` (rectangles of its button, text field, secure field, pop-up and scroll view from the window's top-left corner).
+
+## Review-fix stage (after the security, capture, input, client and repository reviews)
+
+Every bullet is a deviation from the design or from an earlier stage of this log, with its reason.
+
+Auth and network:
+
+- **Device marker `v2`, bound to the request class.** Format `v2.<deviceId>.<issuedAt>.<scope>.<MAC>` with scope `h`, `o` or `c`; a marker verifies only on the class it was issued on, and `v1` markers are refused (their owners fall back to the client-key lane once and get a new marker at the next sign-in). Reason: a marker earned with the LAN password on the cleartext path selected a private limiter lane for guesses at the main password on the HTTPS path.
+- **New device ids are rationed**: at most 16 per client key per rolling day; beyond that a successful sign-in gets no marker. Reason: each marker is ten guesses that no other lane counts.
+- Device-lane failures still do not count towards the global or daily lanes (10.3 says the lane is immune to them); the review suggestion to feed them in was not adopted, because it would let an attacker who holds one marker spend the owner's daily budget.
+- **Session cap per quota group** (`SessionStore`): the HTTPS and loopback classes share one cap of 8, the cleartext class has its own, and a new session only evicts sessions of its own group. Reason: sign-ins with the LAN password could evict the owner's HTTPS sessions.
+- **JSON nesting limit of 8** for client messages, checked before `JSONSerialization` sees the text. Reason: a 16 KiB message of nested brackets overflowed the stack of the parser on a dispatch queue (a crash of the server from an authenticated connection).
+- **WebSocket control frames**: at most one pong waits to be written, more than 300 ping/pong frames in a second close with 1008, and a connection with more than 8 MiB waiting to be written is closed at once. Reason: a peer that pings and never reads grew the send queue without bound for the 30 s of the write-stall deadline.
+- **Control is inherited within a session.** When the controller's connection ends, the newest other live connection of the same session that asked for control gets it; a `control` hello on a session whose controller has been silent for 10 s takes control at once. Reason: a page that reconnected after a silent path loss came back as a viewer and stayed one. This replaces "nobody is promoted" above and goes beyond 10.4, which names only `hello` and `ctl take`. Control never moves to another session by itself.
+
+Target:
+
+- **The full-access rule is applied at every resolution**, not once at start: a target that is not running when `serve` starts is refused when it appears (`state.target` stays `not_running`, the reason is logged and audited). `serve` also looks a not-running target up on disk (`/Applications`, `/System/Applications`, their `Utilities`, `/System/Library/CoreServices`, `~/Applications`, and by bundle identifier through LaunchServices) so that the usual case still fails at start.
+- **`pid:N` must name a live process at start, and is pinned to it** (pid plus process start time). When that process exits the target is gone for good; a later process with the same number is not the target. Reason: pid reuse handed the stream and the input to an unrelated process.
+- **Panel-service margin**: windows first seen from 2 s before the panel service was detected are held `unknown`. Reason: the service is polled at most every 0.5 s, so its window could be seen before the service was.
+
+Capture and video:
+
+- **Overlays on layer 25 (status-window level) stay in the target's window list and are masked.** Windows on negative layers (desktop level) are still left out and are **not** masked, even when they cover the display. Reason for the limit: applications that draw a desktop-level window would be blacked out permanently.
+- **`MaskPlanner` replaces the 150 ms linger.** A mask stays until a picture exists whose content time is later than the window-list reading that no longer showed the overlay (plus 0.1 s). When no new frame comes (still screen), the 5 Hz tick takes a screenshot through the same filter and sends that; when the screenshot fails, the picture stays black. An old picture is never re-sent unmasked. Masked frames now go through the unchanged-content gate as well. Reason: ScreenCaptureKit delivers frames up to several hundred milliseconds old, so a fixed delay could show a frame from before the overlay left; and a window whose class changed without a redraw kept its stale mask.
+- **H.264 session rebuilt after an encoder error** (`VideoPipeline.encoderFailed`): teardown, keyframe pending, the frame offered again. After three failures in a row the pipeline reports it, the source withdraws H.264 from `codecs` for 60 s, and the Hub moves H.264 clients to JPEG with a new `config`; the encoder is retried every 5 s. Not in the design.
+- **`RestartBudget`**: three restarts (0.5, 1, 2 s), given back only by a stream that ran for 10 s and delivered a sample; then `failed`, with a retry every 30 s. Stream error -3817 (stopped from the system's screen-recording menu) is not restarted at all until every viewer has left and one returns. Reason: the attempt counter was reset by every start, so a stream that died at once restarted forever, and the owner's "stop" was overridden within a second.
+- **Test command for the mask refresh**: `POST /api/test/source?do=mask-refresh` (`--test-hooks` only) takes the refresh picture at once, and `/api/test/stats` reports `maskRefreshes` and `maskRefreshMisses`. Reason: whether a screen is ever still enough to need the refresh depends on what else runs on the Mac (on the development host the stream never was), and the path has to run for its one assumption to be checked: that a screenshot through the stream's filter and configuration has the stream's size and placement. Tier 2 checks that.
+- **A failed stall probe is retried after 30 s**, and no stall is counted while the display sleeps.
+- **Rate state does not survive a session**: when the last H.264 client leaves, the adaptation state and the bitrate credit are cleared.
+- **Rate adaptation on queueing delay.** `AckDelayEstimator` keeps the lowest delay of the last two minutes as the baseline of the path; `RateAdapt` gets `ewma - baseline`, only when new samples arrived or frames are unacknowledged. The browser acknowledges a lone frame at once (5.4 says "within 100 ms"). Reason: with absolute thresholds a healthy 240 ms path plus the 100 ms ack hold read as congestion and the stream sank to the floor; a stale estimate kept cutting a stream that had stopped.
+
+Input:
+
+- **Releases bypass every gate** (rate lanes, chord policy, gates A to D, queue capacity and age, a kind of action that was switched off): a key or button that went down gets its up. When a kind is switched off after a side effect, what it holds is released first. The tier 1 test that fixed "the up is not delivered after the kind was switched off" was changed to the opposite.
+- **Key-up on the pid route carries no Command flag**, and background text is posted with the same authentication envelope as keys.
+- **No defocus record is posted to a target that became frontmost**, and `FocusSession` re-reads the front process before it restores.
+- **`KeyPolicy.decide` takes the modifiers the event will carry** (`eventMods`, after `LayoutMap` added Shift): a hard-deny chord cannot be built from a character whose key needs Shift on the Mac's layout. The intent (what the user meant) is still what the allowlist is matched on.
+- **`LayoutMap` reads the NoDeadKeys state correctly** (bit mask instead of bit number).
+- **Takeover idle check** allows for the idle counter being reset by Keyhole's own HID posts: the time of its last post is remembered, and "idle" means idle before that post and no local activity since. Whether such posts reset the counter is still unmeasured (`HostProfile.hidPostsResetIdle` is written by nothing).
+- **Key repeat**: a repeat that loses a gate (the controller left during the focus check) no longer forgets that the key is held, so the release that follows still posts its key-up. An up for a key whose down was never accepted is dropped.
+
+Browser client:
+
+- **Liveness by ping age**: the page closes a connection when a ping has been unanswered for 20 s, not when no message came (a still picture sends nothing).
+- **IME**: the `input` event after `compositionend` is swallowed only when it is the composition's own (by `inputType`, or by equal text where there is no `inputType`); a character typed in the same turn is sent.
+- **Text coalescing**: queued text is merged into pieces up to the chunk size, so a held key is not delivered seconds late.
+- `caps.drag` is honoured (no moves while a button is held when it is false); `k.ch` uses the same acceptance rule as the server (`isKeyCharacter`, with a vector shared by both test suites).
+
+Packaging and command line:
+
+- **`sign.sh` with a one-time identity**: when the key is gone it checks that the bundle carries that identity's signature and leaves it; otherwise it fails with the reason. It no longer tries to unlock a deleted keychain. `make-signing-identity.sh --mode once` is the only step that signs with such an identity.
+- **`install.sh`** signs a staging copy before it touches the installed app or the agent, creates `~/Library/Logs/Keyhole`, and loads the agent only when `auth.json` and `config.json` exist.
+- **LaunchAgent**: `StandardErrorPath`/`StandardOutPath` point to `agent.log` in the log directory. **`serve` under launchd ends a start failure with exit code 0** after writing the reason and the `kickstart` command; the design's `KeepAlive {SuccessfulExit: false}` otherwise respawned it every 10 s. A crash still restarts it. "Under launchd" is `getppid() == 1`.
+- **`--allow-pasteboard-text` and `--wake-display-on-connect`** produce a warning and are marked "NOT IMPLEMENTED" in the help; `allow-pasteboard-text` is no longer a risk flag in the audit log.
+- `scripts/gen-web-assets.sh` no longer splits file names at spaces.
+
+Documents:
+
+- `docs/protocol.md` is section 5 of the design with the implementation's changes folded in, not a second independent text; where they differ, `protocol.md` describes the code.
+- The design's appendix about the research host was removed, and its header now says that `R/` paths refer to unpublished research notes.
+
+Review suggestions not adopted, or adopted in part:
+
+- Command- and Control-layer tables in `LayoutMap` (only the NoDeadKeys mask was fixed).
+- The self-test extensions, except the chunk-boundary text sample and the two recording rules (see "Current status").
+- Masking overlays on negative layers.
+- Feeding device-lane failures into the global and daily lanes.
+- Implementing the display wake: declared instead, because it could not be observed on the development host without putting the owner's display to sleep.
+
+Tests of this stage: the reproductions written by the reviews now pass and stay as regression tests (`Tests/KeyholeCoreTests/ReviewFixTests.swift`, `Tests/KeyholeHostTests/*ReviewTests.swift`, `e2e/security-review.test.mjs`, `e2e/review-*.test.mjs`, `e2e/scripts.test.mjs`). `e2e/server.test.mjs` expects the `v2` device marker; `ConfigTests.testRiskFlags` no longer expects `allow-pasteboard-text`; the client tests for the H.264 acker and for paced text were rewritten for the new rules.
+

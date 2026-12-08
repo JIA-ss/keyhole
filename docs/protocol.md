@@ -1,0 +1,158 @@
+# Keyhole wire protocol, version 1
+
+This is the protocol between the Keyhole server and its browser client **as this repository
+implements it**: section 5 of `docs/design.md` with the additions and corrections made while
+building it folded in. The section numbers are those of the design, so that "5.4" means the same
+thing in both documents and in code comments. The numeric limits are constants in
+`Sources/KeyholeCore/Wire/WireLimits.swift`; the codecs are `Sources/KeyholeCore/Wire/` and
+`Web/proto.js`, and `e2e/proto.test.mjs` and the Core tests hold vectors that both sides must agree
+on.
+
+Where this file and `docs/design.md` differ, this file describes the code. The differences are
+listed at the end.
+
+The client is the page the server itself serves; there is no promise of compatibility between a
+client and a server from different builds beyond the `v` field of `hello`.
+
+### 5.1 HTTP
+
+HTTP/1.1, keep-alive, `Content-Length` bodies only. Head at most 16384 bytes, body at most 8192 bytes (`431` / `413`). Methods GET, HEAD, POST; any other method `405`.
+
+**Parser strictness.** Answer `400` and close the connection on: any `Transfer-Encoding` header; more than one `Content-Length`; a length that is not ASCII digits only; bare LF line endings; obsolete line folding; whitespace before the colon; a body or `Content-Length > 0` on GET/HEAD; a request line that is not `METHOD SP target SP HTTP/1.1`. A connection is never kept alive after any 4xx/5xx response.
+
+**Deadlines** (absolute, not idle-based): request head complete within 5 s of its first byte; body within 10 s (`408`, then close); response write stalled 30 s closes. Idle keep-alive between requests: 15 s for direct peers, 150 s for trusted-proxy peers (longer than the proxy's own upstream keep-alive).
+
+**Connection admission** (`ConnectionAdmission`): 128 connections in total. A connection is *unproven* until a request on it carried a valid session cookie. At most 48 unproven connections; when the pool is full a new connection evicts the oldest unproven one that is not mid-response. Direct peers: at most 8 unproven connections per client key, enforced at accept. Trusted-proxy peers are exempt from the raw per-peer cap; the per-client cap (8) is applied after the head is parsed, on the derived client key (`429` + close). Idle pooled proxy connections do not count as unproven. WebSocket clients: 4.
+
+**Host check, before routing.** `Host` (or `X-Forwarded-Host` when the peer is a trusted proxy) must match the allowlist, else `421 Misdirected Request` and close. Allowlist = `localhost`, `127.0.0.1`, `[::1]`, the literal bind address(es) (with `--bind-all`: every interface address, re-read on `NWPathMonitor` updates), each with the configured port, plus every `--allowed-host host[:port]`.
+
+**Request class** (decides password, cookie and input rights; 10.2): `proxiedHTTPS` (peer in `trustedProxies` and `X-Forwarded-Proto: https`), `loopback` (peer is loopback, not proxied), `cleartext` (everything else).
+
+| Route | Auth | Behaviour |
+|---|---|---|
+| `GET /healthz` | none | `200 ok` |
+| `GET /login` | none | login page; the cleartext class gets the "unencrypted connection" notice variant |
+| `POST /login` | none | urlencoded `password` (at most 1024 bytes). Origin rule. Success `303 /` + `Set-Cookie` (session, device). Wrong password `401` + login page. Limited `429` + `Retry-After` |
+| `POST /logout` | session | Origin rule; revoke; clear cookie; `303 /login` |
+| `GET /` | session | app page; without session `303 /login` |
+| static files (exact-match table) | none | |
+| `GET /api/status` | session | `200` JSON `{"state":{...},"clients":n}` (`state` as in the `state` message); `401` without session; `503` `too_many_clients` when the client limit is reached |
+| `GET /ws` | session | upgrade. `401`, `403` (Origin), `426`, `503` (4 clients) |
+| other | — | `404` |
+
+Every response carries:
+
+```
+Cache-Control: no-store
+Content-Security-Policy: default-src 'self'; connect-src 'self' ws://<H> wss://<H>; img-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=()
+Strict-Transport-Security: max-age=31536000        (proxiedHTTPS only)
+```
+
+`<H>` is the canonical text of the allowlist entry that matched, never the raw header. `Referrer-Policy: same-origin` is required: under `no-referrer` a form POST carries `Origin: null` (Fetch, "append a request Origin header") and the login would be rejected. No inline script anywhere.
+
+**Origin rule** for `POST /login`, `POST /logout`, `GET /ws`: `Origin` must be `<scheme>://<allowlisted host>` with scheme `https` for `proxiedHTTPS` and `http` otherwise; or `Origin: null` together with `Sec-Fetch-Site: same-origin`. Anything else `403`.
+
+WebSocket handshake: `Upgrade: websocket`, `Connection` containing `upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 key; `101` with the RFC 6455 accept value. Extensions and subprotocols are never echoed.
+
+### 5.2 WebSocket framing rules
+
+- Client frames masked, RSV zero (1002). Message cap 16384 bytes, enforced from the length header (1009). Valid UTF-8 (1007). Client binary closes 1003.
+- Fragments reassembled; control frames may interleave; ping answered (at most one pong waits to be written; a newer ping replaces it); close echoed, then TCP closed after flush.
+- Server frames unfragmented, unmasked. Server ping every 15 s; a client silent 45 s is closed.
+- More than 300 client messages in one second closes 1008; so do more than 300 ping/pong frames in one second (`flood`). A connection with more than 8 MiB waiting to be written (a peer that does not read) is closed at once. Per-kind rates: 5.6.
+- Close codes: `4001` session expired/revoked/password changed, `4003` shutdown, `4004` version unsupported.
+
+### 5.3 Binary message: video frame (server -> client)
+
+20-byte little-endian header, then payload.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 1 | `type` | `0x01` H.264 access unit, AVCC; `0x02` JPEG full frame |
+| 1 | 1 | `flags` | bit 0 `KEY`; bit 1 `REFRESH` (re-encode of unchanged content); bit 2 `MASKED` (part of the picture was blacked out); bits 3–7 zero |
+| 2 | 2 | `epoch` u16 | `config` this frame decodes under |
+| 4 | 4 | `seq` u32 | per-connection, first frame 1, +1 per binary message, wraps |
+| 8 | 8 | `captureTsMs` f64 | capture time of the **content**, server monotonic ms; for latency display only. Non-decreasing; strictly increasing between non-REFRESH frames |
+| 16 | 4 | `geomId` u32 | the `geom` describing this frame |
+
+Three clocks are deliberately separate: the encoder's presentation time (7.1), `captureTsMs`, and the client's decode timestamp (7.4). `config` for `epoch` and `geom` for `geomId` always precede the first frame that references them.
+
+### 5.4 Text messages: client -> server
+
+Unknown fields ignored. Unknown `t` -> `err unknown_type`. Invalid JSON, JSON containers nested more than 8 deep, or a failed range check -> `err bad_msg`; three in ten seconds closes 1008. First message `hello` within 5 s.
+
+| `t` | Fields | Notes |
+|---|---|---|
+| `hello` | `v`:1, `codec`:"h264"\|"jpeg", `role`:"control"\|"view", `dpr`, `vw`, `vh` | viewport in CSS px (0 is accepted and read as 1) |
+| `set` | per connection: `codec`, `vw`, `vh`, `dpr`, `paused`:bool. Controller only: `fps` (5–60), `scale` (0 auto, 1, 2), `kbps` (200–20000), `mode`:"background"\|"takeover" | controller values are clamped to the owner's ceilings; rejected with `note view_only` on a view-only server |
+| `idr` | — | rate-limited to 1/s |
+| `ack` | `seq`:u32 | **cumulative**: acknowledges every frame with seq <= N (modulo 2^32). Must not exceed the last sent seq nor go backwards (`bad_msg`). H.264: every 2nd frame and within 100 ms of any unacked frame; a frame that arrives when the previous ack is at least 100 ms old is acknowledged at once (the server reads the age of every ack as path delay, so a lone frame must not be held). JPEG: when the client has finished with a frame, drawn or discarded |
+| `ping` | `c`:number | every 2 s |
+| `ua` | — | "a human touched this page": at most one per 30 s, sent on real pointer/keyboard gestures; refreshes the idle timer |
+| `m` | `g`, `x`,`y` in [0,1], `b` (buttons bitmask), `mods` | coalesced per animation frame; droppable |
+| `b` | `g`, `x`, `y`, `btn`:0\|2, `down`, `n` (click count; server clamps to 1–3), `mods` | never dropped by the client |
+| `w` | `g`, `x`, `y`, `dx`,`dy` ints, each within ±2000, `mods` | |
+| `k` | `vk`:0–127, `down`, `mods`, `rep`, optional `ch` (one Unicode scalar, lower case) | `ch` is present when `event.key` is a single character; the server resolves the key code from it (9.2) |
+| `text` | `s`: 1–4096 UTF-16 units | committed text or local paste |
+| `act` | `a`:"release"\|"restore" | controller only. `release` lets go of every held key and button |
+| `ctl` | `a`:"take"\|"release" | at most one `take` per 10 s per session. See "Controller" below |
+
+`mods` bits: 1 Shift, 2 Control, 4 Option, 8 Command. Bits 16 and 32 are reserved and ignored: CapsLock and Fn are never taken from the wire.
+
+### 5.5 Text messages: server -> client
+
+| `t` | Fields |
+|---|---|
+| `hello` | `v`, `server`, `role`, `target`:{`name`,`bundle`}, `conn`:"https"\|"loopback"\|"cleartext", `caps`:{`input`,`rightClick`,`hover`,`takeover`,`drag`,`pointerMods`,`paste`,`copy`}, `limits`:{`maxText`, `maxFps`, `maxKbps`, `maxScale`}, `chords`:[allowed chord strings] |
+| `config` | `epoch`, `codec`:"avc1.XXXXXX"\|"jpeg", `w`,`h` px, `desc` base64 avcC (H.264) |
+| `geom` | `g`, `w`,`h` (stage size, points), `k` (px per point), `ox`,`oy` (stage origin minus the origin of the first stage of this connection, points) |
+| `state` | `target`:"visible"\|"hidden"\|"no_window"\|"not_running", `session`:"ok"\|"locked"\|"off_console"\|"display_asleep", `perm`:{`capture`,`input`}, `capture`:"running"\|"starting"\|"failed"\|"paused", `input`:"on"\|"view_only"\|"paused"\|"no_permission"\|"no_panel_guard"\|"cleartext_view_only", `mode`, `controller` (boolean: true when the receiving connection is the controller), `viewers` (connected clients that are not the controller) |
+| `pong` | `c`, `s` |
+| `note` | `kind`:"key"\|"pointer"\|"text"\|"mode"\|"control", `why`, `n`, optional `by` (logId) — at most 2/s. Reasons: `policy_chord`, `policy_key`, `outside_target`, `blocked_window`, `right_click_off`, `not_controller`, `view_only`, `locked`, `no_permission`, `stale_geom`, `local_user_active`, `newline_removed`, `text_rejected`, `drag_unsupported`, `side_effect`, `rate`, `input_overflow`, `secure_input`, `control_taken` |
+| `bye` | `why`:"logout"\|"expired"\|"shutdown"\|"password_changed" |
+| `err` | `code`:"unknown_type"\|"bad_msg", `msg` |
+
+With `--hide-presence`, `session` is only `ok` or `unavailable`, and `local_user_active` is reported as `busy`. The absolute position of the stage on the Mac is never sent.
+
+### 5.6 Limits (`WireLimits.swift`)
+
+Client message 16 KiB; text 4096 units; geometry history 64; WS clients 4. Per-kind rates per connection: `m` 120/s, `w` 60/s, `b` 30/s, `k` 120/s, `text` 30 messages/s and 2000 units/s (a token bucket that may go into debt, so one 4096-unit message is possible), `ack` 120/s, `idr` 1/s, everything else 10/s; excess is dropped with `note rate` (`m` silently). Input queue: 64 pending pointer/key jobs, 8192 pending text units; overflow -> `note input_overflow`, three overflows in 10 s close 1008. JPEG ack window 2. H.264 backstop: stop above 512 KiB pending or 45 unacked frames. IDR at most 1/s; flow-control resumptions at most one per 2 s.
+
+### 5.7 Rules that are not in a table
+
+**Releases are never refused.** A key-up (`k` with `down:false`), a button-up (`b` with `down:false`) and `act release` are not dropped by a full per-kind rate lane, the chord policy, the input gates (target hidden, local user active, a kind of action switched off) or the queue's age limit: whatever went down must be able to come up. They count towards the 300 messages per second limit, they are accepted from the controller only and only where input is allowed at all (not on a view-only server), and a release for something that is not held is ignored.
+
+**Controller.** The first connection that says `role: "control"` in `hello` controls. `ctl take` moves control (one per 10 s per session); the displaced controller gets `note control_taken`, its held keys and buttons are released and the input queue is flushed. `ctl release` gives control up. When the controller's connection ends, control goes to the newest other live connection **of the same session** that asked for it (`role: "control"` in `hello`, or `ctl take`) and has not released it; otherwise nobody controls until the next `control` hello or `ctl take`. A `control` hello on a session whose controlling connection has been silent for 10 s (a connection that died without a close) takes control at once. Control never passes to another session without that session asking.
+
+**Codec changes.** `hello.codec` in the server's `hello` reply is the codec in use, which is JPEG when H.264 is asked for and not available. The codec can change during a connection (the encoder failed repeatedly and the server falls back to JPEG for a minute, or H.264 came back): a new `config` with the next `epoch` precedes the first frame of the new codec, as for any other change of configuration.
+
+**Cookies.**
+
+| Cookie | Class | Attributes | Content |
+|---|---|---|---|
+| `__Host-kh` | proxiedHTTPS | `Secure; HttpOnly; SameSite=Strict; Path=/`, no `Max-Age` | session token (32 random bytes, base64url) |
+| `kh` | loopback | `HttpOnly; SameSite=Strict; Path=/`, no `Max-Age` | session token |
+| `khl` | cleartext | `HttpOnly; SameSite=Strict; Path=/`, no `Max-Age` | session token |
+| `__Host-khd` (proxiedHTTPS), `khd` (other classes) | | `HttpOnly; SameSite=Strict; Max-Age=2592000` | device marker `v2.<deviceId>.<issuedAt>.<scope>.<HMAC-SHA256>`; `scope` is `h`, `o` or `c` for the class it was issued on, and the marker is valid on that class only. It authenticates nothing; it selects a limiter lane |
+
+A session is valid only for requests of the class it was created in.
+
+
+## Differences from section 5 of the design
+
+- `405` for other methods, `408` on a missed deadline; a missing `Host` is `421`, a repeated one `400`.
+- A request counts as proxied only when the peer is a trusted proxy **and** at least one `X-Forwarded-*` header is present; a repeated `X-Forwarded-Proto` or `X-Forwarded-Host` is treated as absent.
+- JSON nesting limit (8) for client messages; at most one pending pong; ping/pong flood limit; 8 MiB limit on bytes waiting for a peer that does not read.
+- `ack` and `idr` have their own rate lanes; the `text` unit limit is a token bucket.
+- A lone H.264 frame is acknowledged at once instead of after up to 100 ms.
+- `state.controller` is a boolean and `state.viewers` is defined; `err.code` has two values.
+- Releases bypass rates, policy and gates (5.7).
+- Control is inherited within a session when the controller's connection ends, and a silent controller of the same session is replaced on reconnect (5.7); the design promotes nobody.
+- The codec can change during a connection (5.7).
+- The device marker is version 2 and bound to the request class it was issued on; version 1 markers are not accepted.
+- Test-only routes under `/api/test/` exist when the server runs with `--test-hooks`; they are not part of the protocol.

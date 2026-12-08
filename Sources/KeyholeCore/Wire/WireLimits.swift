@@ -37,6 +37,9 @@ public enum WireLimits {
 
     /// Largest client message after reassembly, bytes. Enforced from the length header (1009).
     public static let maxClientMessage = 16384
+    /// Deepest nesting of JSON containers in a client message. The protocol's messages are flat
+    /// objects (depth 1); the margin is for unknown fields, which are tolerated. Deeper: `bad_msg`.
+    public static let maxClientMessageNesting = 8
     /// Server ping period.
     public static let serverPingInterval: TimeInterval = 15
     /// A client that sent nothing for this long is closed.
@@ -118,6 +121,10 @@ public enum WireLimits {
     public static let jpegAckWindow = 2
     /// H.264 backstop: pending bytes above which a client is stopped.
     public static let h264MaxPendingBytes = 512 * 1024
+    /// Bytes that may wait to be written on one WebSocket. Frames stop at `h264MaxPendingBytes`
+    /// plus the frame that crossed it; a connection above this limit is one whose peer does not
+    /// read, and it is closed at once instead of after the write-stall deadline.
+    public static let wsMaxPendingBytes = 8 * 1024 * 1024
     /// H.264 backstop: unacked frames above which a client is stopped.
     public static let h264MaxUnackedFrames = 45
     /// Flow-control resumptions: at most one per this interval.

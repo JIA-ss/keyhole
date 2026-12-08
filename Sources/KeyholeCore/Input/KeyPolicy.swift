@@ -266,7 +266,10 @@ public struct KeyPolicy: Sendable {
     ///     the wire `vk` for named keys).
     ///   - focus: class of the focused window (the worst of the window, its sheets and the window of
     ///     the focused element). `filePanel`, `overlay`, `unknown` and `foreign` let only Escape pass.
-    public func decide(intent: KeyIntent, vk: UInt16, focus: WindowClass) -> KeyDecision {
+    ///   - eventMods: the modifiers of the event that will be posted, when they differ from the wire
+    ///     modifiers (Shift added because the Mac layout needs it for the character). The hard-deny
+    ///     list is about the chord that reaches the Mac, so it is checked with these as well.
+    public func decide(intent: KeyIntent, vk: UInt16, focus: WindowClass, eventMods: Mods? = nil) -> KeyDecision {
         // 1. Unknown key codes, modifier keys and never-allowed keys.
         guard vk <= UInt16(WireLimits.maxVirtualKey), VK.known.contains(vk),
               !VK.modifierKeys.contains(vk), !VK.neverAllowed.contains(vk) else {
@@ -294,6 +297,16 @@ public struct KeyPolicy: Sendable {
             if KeyPolicy.isHardDenied(mods, .char(usChar)) { return .deny(.policyChord) }
         } else if KeyPolicy.isHardDenied(mods, .named(vk)) {
             return .deny(.policyChord)
+        }
+        // The same two readings with the modifiers the posted event carries: `Cmd+#` allowed by the
+        // owner is Command+Shift+3 on a US layout, the screenshot chord.
+        if let eventMods, eventMods != mods {
+            if KeyPolicy.isHardDenied(eventMods, intent.key) { return .deny(.policyChord) }
+            if let usChar = USLayout.character(for: vk) {
+                if KeyPolicy.isHardDenied(eventMods, .char(usChar)) { return .deny(.policyChord) }
+            } else if KeyPolicy.isHardDenied(eventMods, .named(vk)) {
+                return .deny(.policyChord)
+            }
         }
 
         // 4 and 5. Allowlist, including the gated chords the owner switched on.

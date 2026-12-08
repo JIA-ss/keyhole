@@ -1,10 +1,11 @@
 // Client-protocol review: reconnect after a silent path loss, against the real `keyhole` binary in
 // test-pattern mode (nothing is captured, no event is posted; 127.0.0.1, random port, test clock).
-// EXPECTED TO FAIL until the reconnect path gives the page its control back.
+// Written as a reproduction that failed; it passes since the Hub hands control back within a
+// session (docs/protocol.md 5.7, "Controller") and stays as the regression test.
 //
 //   swift build && node --test e2e/review-reconnect.test.mjs
 //
-// The defect. When the path dies without a close (Wi-Fi to cellular, a VPN that reconnects, a NAT
+// The defect, as it was. When the path dies without a close (Wi-Fi to cellular, a VPN that reconnects, a NAT
 // that forgets the flow) the page notices after 20 s without a message, closes its socket locally
 // and opens a new one with `hello role:"control"`. The server has not noticed yet: it keeps the old
 // socket for 45 s of silence, and the old socket is still the controller ("the first client that

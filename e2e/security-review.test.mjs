@@ -1,6 +1,5 @@
-// Reproductions from the security review, against the real `keyhole` binary.
-//
-// Every test here FAILS until the defect it describes is fixed; none of them is a flaky test.
+// Regression tests from the security review, against the real `keyhole` binary. Each one was
+// committed as a reproduction that failed until its defect was fixed.
 // The server listens on 127.0.0.1 only, on a random port, with its state under the temp directory;
 // it streams the built-in test pattern (nothing is captured) and, with --test-hooks, records input
 // instead of delivering it. The proxy cases speak to the server as a trusted reverse proxy would
@@ -12,6 +11,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { startServer, http, signIn, PASSWORD, LAN_PASSWORD, findBinary } from './lib/server.mjs';
 import { wsConnect } from './lib/wsclient.mjs';
+import { encodeWsFrame, Op } from './lib/wsframe.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const skip = findBinary() ? false : 'keyhole binary not found: run "swift build" first';
@@ -123,3 +123,49 @@ test('a risky target named by display name needs --i-understand-full-access even
     assert.match(await start('com.apple.ScriptEditor2'), /^refused/, 'by bundle id the rule applies');
     assert.match(await start('Script Editor'), /^refused/, 'by display name it must apply as well');
   });
+
+// 5. Pings without reading.
+//
+// Every ping was answered with a pong that was queued behind the others, pings were not counted by
+// the 300 messages per second rule, and nothing limited the bytes waiting for a peer that does not
+// read: one authenticated socket (a view-only one will do) took the server from 16 MB to several
+// hundred MB within seconds. Now at most one pong waits, control frames have the same budget as
+// messages, and a connection with too much waiting is closed at once.
+const rssMB = (pid) => Number(spawnSync('/bin/ps', ['-o', 'rss=', '-p', String(pid)]).stdout.toString().trim()) / 1024;
+test('a client that floods pings and never reads cannot grow the server; it is closed', { skip, timeout: 60000 }, async () => {
+  const srv = await startServer({});
+  try {
+    const { cookie } = await signIn(srv);
+    const ws = await wsConnect({ port: srv.port, cookie, hostHeader: srv.host, origin: srv.origin, autoPong: false });
+    assert.equal(ws.open, true);
+    ws.send(JSON.stringify({ t: 'hello', v: 1, codec: 'jpeg', role: 'view', dpr: 1, vw: 320, vh: 240 }));
+    await ws.next((m) => m.json && m.json.t === 'hello');
+    const before = rssMB(srv.child.pid);
+
+    // Stop reading, then send 200 000 pings of 125 bytes (about 26 MB) as fast as the socket takes them.
+    ws.socket.pause();
+    const ping = encodeWsFrame(Op.PING, Buffer.alloc(125, 0x61), { mask: true });
+    const batch = Buffer.concat(Array.from({ length: 1000 }, () => ping));
+    let peak = before;
+    for (let i = 0; i < 200 && !ws.socket.destroyed; i++) {
+      await new Promise((resolve) => ws.socket.write(batch, () => resolve()));
+      if (i % 20 === 0) peak = Math.max(peak, rssMB(srv.child.pid));
+    }
+    await sleep(500);
+    peak = Math.max(peak, rssMB(srv.child.pid));
+    assert.ok(peak - before < 64, `the server grew from ${before.toFixed(0)} MB to ${peak.toFixed(0)} MB`);
+
+    // The flood is answered with a close, and the server goes on serving others.
+    ws.socket.resume();
+    await Promise.race([ws.ended, sleep(5000)]);
+    assert.equal(ws.closed, true, 'the flooding connection was closed by the server');
+    const closes = ws.messages.filter((m) => m.close).map((m) => m.close.code);
+    assert.ok(closes.length === 0 || closes[0] === 1008, `closed with ${closes}`);
+    const pongs = ws.messages.filter((m) => m.pong).length;
+    assert.ok(pongs <= 301, `${pongs} pongs were written for a peer that was not reading`);
+    const res = await http(srv, { path: '/login' });
+    assert.equal(res.status, 200);
+  } finally {
+    await srv.stop();
+  }
+});

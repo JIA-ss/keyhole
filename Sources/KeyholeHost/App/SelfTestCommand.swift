@@ -468,7 +468,8 @@ final class SelfTestRun {
                   router.submit(.key(vk: 35, down: false, mods: mods, isRepeat: false, ch: "p"), from: "selftest") == nil else { return false }
             return wait { fixture.logged("menuItem").count > before }
         }
-        for (name, sample) in [("text-ascii", "Hello, Keyhole"), ("text-chinese", "你好，世界"), ("text-emoji", "👍🏽🎉")] {
+        for (name, sample) in [("text-ascii", "Hello, Keyhole"), ("text-chinese", "你好，世界"), ("text-emoji", "👍🏽🎉"),
+                               ("text-chunks", SelfTestRun.chunkedTextSample)] {
             add(name) {
                 fixture.command("clear")
                 fixture.command("focus text")
@@ -525,6 +526,11 @@ final class SelfTestRun {
         ]
     }
 
+    /// A text sample for the delivery matrix that is longer than two chunks of
+    /// `WireLimits.textChunkUnits` and has a surrogate pair across the first chunk boundary (units
+    /// 15 and 16), so that chunk order and the "never split a pair" rule are checked on a real target.
+    static let chunkedTextSample = "0123456789abcde🙂 chunk two, 你好 🎉 and the third chunk."
+
     // MARK: Profile
 
     /// Writes what the matrix showed to `host-profile.json` (design 9.5).
@@ -533,10 +539,16 @@ final class SelfTestRun {
         var profile = HostProfile.load(directory: directory)
         let skylight = rows.filter { $0.transport == BackendID.bgSkyLight.rawValue }
         if let click = skylight.first(where: { $0.action == "click" }) { profile.primerMoveLeaksCursor = click.cursorMoved }
-        if SkyLight.shared.capabilities.has(.bgAuthEnvelope), let key = skylight.first(where: { $0.action == "key" }) {
-            profile.authEnvelopeOK = key.delivered
+        // The key row runs with the envelope only. When it arrives, the envelope is known to be
+        // harmless. When it does not, nothing is known: the focus record, the stamps or the route
+        // itself may be the reason, and switching the envelope off for good on that evidence would
+        // be a guess. The stored value is then left as it was.
+        if SkyLight.shared.capabilities.has(.bgAuthEnvelope), let key = skylight.first(where: { $0.action == "key" }), key.delivered {
+            profile.authEnvelopeOK = true
         }
-        if rows.contains(where: { $0.action == "text-ascii" && $0.delivered }) { profile.unicodeUnits = WireLimits.textChunkUnits }
+        // "Chunks of 16 units are accepted" is only recorded by the sample that is longer than one
+        // chunk and arrived complete and in order.
+        if rows.contains(where: { $0.action == "text-chunks" && $0.delivered }) { profile.unicodeUnits = WireLimits.textChunkUnits }
         do throws(StateDirectory.IOError) {
             try directory.ensure()
             try profile.save(directory: directory)

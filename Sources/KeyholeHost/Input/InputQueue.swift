@@ -42,6 +42,13 @@ public final class InputQueue: @unchecked Sendable {
         return queue.enqueue(job, kind: job.budgetKind, now: now)
     }
 
+    /// Queues a button up or key up; never refused (see `InputJobQueue.enqueueRelease`).
+    public func enqueueRelease(_ job: InputJob, now: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        queue.enqueueRelease(job, now: now)
+    }
+
     public func next(now: TimeInterval) -> InputJobQueue<InputJob>.Next {
         lock.lock()
         defer { lock.unlock() }

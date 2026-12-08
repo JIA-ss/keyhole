@@ -453,9 +453,17 @@ test('an overlay window of the target masks the picture; it comes back when the 
     assert.equal(s.maskFailures, 0);
 
     const offAt = performance.now();
+    // Both positions are taken before the command: the two clients get the unmasked picture at the
+    // same moment, and JPEG gets it exactly once (no settle refreshes), so a position taken after
+    // waiting for the H.264 frame can already lie behind it.
+    const offC = c.frames.length, offJ = j.frames.length;
     const state = await fx.cmd('overlay off');
-    const clear = await c.waitFrame((f) => !f.masked, 4000, c.frames.length, 'an unmasked H.264 frame');
-    const clearJ = await j.waitFrame((f) => !f.masked, 4000, j.frames.length, 'an unmasked JPEG frame');
+    const clear = await c.waitFrame((f) => !f.masked, 4000, offC, 'an unmasked H.264 frame');
+    const clearJ = await j.waitFrame((f) => !f.masked, 4000, offJ, 'an unmasked JPEG frame');
+    // The mask does not come back once it is off (a late frame from before would bring it back).
+    for (const [client, first] of [[c, clear], [j, clearJ]]) {
+      assert.ok(client.frames.slice(client.frames.indexOf(first)).every((f) => !f.masked), 'once unmasked, it stays unmasked');
+    }
     const picture = await pictureOf(c, await settledFrame(c), 'stream-unmasked');
     expectRegions(picture, stageOrigin(c, picture.geom), state, { names: QUADRANTS, what: 'after the overlay' });
     const pictureJ = await pictureOf(j, await settledFrame(j), null);
@@ -465,6 +473,39 @@ test('an overlay window of the target masks the picture; it comes back when the 
     await fx.cmd('overlay off');
     if (c) c.close();
     if (j) j.close();
+  }
+});
+
+// The picture a mask refresh takes outside the stream (SCScreenshotManager, same filter and
+// configuration) must be the stream's picture: same size, same place. The frame gate relies on it
+// to take a mask off a still screen, and whether the screen is ever still enough to need it depends
+// on what else runs on the Mac, so the test asks for the picture directly.
+test('a mask refresh picture has the size and the place of the stream\'s frames', opts, async () => {
+  await reset();
+  const c = await open({ codec: 'jpeg' });
+  try {
+    await settledFrame(c);
+    const patched = c.frames.length;
+    const state = await fx.cmd('patch 200 40 20');
+    await c.waitFrame(() => true, 4000, patched, 'a frame after the patch changed');
+    const beforeFrame = await settledFrame(c);
+    const before = await stats();
+    const from = c.frames.length;
+    const r = await http(srv, { method: 'POST', path: '/api/test/source?do=mask-refresh', body: '' });
+    assert.equal(r.status, 200, r.text);
+    const frame = await c.waitFrame(() => true, 4000, from, 'the frame of the mask refresh');
+    const after = await stats();
+    assert.equal(after.maskRefreshes, before.maskRefreshes + 1,
+      `the picture was taken and accepted (same size as the stream); misses ${after.maskRefreshMisses}, samples ${after.samples - before.samples}, forwarded ${after.forwarded - before.forwarded}${serverLog(12)}`);
+    assert.equal(frame.masked, false);
+    assert.equal(frame.geomId, beforeFrame.geomId, 'it lies in the geometry of the stream');
+    const picture = await pictureOf(c, frame, 'stream-mask-refresh');
+    const config = c.configOf(beforeFrame);
+    assert.deepEqual([picture.width, picture.height], [config.w, config.h]);
+    expectRegions(picture, stageOrigin(c, picture.geom), state, { what: 'mask refresh picture' });
+    assert.equal((await http(srv, { method: 'POST', path: '/api/test/source?do=nonsense', body: '' })).status, 400);
+  } finally {
+    c.close();
   }
 });
 

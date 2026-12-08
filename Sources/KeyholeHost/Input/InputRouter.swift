@@ -132,6 +132,9 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         var grabActive = false
         /// The newest button message accepted at arrival was a down.
         var buttonWanted = false
+        /// Key codes whose down was accepted at arrival and whose up has not arrived yet. An up for
+        /// one of them is a release (`submitRelease`); an up for any other key has nothing to release.
+        var keysWanted: Set<UInt16> = []
         var lastStatus: InputSinkStatus?
         var stats = Stats()
     }
@@ -244,11 +247,24 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     public func apply(profile: TargetProfile) {
         queue.async { [weak self] in
             guard let self else { return }
-            if profile.click != .l1 { self.disabledKinds.insert(.pointer) }
-            if profile.scroll != .l1 { self.disabledKinds.insert(.wheel) }
-            if profile.key != .l1 { self.disabledKinds.insert(.key) }
-            if profile.text != .l1 { self.disabledKinds.insert(.text) }
+            if profile.click != .l1 { self.disable(.pointer) }
+            if profile.scroll != .l1 { self.disable(.wheel) }
+            if profile.key != .l1 { self.disable(.key) }
+            if profile.text != .l1 { self.disable(.text) }
         }
+    }
+
+    /// Switches one kind of action off for the rest of the run. What that kind still holds in the
+    /// target is released first: a button or key that went down before the switch must not stay down
+    /// (design 9.1), and the release path is not subject to `disabledKinds` anyway.
+    private func disable(_ kind: ActionKind) {
+        guard !disabledKinds.contains(kind) else { return }
+        switch kind {
+        case .pointer: releaseButton(backend: backendForRelease())
+        case .key: releaseKeys(backend: backendForRelease())
+        case .wheel, .text: break
+        }
+        disabledKinds.insert(kind)
     }
 
     /// "Pause input" on the Mac: nothing more is delivered, held keys and buttons are released.
@@ -309,6 +325,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     // MARK: InputSink (net queue)
 
     public func submit(_ event: InputEvent, from logId: String) -> NoteReason? {
+        // A button up or key up is not new input: it ends something an accepted down started.
+        if event.isRelease { return submitRelease(event) }
         // Gate A at arrival.
         if let why = InputGate.refusal(gateState) { return why }
         let job: InputJob
@@ -336,7 +354,8 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         case .key(let vk, let down, let mods, let isRepeat, let ch):
             let resolved = InputRouter.resolveKey(vk: vk, ch: ch, mods: mods, layout: layout)
             // The focus is judged again, live, immediately before the post.
-            if case .deny(let why) = policy.decide(intent: resolved.intent, vk: resolved.vk, focus: .standard) { return why }
+            if case .deny(let why) = policy.decide(intent: resolved.intent, vk: resolved.vk, focus: .standard,
+                                                   eventMods: resolved.flags.mods) { return why }
             job = .key(vk: resolved.vk, down: down, intent: resolved.intent, flags: resolved.flags, isRepeat: isRepeat)
         case .text(let string):
             switch TextPlan.sanitize(string) {
@@ -348,12 +367,58 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         }
         switch jobs.enqueue(job, now: clock.monotonic()) {
         case .overflow:
+            if case .button(_, _, _, _, true, _, _) = job { shared.withLock { $0.buttonWanted = false } }
             return .inputOverflow
         case .accepted:
-            shared.withLock { $0.stats.accepted += 1 }
+            shared.withLock {
+                $0.stats.accepted += 1
+                if case .key(let vk, true, _, _, _) = job { $0.keysWanted.insert(vk) }
+            }
             queue.async { [weak self] in self?.drain() }
             return note
         }
+    }
+
+    /// A button up or a key up (design 9.1: an accepted down always gets its up).
+    ///
+    /// When the matching down was accepted at arrival, the up is queued whatever the state is now:
+    /// not gate A (the target may have become invisible because of that very key), not the chord
+    /// policy (it judges what a down may trigger; the modifiers held at the up say nothing), not the
+    /// queue capacity and not the job lifetime. The `input` queue posts it when the down was
+    /// delivered and drops it otherwise. An up without such a down has nothing to release and is
+    /// dropped here, silently, as the `input` queue would.
+    private func submitRelease(_ event: InputEvent) -> NoteReason? {
+        let job: InputJob
+        let wanted: Bool
+        switch event {
+        case .button(let g, let x, let y, let wireButton, _, let count, let mods):
+            // The policy still names the button; a button that is not allowed never went down.
+            guard case .success(let button) = PointerPolicy.button(wireButton, options: options.pointer) else {
+                shared.withLock { $0.stats.dropped += 1 }
+                return nil
+            }
+            let flags = EventFlags(mods: PointerPolicy.pointerFlags(wire: mods, options: options.pointer))
+            job = .button(g: g, x: x, y: y, button: button, down: false, count: count, flags: flags)
+            wanted = shared.withLock { s -> Bool in
+                let wanted = s.buttonWanted || s.grabActive
+                s.buttonWanted = false
+                return wanted
+            }
+        case .key(let vk, _, let mods, _, let ch):
+            let resolved = InputRouter.resolveKey(vk: vk, ch: ch, mods: mods, layout: layout)
+            job = .key(vk: resolved.vk, down: false, intent: resolved.intent, flags: resolved.flags, isRepeat: false)
+            wanted = shared.withLock { $0.keysWanted.remove(resolved.vk) != nil }
+        case .move, .wheel, .text:
+            return nil
+        }
+        guard wanted else {
+            shared.withLock { $0.stats.dropped += 1 }
+            return nil
+        }
+        jobs.enqueueRelease(job, now: clock.monotonic())
+        shared.withLock { $0.stats.accepted += 1 }
+        queue.async { [weak self] in self?.drain() }
+        return nil
     }
 
     public func flush(_ reason: InputFlushReason) {
@@ -361,6 +426,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         shared.withLock {
             $0.stats.flushed += dropped
             $0.buttonWanted = false
+            $0.keysWanted.removeAll()
         }
         queue.async { [weak self] in
             guard let self else { return }
@@ -395,6 +461,10 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         if changed {
             // Held buttons belong to the backend that got the down.
             jobs.flush()
+            shared.withLock {
+                $0.buttonWanted = false
+                $0.keysWanted.removeAll()
+            }
             queue.async { [weak self] in
                 self?.releaseAll(mode: mode == .takeover ? .background : .takeover)
                 if mode == .background { self?.takeover?.finish() }
@@ -445,7 +515,15 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     private func process(_ job: InputQueue.Job) {
-        guard stillAllowed(job) else { return }
+        if job.isRelease {
+            // Only the epoch counts for a release: a flush has released everything by itself.
+            guard jobs.isCurrent(job) else {
+                shared.withLock { $0.stats.dropped += 1 }
+                return
+            }
+        } else {
+            guard stillAllowed(job) else { return }
+        }
         switch job.payload {
         case .button(let g, let x, let y, let button, let down, let count, let flags):
             if down {
@@ -465,8 +543,10 @@ public final class InputRouter: InputSink, @unchecked Sendable {
     }
 
     /// Runs one backend call under the side-effect monitor.
-    private func deliver(_ kind: ActionKind, job: InputQueue.Job?, _ body: () throws -> Void) -> Bool {
-        if disabledKinds.contains(kind) {
+    /// - Parameter isRelease: the call posts the up of something that is held. A kind of action that
+    ///   was switched off refuses new input only; what went down before must still come up.
+    private func deliver(_ kind: ActionKind, job: InputQueue.Job?, isRelease: Bool = false, _ body: () throws -> Void) -> Bool {
+        if !isRelease, disabledKinds.contains(kind) {
             if let job { refuse(job, .sideEffect) }
             return false
         }
@@ -475,10 +555,11 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         do {
             try body()
         } catch let refusal as BackendRefusal {
-            if let job { refuse(job, refusal.reason) } else { shared.withLock { $0.stats.dropped += 1 } }
+            // A release that cannot be posted is not reported: the local state is clear either way.
+            if let job, !isRelease { refuse(job, refusal.reason) } else { shared.withLock { $0.stats.dropped += 1 } }
             return false
         } catch {
-            if let job { refuse(job, .noPermission) }
+            if let job, !isRelease { refuse(job, .noPermission) } else { shared.withLock { $0.stats.dropped += 1 } }
             return false
         }
         shared.withLock { $0.stats.delivered += 1 }
@@ -505,7 +586,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             case .frontChanged(let from, _):
                 guard !disabledKinds.contains(kind) else { continue }
                 reactions.revertFront(from)
-                disabledKinds.insert(kind)
+                disable(kind)
                 onNote?(kind == .key ? .key : (kind == .text ? .text : .pointer), .sideEffect)
                 log.warn("side effect: the front application changed; this kind of input is now off")
             }
@@ -609,7 +690,9 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         grabPointer = nil
         guard let pointer else { return }
         let backend = activePointerBackend
-        _ = deliver(.pointer, job: job) { try backend.press(pointer, button: button, down: false, count: count, flags: CGEventFlags(flags)) }
+        _ = deliver(.pointer, job: job, isRelease: true) {
+            try backend.press(pointer, button: button, down: false, count: count, flags: CGEventFlags(flags))
+        }
     }
 
     private func move(_ job: InputQueue.Job, g: UInt32, x: Double, y: Double, flags: EventFlags) {
@@ -661,7 +744,9 @@ public final class InputRouter: InputSink, @unchecked Sendable {
                 return
             }
             let backend = activePointerBackend
-            _ = deliver(.key, job: job) { try backend.key(vk: vk, down: false, flags: CGEventFlags(pressed.flags), route: route, repeat: false) }
+            _ = deliver(.key, job: job, isRelease: true) {
+                try backend.key(vk: vk, down: false, flags: CGEventFlags(pressed.flags), route: route, repeat: false)
+            }
             return
         }
         guard let focus = focus() else {
@@ -669,7 +754,7 @@ public final class InputRouter: InputSink, @unchecked Sendable {
             return
         }
         let kind: KeyRouteKind
-        switch policy.decide(intent: intent, vk: vk, focus: focus.cls) {
+        switch policy.decide(intent: intent, vk: vk, focus: focus.cls, eventMods: flags.mods) {
         case .deny(let why):
             refuse(job, why)
             return
@@ -686,9 +771,11 @@ public final class InputRouter: InputSink, @unchecked Sendable {
         case .pressed:
             repeated = false
         }
-        // The focus verdict was an Accessibility round trip: gate A once more.
+        // The focus verdict was an Accessibility round trip: gate A once more. A repeat that loses
+        // the gate leaves the key as it is: its down was delivered, and the flush that closed the
+        // gate (or the key's own up) releases it.
         guard stillAllowed(job) else {
-            _ = keys.up(vk: vk)
+            if !repeated { _ = keys.up(vk: vk) }
             return
         }
         let route = focus.route(kind)
@@ -721,27 +808,42 @@ public final class InputRouter: InputSink, @unchecked Sendable {
 
     // MARK: Release
 
-    /// Posts the ups for everything that is held (design 9.1): after a flush, on `act release`, when
-    /// the controller changes or falls silent.
-    private func releaseAll(mode: InputMode? = nil) {
-        let backend: InputBackend
+    private func backendForRelease(mode: InputMode? = nil) -> InputBackend {
         switch mode ?? shared.value.mode {
-        case .takeover: backend = takeover ?? background
-        case .background: backend = background
+        case .takeover: return takeover ?? background
+        case .background: return background
         }
+    }
+
+    private func releaseKeys(backend: InputBackend) {
         for pressed in keys.releaseAll() {
             guard let route = keyRoutes.removeValue(forKey: pressed.vk) else { continue }
-            _ = deliver(.key, job: nil) { try backend.key(vk: pressed.vk, down: false, flags: CGEventFlags(pressed.flags), route: route, repeat: false) }
+            _ = deliver(.key, job: nil, isRelease: true) {
+                try backend.key(vk: pressed.vk, down: false, flags: CGEventFlags(pressed.flags), route: route, repeat: false)
+            }
         }
         keyRoutes.removeAll()
+    }
+
+    private func releaseButton(backend: InputBackend) {
         if let held = grab.releaseAll(), var pointer = grabPointer {
             pointer.global = held.lastPoint
             pointer.local = CGPoint(x: held.lastPoint.x - pointer.windowRect.minX, y: held.lastPoint.y - pointer.windowRect.minY)
             let count = grabCount
             let flags = grabFlags
-            _ = deliver(.pointer, job: nil) { try backend.press(pointer, button: held.button, down: false, count: count, flags: CGEventFlags(flags)) }
+            _ = deliver(.pointer, job: nil, isRelease: true) {
+                try backend.press(pointer, button: held.button, down: false, count: count, flags: CGEventFlags(flags))
+            }
         }
         grabPointer = nil
         shared.withLock { $0.grabActive = false }
+    }
+
+    /// Posts the ups for everything that is held (design 9.1): after a flush, on `act release`, when
+    /// the controller changes or falls silent. Not subject to `disabledKinds`.
+    private func releaseAll(mode: InputMode? = nil) {
+        let backend = backendForRelease(mode: mode)
+        releaseKeys(backend: backend)
+        releaseButton(backend: backend)
     }
 }

@@ -59,16 +59,29 @@ public struct SessionStore: Sendable {
     public var count: Int { sessions.count }
     public var all: [Session] { sessions.values.sorted { $0.created < $1.created } }
 
+    /// Sessions of one quota group share a cap of `maxSessions` and evict only each other.
+    ///
+    /// Cleartext sessions are earned with the LAN password, which is the weaker credential and gives
+    /// view-only access; if they shared the table with the others, somebody who knows only that
+    /// password could sign the owner out by logging in repeatedly.
+    private static func quotaGroup(_ requestClass: RequestClass) -> Int {
+        requestClass == .cleartext ? 1 : 0
+    }
+
     /// Creates a session and returns the cookie token (32 random bytes, base64url, 43 characters).
     ///
-    /// Expired sessions are swept first. When the table is still full, the session that has been idle
-    /// the longest is evicted so that the owner can always log in; it is returned in `ended` and its
-    /// WebSockets must be closed with 4001.
+    /// Expired sessions are swept first. When the quota group of `requestClass` is still full, its
+    /// session that has been idle the longest is evicted so that the owner can always log in; it is
+    /// returned in `ended` and its WebSockets must be closed with 4001. A session of the other group
+    /// (main-password classes versus cleartext) is never evicted.
     public mutating func create(requestClass: RequestClass, clientKey: ClientKey, now: TimeInterval,
                                 tokenBytes: [UInt8]? = nil) -> (token: String, session: Session, ended: [Ended]) {
         var ended = sweep(now: now)
-        while sessions.count >= maxSessions {
-            guard let victim = sessions.values.min(by: { $0.lastUserActivity < $1.lastUserActivity }) else { break }
+        let group = SessionStore.quotaGroup(requestClass)
+        while true {
+            let peers = sessions.values.filter { SessionStore.quotaGroup($0.requestClass) == group }
+            guard peers.count >= maxSessions,
+                  let victim = peers.min(by: { ($0.lastUserActivity, $0.created) < ($1.lastUserActivity, $1.created) }) else { break }
             sessions[victim.id] = nil
             ended.append(Ended(session: victim, reason: .evicted))
         }

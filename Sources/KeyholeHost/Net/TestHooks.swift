@@ -107,6 +107,7 @@ public final class RecordingInputSink: InputSink {
 /// | `GET /api/test/posted` | with `--test-dry-input`: what the input stage would have posted |
 /// | `POST /api/test/posted?clear=1` | empties that log |
 /// | `GET /api/test/stats` | connections, WebSocket clients, sessions |
+/// | `POST /api/test/source?do=<name>` | a command for the frame source (`mask-refresh`: take the picture of a mask refresh now) |
 public final class TestHooks {
     private let clock: OffsetClock
     private let sink: RecordingInputSink?
@@ -116,6 +117,8 @@ public final class TestHooks {
     public var stats: (() -> JSONValue)?
     /// The poster of `--test-dry-input`: what the input stage would have posted.
     public var poster: RecordingPoster?
+    /// Commands for the frame source (`FrameSource.testCommand`); set by `serve`.
+    public var sourceCommand: ((String) -> Bool)?
 
     public init(clock: OffsetClock, sink: RecordingInputSink?) {
         self.clock = clock
@@ -164,6 +167,11 @@ public final class TestHooks {
             return .json(200, .obj(("events", .array([]))))
         case ("/api/test/stats", .get):
             return .json(200, stats?() ?? .obj())
+        case ("/api/test/source", .post):
+            guard let name = TestHooks.queryValue(request.query, "do"), sourceCommand?(name) == true else {
+                return .text(400, "do=<command of the frame source> expected")
+            }
+            return .json(200, .obj(("done", .string(name))))
         default:
             return nil
         }

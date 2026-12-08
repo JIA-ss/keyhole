@@ -450,11 +450,22 @@ public final class PanelGuard: WindowClassifying, PanelGuarding, @unchecked Send
         let now = clock.monotonic()
         state.withLock { s in
             if running {
-                if s.panelServiceSince == nil { s.panelServiceSince = now }
+                if s.panelServiceSince == nil { s.panelServiceSince = PanelGuard.panelServiceStart(detectedAt: now) }
             } else {
                 s.panelServiceSince = nil
             }
         }
+    }
+
+    /// The service is noticed by a poll, after it started, and its window may have been recorded
+    /// before the poll saw the service (the service starts first, the window appears, the poll runs
+    /// up to half a second later). So the windows first seen within this margin before the
+    /// detection are held unknown too.
+    static let panelServiceMargin: TimeInterval = 2
+
+    /// The time from which windows count as "first seen since the panel service started".
+    static func panelServiceStart(detectedAt now: TimeInterval) -> TimeInterval {
+        now - panelServiceMargin
     }
 
     static func panelServiceRunning(for group: Set<pid_t>) -> Bool {

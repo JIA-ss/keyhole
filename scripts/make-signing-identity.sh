@@ -15,10 +15,12 @@
 #                          the keychain password at the prompt; it is NEVER written to disk.
 #                          scripts/sign.sh asks for it on every signing. The keychain is not in the
 #                          search list, is not trusted for anything, locks on sleep and after 60 s.
-#   once                   The same certificate, but the private key lives only in a temporary
-#                          directory until scripts/sign.sh --once has signed the app, and is then
-#                          deleted. For people who do not rebuild: a rebuild needs a new identity
-#                          and new permission grants.
+#   once                   The same certificate, but the private key lives only until this
+#                          script has signed build/Keyhole.app and build/KeyholeFixture.app (it
+#                          calls scripts/sign.sh itself), and is then deleted. Build first
+#                          (scripts/make-app.sh --no-sign). For people who do not rebuild: a
+#                          rebuild needs a new identity and new permission grants. Afterwards
+#                          scripts/sign.sh and scripts/install.sh only check that signature.
 #   developer-id           Use your Developer ID Application certificate from the login keychain
 #                          (recommended whenever you have one). Nothing is created; the name is
 #                          recorded for scripts/sign.sh. Pass it with --identity.
@@ -42,7 +44,7 @@ while [ $# -gt 0 ]; do
     --mode) mode="${2:-}"; shift 2 ;;
     --identity) identity="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "make-signing-identity: unknown argument '$1'" >&2; exit 2 ;;
   esac
 done
@@ -130,8 +132,8 @@ run "$openssl" pkcs12 -export -inkey "$work/key.pem" -in "$work/cert.pem" -name 
   -out "$work/id.p12" -passout "pass:$transit"
 
 if [ "$mode" = once ]; then
-  # The key stays in a keychain with a throw-away password that exists only in this shell;
-  # scripts/sign.sh --once must run in the same step, so this mode signs right here.
+  # The key stays in a keychain with a throw-away password that exists only in this shell, so
+  # this mode signs right here, in the same step.
   if [ "$DRY_RUN" = 1 ]; then
     throwaway="<random password, kept in memory>"
   else

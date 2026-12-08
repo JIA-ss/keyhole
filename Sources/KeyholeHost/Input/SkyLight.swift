@@ -301,6 +301,13 @@ public final class SkyLight: @unchecked Sendable {
         return nil
     }
 
+    /// Whether the process that owns `windowId` is the front process: `nil` when this cannot be read
+    /// through SkyLight.
+    func ownerIsFront(windowId: UInt32) -> Bool? {
+        guard capabilities.has(.frontRead), let front = frontPSN(), let owner = psn(ofWindow: windowId) else { return nil }
+        return front == owner
+    }
+
     /// Posts a 0xF8-byte event record to the process that owns `windowId`.
     func postRecord(_ bytes: [UInt8], toWindow windowId: UInt32) -> Bool {
         guard capabilities.has(.bgFocusRecord), bytes.count == EventFactory.recordLength,

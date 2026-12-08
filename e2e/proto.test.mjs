@@ -301,3 +301,17 @@ test('clock sync: offset from the minimum round trip among recent pongs', () => 
   c.reset();
   assert.equal(c.offset, null);
 });
+
+// The same vector is checked against KeyCharacterRules.isAcceptable in
+// Tests/KeyholeCoreTests/ReviewFixTests.swift (testKeyCharacterVectorSharedWithTheWebClient):
+// a `k.ch` the page offers must be one the server accepts.
+test('k.ch: the page and the server agree on which characters a key may carry', async () => {
+  const { isKeyCharacter, singleScalarLower } = await import('../Web/proto.js');
+  const accepted = [0x20, 0x61, 0x7e, 0xa0, 0xe9, 0x3b1, 0x2027, 0x202a, 0xf6ff, 0xf900, 0xfdcf, 0xfdf0, 0xfff8, 0xfffc, 0x10000, 0x1f600, 0x10fffd];
+  const refused = [0x00, 0x09, 0x1f, 0x7f, 0x9f, 0x2028, 0x2029, 0xd800, 0xdfff, 0xf700, 0xf8ff, 0xfdd0, 0xfdef, 0xfff9, 0xfffb, 0xfffd, 0xfffe, 0xffff, 0x1fffe, 0x1ffff, 0x10fffe, 0x10ffff];
+  for (const cp of accepted) assert.equal(isKeyCharacter(cp), true, `U+${cp.toString(16)}`);
+  for (const cp of refused) assert.equal(isKeyCharacter(cp), false, `U+${cp.toString(16)}`);
+  assert.equal(singleScalarLower('A'), 'a');
+  assert.equal(singleScalarLower('\u{f8ff}'), undefined);
+  assert.equal(singleScalarLower('\u2028'), undefined);
+});

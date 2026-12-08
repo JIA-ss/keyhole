@@ -50,6 +50,11 @@ public final class CaptureSource: FrameSource {
         public var maskedFrames = 0
         public var stageChanges = 0
         public var probes = 0
+        /// Pictures taken outside the stream because what has to be masked changed on a still screen.
+        public var maskRefreshes = 0
+        /// Mask refreshes that gave no usable picture (the screenshot failed, or the stream changed
+        /// meanwhile); what had to be hidden was then blacked out on the picture the clients have.
+        public var maskRefreshMisses = 0
     }
 
     private let config: Config
@@ -76,6 +81,11 @@ public final class CaptureSource: FrameSource {
     private let lastSampleAt = Locked<TimeInterval?>(nil)
     private let gatePaused = Locked(false)
     private let groupBox = Locked<TargetGroup?>(nil)
+    private let h264Suspended = Locked(false)
+    /// Tracker queue: when H.264 was suspended.
+    private var h264SuspendedAt: TimeInterval = 0
+    /// How long H.264 stays off after its encoder failed repeatedly, before it is offered again.
+    static let h264SuspendInterval: TimeInterval = 60
 
     // Tracker queue.
     private weak var delegate: FrameSourceDelegate?
@@ -91,19 +101,38 @@ public final class CaptureSource: FrameSource {
     private var tickCount = 0
     private var stall = StallPolicy()
     private var stallFailed = false
+    private var stallFailedAt: TimeInterval = 0
+    /// Somebody at the Mac ended the capture with the system's control. Nothing is captured again
+    /// until every viewer has left (or paused) and one comes back.
+    private var userStopped = false
+    /// A stream that was given up on as stalled is tried again after this long, like a failed start.
+    static let stallRetryInterval: TimeInterval = RestartBudget.failedRetryInterval
     private var lastAuditedCapture: CaptureState?
+    private var lastRefusal: TargetResolver.Refusal?
 
     // Capture queue.
     private var lastKey: GeomKey?
-    private var lastMaskRects: [CGRect] = []
-    private var maskLinger = 0
-    private var lastMasked = false
-    private var gateSerial = 0
-    /// The last unmasked picture that went to the pipeline, for the unchanged-content check.
-    private var lastForwarded: (buffer: CVPixelBuffer, generation: Int)?
-    /// How long after a frame that was masked only by the linger rule the same picture is sent
-    /// unmasked, when no newer frame arrived.
-    static let unmaskDelay: TimeInterval = 0.15
+    private var masks = MaskPlanner()
+    /// The last picture that went to the pipeline, as it was captured (the pipeline paints masks on
+    /// a copy), with what was blacked out on it: for the unchanged-content check, and to notice on
+    /// a still screen that the masks it was sent with are no longer the right ones.
+    private struct Forwarded {
+        var buffer: CVPixelBuffer
+        var generation: Int
+        var geometry: StageGeometry
+        var maskPx: [CGRect]
+        var at: TimeInterval
+    }
+    private var lastForwarded: Forwarded?
+    private var refreshInFlight = false
+    private var lastRefreshAt = -TimeInterval.infinity
+    /// A mask refresh waits this long after the last forwarded frame: a frame of the stream that
+    /// shows the change is usually on its way.
+    static let maskRefreshQuiet: TimeInterval = 0.15
+    /// The age the mask rule assumes for a stream frame without a presentation time stamp.
+    static let unknownContentAge: TimeInterval = 2
+    /// At most one mask refresh in this time.
+    static let maskRefreshInterval: TimeInterval = 0.5
 
     /// Called on the `tracker` queue with the pids of the new target group, before the windows are
     /// classified again (the panel guard keeps its own copy of the group).
@@ -116,7 +145,8 @@ public final class CaptureSource: FrameSource {
         self.log = log
         self.audit = audit
         windowTracker = WindowTracker(clock: clock, classifier: classifier)
-        resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind)
+        resolver = TargetResolver(target: config.target, includeHelpers: !config.noHelpers, kindOverride: config.targetKind,
+                                  fullAccessAcknowledged: config.iUnderstandFullAccess)
         pipeline = VideoPipeline(clock: clock,
                                  options: VideoPipeline.Options(maxKbps: config.maxKbps, jpegQuality: config.jpegQuality,
                                                                 jpegFps: config.jpegFps, encoderMode: config.encoder,
@@ -130,7 +160,8 @@ public final class CaptureSource: FrameSource {
 
     // MARK: FrameSource
 
-    public var codecs: [VideoCodec] { [.h264, .jpeg] }
+    /// H.264 is left out while its encoder keeps failing; the Hub then serves those clients JPEG.
+    public var codecs: [VideoCodec] { h264Suspended.value ? [.jpeg] : [.h264, .jpeg] }
     public var status: SourceStatus { statusBox.value }
 
     public func start(delegate: FrameSourceDelegate) {
@@ -146,6 +177,16 @@ public final class CaptureSource: FrameSource {
             delegate.frameSource(self, didProduce: frame)
         }
         pipeline.onNeedFrame = { [weak self] in self?.forceNext.set(true) }
+        pipeline.onEncoderGaveUp = { [weak self] in
+            guard let self else { return }
+            self.tracker.async {
+                guard self.started, !self.h264Suspended.value else { return }
+                self.h264Suspended.set(true)
+                self.h264SuspendedAt = self.clock.monotonic()
+                self.log.error("the H.264 encoder keeps failing; clients get JPEG for a while")
+                self.delegate?.frameSourceStatusDidChange(self)
+            }
+        }
         engine.onSample = { [weak self] sample, generation in self?.gate(sample, generation: generation) }
         engine.onWillRestart = { [weak self] in
             guard let self else { return }
@@ -172,7 +213,10 @@ public final class CaptureSource: FrameSource {
             let wasIdle = self.demand.isIdle
             self.demand = demand
             // A stream given up on is tried again for the next viewer.
-            if demand.isIdle { self.stallFailed = false }
+            if demand.isIdle {
+                self.stallFailed = false
+                self.userStopped = false
+            }
             if wasIdle, !demand.isIdle {
                 // Someone is watching again: look now instead of waiting for the timer.
                 self.session = self.sessionMonitor.poll()
@@ -224,6 +268,12 @@ public final class CaptureSource: FrameSource {
 
     public var stats: Stats { statsBox.value }
 
+    public func testCommand(_ name: String) -> Bool {
+        guard name == "mask-refresh" else { return false }
+        captureQueue.async { self.checkMasks(always: true) }
+        return true
+    }
+
     public var debugStats: JSONValue? {
         let s = statsBox.value
         let p = pipeline.stats
@@ -231,7 +281,8 @@ public final class CaptureSource: FrameSource {
         return .obj(
             ("samples", .int(s.samples)), ("idle", .int(s.idle)), ("complete", .int(s.complete)),
             ("dirtyDropped", .int(s.dirtyDropped)), ("unchangedDropped", .int(s.unchangedDropped)), ("forwarded", .int(s.forwarded)), ("maskedFrames", .int(s.maskedFrames)),
-            ("stageChanges", .int(s.stageChanges)), ("probes", .int(s.probes)),
+            ("stageChanges", .int(s.stageChanges)), ("probes", .int(s.probes)), ("maskRefreshes", .int(s.maskRefreshes)),
+            ("maskRefreshMisses", .int(s.maskRefreshMisses)),
             ("framesIn", .int(p.framesIn)), ("h264Out", .int(p.h264Out)), ("h264Keys", .int(p.h264Keys)),
             ("h264Refreshes", .int(p.h264Refreshes)), ("h264Bytes", .int(p.h264Bytes)),
             ("h264Submitted", .int(p.h264Submitted)), ("h264Dropped", .int(p.h264Dropped)),
@@ -257,12 +308,31 @@ public final class CaptureSource: FrameSource {
         }
         observe(snapshot)
         checkStall()
+        if h264Suspended.value, clock.monotonic() - h264SuspendedAt >= CaptureSource.h264SuspendInterval {
+            h264Suspended.set(false)
+            log.info("offering H.264 again")
+            delegate?.frameSourceStatusDidChange(self)
+        }
+        if engineState == .running, !demand.isIdle {
+            captureQueue.async { self.checkMasks() }
+        }
     }
 
     /// Re-resolves the target group; when it changed, the snapshot is taken again so that it
     /// classifies the right windows.
     private func resolveGroup(_ snapshot: WindowSnapshot) -> WindowSnapshot {
         let resolved = resolver.resolve(windowOwners: snapshot.ownerPids)
+        // A process that matches --target but needs --i-understand-full-access is not attached:
+        // no capture, no input, `target: not_running` for the clients; said once per process.
+        let refusal = resolver.refusal
+        if refusal != lastRefusal {
+            lastRefusal = refusal
+            if let refusal {
+                log.error("the target application is running but gives a remote user the run of this Mac; it is not captured and gets no input: start keyhole again with --i-understand-full-access to accept that",
+                          ["kind": refusal.kind])
+                audit?.record(.fullAccessTarget(bundle: refusal.bundleId ?? "", acknowledged: false))
+            }
+        }
         guard resolved != group else { return snapshot }
         let pidsChanged = resolved?.pids != group?.pids
         group = resolved
@@ -321,7 +391,7 @@ public final class CaptureSource: FrameSource {
         // Locked or off the console: the stream stops. A sleeping display only refuses input.
         let sessionAllows = session == .ok || session == .displayAsleep
         let stage = stageController.stage
-        let wanted = !demand.isIdle && permitted && sessionAllows && group != nil && stage != nil && !stallFailed
+        let wanted = !demand.isIdle && permitted && sessionAllows && group != nil && stage != nil && !stallFailed && !userStopped
 
         if wanted, let stage, let group {
             var ceilings = config.outputCeilings
@@ -380,13 +450,17 @@ public final class CaptureSource: FrameSource {
         }
         if let failure {
             log.warn("capture unavailable", ["why": failure.logCode])
+            if failure == .userStopped, !userStopped {
+                userStopped = true
+                log.error("the capture was stopped from the screen recording menu of this Mac; it stays stopped until every viewer has disconnected")
+            }
         }
         reconcile()
     }
 
     private func publish(permitted: Bool, wanted: Bool) {
         let capture: CaptureState
-        if !permitted || stallFailed {
+        if !permitted || stallFailed || userStopped {
             capture = .failed
         } else if !wanted {
             capture = .paused
@@ -415,6 +489,17 @@ public final class CaptureSource: FrameSource {
     /// Design 6.4: no sample of any status for 10 s while someone watches a running stream.
     private func checkStall() {
         let now = clock.monotonic()
+        if stallFailed {
+            // Not terminal: one more try every 30 s, as for a start that failed (design 6.2).
+            guard now - stallFailedAt >= CaptureSource.stallRetryInterval else { return }
+            stallFailed = false
+            log.info("trying the capture again after giving up on a stalled stream")
+            reconcile()
+            return
+        }
+        // With the display asleep nothing is composited; a stream that delivers nothing then is not
+        // a stalled stream, and restarting it would only spend the restart budget.
+        guard session != .displayAsleep else { return }
         if stall.neverDelivered(now: now, watching: !demand.isIdle, running: engineState == .running,
                                 lastSampleAt: lastSampleAt.value, runningSince: runningSince) {
             if stall.allowRestart(now: now) {
@@ -428,6 +513,7 @@ public final class CaptureSource: FrameSource {
                     log.error("another process of this executable is running: macOS can deliver this capture to it; stop it or run from a copy")
                 }
                 stallFailed = true
+                stallFailedAt = now
                 reconcile()
             }
             return
@@ -449,6 +535,7 @@ public final class CaptureSource: FrameSource {
                     } else {
                         self.log.error("capture stalled repeatedly; giving up")
                         self.stallFailed = true
+                        self.stallFailedAt = self.clock.monotonic()
                         self.reconcile()
                     }
                 }
@@ -466,7 +553,10 @@ public final class CaptureSource: FrameSource {
 
     /// Drops the picture the gate keeps for comparison (capture stopped or restarting).
     private func releaseGateFrame() {
-        captureQueue.async { self.lastForwarded = nil }
+        captureQueue.async {
+            self.lastForwarded = nil
+            self.masks.reset()
+        }
     }
 
     private func setGatePaused(_ paused: Bool) {
@@ -509,47 +599,75 @@ public final class CaptureSource: FrameSource {
         }
         setGatePaused(false)
 
-        // 3. A fresh window list for this frame.
-        let snapshot = windowTracker.snapshotNow()
-
         // Where the frame was taken (6.5): the frame says it itself, so a configuration update that
         // is still on its way cannot mislabel it.
-        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let width = CVPixelBufferGetWidth(buffer)
         let screenRect = CaptureSource.rect(attachments[.screenRect])
-            ?? CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+            ?? CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(CVPixelBufferGetHeight(buffer)))
         let scaleFactor = (attachments[.scaleFactor] as? Double) ?? 1
         let contentScale = (attachments[.contentScale] as? Double) ?? 1
         let placed = StageGeometry.fromFrame(displayOrigin: displayFrame.origin, screenRect: screenRect, scaleFactor: scaleFactor,
                                              contentScale: contentScale, outputWidth: width)
+
+        // The capture time of the content on the server's monotonic clock. For the mask rule a
+        // frame without a usable time stamp counts as old; for the latency display it counts as now.
+        var contentAt = now - CaptureSource.unknownContentAge
+        var contentTsMs = clock.monotonicMs()
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        if pts.isValid {
+            let age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts))
+            if age.isFinite {
+                contentAt = now - max(0, age)
+                if age > 0, age < 2 { contentTsMs -= age * 1000 }
+            }
+        }
+        let dirty = (attachments[.dirtyRects] as? [Any])?.compactMap { CaptureSource.rect($0) }
+        process(buffer, placed: placed, dirty: dirty, forcedBySource: status == .started, contentAt: contentAt,
+                contentTsMs: contentTsMs, generation: generation, now: now)
+    }
+
+    /// The windows of a list that have to be blacked out, global points.
+    private static func maskedWindows(_ snapshot: WindowSnapshot) -> [CGRect] {
+        snapshot.target.filter { WindowRules.needsMask(cls: $0.cls, rect: $0.rect, maskFilePanels: false) }.map(\.rect)
+    }
+
+    private static func maskPixels(_ rects: [CGRect], stage: CGRect, k: Double, width: Int, height: Int) -> [CGRect] {
+        let full = CGRect(x: 0, y: 0, width: width, height: height)
+        var out: [CGRect] = []
+        for rect in rects {
+            let px = DirtyRectFilter.windowRectPx(window: rect, stageOrigin: stage.origin, k: k).intersection(full)
+            if !px.isNull, !px.isEmpty, !out.contains(px) { out.append(px) }
+        }
+        return out
+    }
+
+    /// Steps 3 to 7 of the gate for one picture, from the stream or from a mask refresh.
+    private func process(_ buffer: CVPixelBuffer, placed: (stage: CGRect, k: Double), dirty: [CGRect]?, forcedBySource: Bool,
+                         contentAt: TimeInterval?, contentTsMs: Double, generation: Int, now: TimeInterval) {
+        // 3. A fresh window list for this frame.
+        let snapshot = windowTracker.snapshotNow()
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         let windows = snapshot.target.filter { $0.rect.intersects(placed.stage) }
         let geometry = StageGeometry(stage: placed.stage, k: placed.k, windows: windows)
-        let full = CGRect(x: 0, y: 0, width: width, height: height)
         func pixels(_ rect: CGRect) -> CGRect {
             DirtyRectFilter.windowRectPx(window: rect, stageOrigin: placed.stage.origin, k: placed.k)
         }
 
-        // 4. Mask.
-        var maskRects = windows.filter { WindowRules.needsMask(cls: $0.cls, rect: $0.rect, maskFilePanels: false) }
-            .map { pixels($0.rect).intersection(full) }.filter { !$0.isNull && !$0.isEmpty }
-        if !maskRects.isEmpty {
-            lastMaskRects = maskRects
-            maskLinger = 2
-        } else if maskLinger > 0 {
-            // The window that had to be hidden just went away; this frame may predate the list.
-            maskLinger -= 1
-            maskRects = lastMaskRects
-        }
+        // 4. Mask: what the list asks for, and what an older list asked for while this picture may
+        // predate the list that stopped asking (see MaskPlanner).
+        masks.observe(needed: CaptureSource.maskedWindows(snapshot), listAt: snapshot.takenAt)
+        let maskRects = CaptureSource.maskPixels(masks.rects(contentAt: contentAt), stage: placed.stage, k: placed.k,
+                                                 width: width, height: height)
+        if let contentAt { masks.passed(contentAt: contentAt) }
         let masked = !maskRects.isEmpty
-        let lingering = masked && maskLinger < 2
-        let maskChanged = masked != lastMasked || lingering
-        lastMasked = masked
+        let previous = lastForwarded.flatMap { $0.generation == generation ? $0 : nil }
+        let maskChanged = maskRects != (previous?.maskPx ?? [])
 
         // 5. Dirty gate: frames that only show another application redrawing under the crop are dropped.
         let key = geometry.key
         let geometryChanged = key != lastKey
-        let dirty = (attachments[.dirtyRects] as? [Any])?.compactMap { CaptureSource.rect($0) }
         let forcedByRequest = forceNext.value
-        let forced = forcedByRequest || geometryChanged || maskChanged || status == .started
+        let forced = forcedByRequest || geometryChanged || maskChanged || forcedBySource
         let encode = DirtyRectFilter.shouldEncode(dirtyRects: dirty, windowsPx: windows.map { pixels($0.rect) }, forced: forced)
 
         // Stage planning sees every frame's window list, encoded or not.
@@ -566,27 +684,26 @@ public final class CaptureSource: FrameSource {
             return
         }
         // Something changed where a target window is, but it may be what is behind the window (a
-        // video in another application): then the picture is the one already sent.
-        if !forced, !masked, let previous = lastForwarded, previous.generation == generation,
-           FrameCompare.identical(previous.buffer, buffer) {
-            statsBox.withLock {
-                $0.samples += 1
-                $0.complete += 1
-                $0.unchangedDropped += 1
+        // video in another application): then the picture is the one already sent. The same holds
+        // for a masked picture; one that is black all over is the same picture whatever is under
+        // the mask.
+        if !forced, let previous {
+            let full = CGRect(x: 0, y: 0, width: width, height: height)
+            let blackAllOver = masked && WindowRules.unionCoverage(of: maskRects, in: full) >= WindowRules.fullMaskCoverage
+            if blackAllOver || FrameCompare.identical(previous.buffer, buffer) {
+                statsBox.withLock {
+                    $0.samples += 1
+                    $0.complete += 1
+                    $0.unchangedDropped += 1
+                }
+                return
             }
-            return
         }
-        lastForwarded = masked ? nil : (buffer, generation)
+        lastForwarded = Forwarded(buffer: buffer, generation: generation, geometry: geometry, maskPx: maskRects, at: now)
         if forcedByRequest { forceNext.set(false) }
         lastKey = key
 
-        // 7. The capture time of the content on the server's monotonic clock.
-        var contentTsMs = clock.monotonicMs()
-        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-        if pts.isValid {
-            let age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts))
-            if age.isFinite, age > 0, age < 2 { contentTsMs -= age * 1000 }
-        }
+        // 7. Hand over.
         statsBox.withLock {
             $0.samples += 1
             $0.complete += 1
@@ -595,21 +712,89 @@ public final class CaptureSource: FrameSource {
         }
         pipeline.submit(CapturedFrame(pixelBuffer: buffer, contentTsMs: contentTsMs, geometry: geometry, maskRects: maskRects,
                                       generation: generation))
-        gateSerial += 1
-        if lingering {
-            // The window list no longer shows what had to be hidden, and this frame was masked only
-            // because it might predate the list. If the screen stays still no further frame comes;
-            // then this frame is the newest content, taken after the window went away, and it is
-            // shown as it is.
-            let serial = gateSerial
-            captureQueue.asyncAfter(deadline: .now() + CaptureSource.unmaskDelay) { [weak self] in
-                guard let self, self.gateSerial == serial, self.engine.generation == generation else { return }
-                self.maskLinger = 0
-                self.lastMasked = false
-                self.lastForwarded = (buffer, generation)
-                self.pipeline.submit(CapturedFrame(pixelBuffer: buffer, contentTsMs: contentTsMs + 0.001, geometry: geometry,
-                                                   maskRects: [], generation: generation))
+    }
+
+    // MARK: Mask refresh (capture queue)
+
+    /// Five times per second while a stream runs: is the picture the clients have still masked the
+    /// way the window list asks for now? On a moving screen the next frame answers that. On a still
+    /// one nothing arrives (ScreenCaptureKit sends idle samples only), so a window that was masked
+    /// as `unknown` would stay black after Accessibility classified it, and an overlay that closed
+    /// would stay black until something redraws. Then one picture is taken outside the stream and
+    /// goes through the same gate. An old picture is never sent again with fewer masks.
+    /// - Parameter always: take the picture whether or not the masks ask for one (the test command
+    ///   `mask-refresh`: on a development Mac the stream is rarely still enough for the refresh to be
+    ///   needed, and the path must be run to know that its picture fits the stream's).
+    private func checkMasks(always: Bool = false) {
+        guard !refreshInFlight, let last = lastForwarded, last.generation == engine.generation else { return }
+        let snapshot = windowTracker.snapshotNow()
+        let now = clock.monotonic()
+        masks.observe(needed: CaptureSource.maskedWindows(snapshot), listAt: snapshot.takenAt)
+        if !always {
+            // While a hold runs, a picture taken now would be masked like the last one.
+            guard !masks.holding(at: now) else { return }
+            let wanted = CaptureSource.maskPixels(masks.needed, stage: last.geometry.stage, k: last.geometry.k,
+                                                  width: CVPixelBufferGetWidth(last.buffer), height: CVPixelBufferGetHeight(last.buffer))
+            guard wanted != last.maskPx, now - last.at >= CaptureSource.maskRefreshQuiet,
+                  now - lastRefreshAt >= CaptureSource.maskRefreshInterval else { return }
+        }
+        refreshInFlight = true
+        lastRefreshAt = now
+        tracker.async {
+            guard self.started, let inputs = self.engine.probeInputs else {
+                self.captureQueue.async { self.refreshInFlight = false }
+                return
+            }
+            let requestedAt = self.clock.monotonic()
+            self.shim.screenshotSample(filter: inputs.filter, configuration: inputs.configuration, queue: self.captureQueue) { result in
+                self.refreshInFlight = false
+                switch result {
+                case .success(let sample):
+                    self.gateRefresh(sample, generation: inputs.generation, requestedAt: requestedAt)
+                case .failure(let failure):
+                    self.statsBox.withLock { $0.maskRefreshMisses += 1 }
+                    self.log.debug("mask refresh: no picture", ["why": failure.logCode])
+                    self.hideOnLastPicture()
+                }
             }
         }
+    }
+
+    /// A picture taken for a mask refresh. Its content is not older than the request.
+    private func gateRefresh(_ sample: CMSampleBuffer, generation: Int, requestedAt: TimeInterval) {
+        guard engine.generation == generation, let buffer = CMSampleBufferGetImageBuffer(sample),
+              let last = lastForwarded, last.generation == generation,
+              CVPixelBufferGetWidth(buffer) == CVPixelBufferGetWidth(last.buffer),
+              CVPixelBufferGetHeight(buffer) == CVPixelBufferGetHeight(last.buffer) else {
+            // The stream changed meanwhile; its next frame carries the masks of its own list.
+            statsBox.withLock { $0.maskRefreshMisses += 1 }
+            log.debug("mask refresh: the picture does not fit the stream any more")
+            hideOnLastPicture()
+            return
+        }
+        statsBox.withLock { $0.maskRefreshes += 1 }
+        // Same filter, same configuration, same size as the stream that produced the last frame:
+        // the picture lies where that frame lay.
+        process(buffer, placed: (last.geometry.stage, last.geometry.k), dirty: nil, forcedBySource: true,
+                contentAt: requestedAt, contentTsMs: clock.monotonicMs(), generation: generation, now: clock.monotonic())
+    }
+
+    /// No new picture could be taken. What is masked stays masked; what is newly asked for is
+    /// blacked out on the picture the clients already have.
+    private func hideOnLastPicture() {
+        guard var last = lastForwarded, last.generation == engine.generation else { return }
+        let wanted = CaptureSource.maskPixels(masks.needed, stage: last.geometry.stage, k: last.geometry.k,
+                                              width: CVPixelBufferGetWidth(last.buffer), height: CVPixelBufferGetHeight(last.buffer))
+        let added = wanted.filter { !last.maskPx.contains($0) }
+        guard !added.isEmpty else { return }
+        last.maskPx += added
+        last.at = clock.monotonic()
+        lastForwarded = last
+        statsBox.withLock {
+            $0.forwarded += 1
+            $0.maskedFrames += 1
+        }
+        pipeline.submit(CapturedFrame(pixelBuffer: last.buffer, contentTsMs: clock.monotonicMs(), geometry: last.geometry,
+                                      maskRects: last.maskPx, generation: last.generation))
     }
 }

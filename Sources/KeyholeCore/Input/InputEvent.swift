@@ -39,6 +39,17 @@ public enum InputEvent: Sendable, Equatable {
         }
     }
 
+    /// A button up or a key up. Design 9.1 promises that an accepted down always gets its up, so a
+    /// release is never held back by the rules that judge new input (rate lanes, target visibility,
+    /// chord policy, queue capacity, job age); only the sender's right to control is checked.
+    public var isRelease: Bool {
+        switch self {
+        case .button(_, _, _, _, let down, _, _): return !down
+        case .key(_, let down, _, _, _): return !down
+        case .move, .wheel, .text: return false
+        }
+    }
+
     /// The `note.kind` used when this event is refused.
     public var noteKind: NoteKind {
         switch self {
@@ -136,13 +147,22 @@ public struct InputValidator: Sendable {
     public mutating func check(_ message: ClientMessage, now: TimeInterval) -> Verdict {
         var units = 0
         if case .text(let s) = message { units = s.utf16.count }
-        return check(kind: MessageKind(message), textUnits: units, now: now)
+        var release = false
+        switch message {
+        case .b(let b): release = !b.down
+        case .k(let k): release = !k.down
+        default: break
+        }
+        return check(kind: MessageKind(message), textUnits: units, isRelease: release, now: now)
     }
 
-    public mutating func check(kind: MessageKind, textUnits units: Int = 0, now: TimeInterval) -> Verdict {
+    /// - Parameter isRelease: a button up or key up. It is counted in its lane and against the flood
+    ///   limit like any message, but a full lane does not drop it: the down it belongs to may already
+    ///   have been delivered, and a dropped up would leave the key or button held in the target.
+    public mutating func check(kind: MessageKind, textUnits units: Int = 0, isRelease: Bool = false, now: TimeInterval) -> Verdict {
         // More than 300 messages of any kind in one second closes.
         guard all.allow(now: now) else { return .close }
-        guard lanes[kind]?.allow(now: now) ?? false else {
+        guard lanes[kind]?.allow(now: now) ?? false || isRelease else {
             return .drop(notify: kind != .move)
         }
         if kind == .text {

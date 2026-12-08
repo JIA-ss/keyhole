@@ -60,11 +60,17 @@ public final class InputStack {
         let target = p.directory.map { TargetProfile.load(directory: $0, bundleId: p.bundleId, kind: p.targetKind) }
             ?? TargetProfile.defaults(for: p.targetKind)
         let caps = skylight.capabilities
-        let focus = FocusSession(poster: p.poster, clock: p.clock, enabled: caps.has(.bgFocusRecord))
+        let probe = LiveSystemProbe(skylight: skylight)
+        let focus = FocusSession(poster: p.poster, clock: p.clock, enabled: caps.has(.bgFocusRecord), ownerIsFront: { windowId in
+            // Read live before every record: the person at the Mac can bring the target forward at
+            // any moment. Without the SkyLight read, the window list and the probe decide.
+            if let front = skylight.ownerIsFront(windowId: windowId) { return front }
+            guard let owner = WindowTracker.readWindowList().first(where: { $0.id == windowId })?.pid else { return false }
+            return probe.frontPid() == owner
+        })
         var options = BackgroundBackend.Options(target: target, host: host)
         if !caps.has(.bgAuthEnvelope) { options.authEnvelope = false }
         let background = BackgroundBackend(poster: p.poster, factory: factory, focus: focus, options: options, clock: p.clock)
-        let probe = LiveSystemProbe(skylight: skylight)
         weak let environment = p.environment
         probe.candidates = { environment?.targetGroup?.pids ?? [] }
         let layout = LayoutMap()

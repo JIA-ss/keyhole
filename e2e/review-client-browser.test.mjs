@@ -1,5 +1,6 @@
 // Client-protocol review, real page in headless Chrome against the scripted fake server. These
-// tests are EXPECTED TO FAIL until Web/app.js and Web/input.js are fixed (see the comment on each).
+// tests were written as reproductions that failed until Web/app.js and Web/input.js were fixed (the
+// comment on each describes the defect as it was); they stay as regression tests.
 // Opt-in like the other browser tests:
 //
 //   KEYHOLE_BROWSER=1 node --test e2e/review-client-browser.test.mjs
