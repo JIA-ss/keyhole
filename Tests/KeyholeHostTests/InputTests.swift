@@ -1456,7 +1456,7 @@ final class TakeoverTests: XCTestCase {
         XCTAssertEqual(poster.events.last?.kind, .mouseDown)
         XCTAssertEqual(probe.front, 500)
         _ = h.router.submit(.text("x"), from: "t")
-        _ = h.router.submit(.key(vk: 0, down: true, mods: [], repeat: false, ch: nil), from: "t")
+        _ = h.router.submit(.key(vk: 0, down: true, mods: [], isRepeat: false, ch: nil), from: "t")
         h.router.waitUntilIdle()
         XCTAssertEqual(Array(h.reasons.suffix(2)), [.backgroundProfileOff, .backgroundProfileOff])
         XCTAssertEqual(h.router.status.backgroundInputOff["pointer"], .backgroundProfileOff)
