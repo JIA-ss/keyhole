@@ -28,9 +28,13 @@ test('an obscured standard window has independent pixels and only receives an ex
       '<key>CFBundleName</key><string>Fixture</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', path.dirname(contents)], { stdio: 'ignore' });
     const eventLog = path.join(dir, 'events.jsonl');
-    const fixture = await startFixture({ executable, frame: [100, 100, 640, 480], lifetime: 70, log: eventLog });
+    const fixture = await startFixture({ executable, frame: [100, 100, 640, 480], lifetime: 90, log: eventLog, regular: true });
     cleanup.push(() => fixture.stop());
-    const secondary = (await fixture.cmd('second covered 200 200 240 120')).second.window;
+    const placed = await fixture.cmd('preview-place');
+    const [x, y, w, h] = placed.frame;
+    await fixture.cmd('activate');
+    const sx = Math.round(x + (w - 240) / 2), sy = Math.round(y + (h - 120) / 2 + 12);
+    const secondary = (await fixture.cmd(`second covered ${sx} ${sy} 240 120`)).second.window;
     assert.ok(Number.isInteger(secondary), 'fixture must return the native window number');
     const port = await freePort();
     const proxy = await startProxy({ targetPort: port, proto: 'https' });
@@ -84,7 +88,7 @@ test('an obscured standard window has independent pixels and only receives an ex
     click();
     assert.equal((await child.nextJson('note')).why, 'blocked_window');
     assert.equal((await fixtureEvents()).slice(beforeCovered).filter(e => e.type === 'leftMouseDown').length, 0);
-    const front = await fixture.cmd('second front');
+    const front = await fixture.cmd('second activate');
     assert.equal(front.second.window, secondary);
     let baseline;
     const systemState = state => ({ front: state.systemFrontPID, cursor: state.physicalCursor });
@@ -94,7 +98,9 @@ test('an obscured standard window has independent pixels and only receives an ex
       const text = child.messages.filter(m => m.json).map(m => m.json);
       const logs = (await Promise.all((await readdir(server.logDir)).map(f => readFile(path.join(server.logDir, f), 'utf8')))).join('\n');
       return JSON.stringify({
-        main: state.window, secondary, ownerAtCenter: state.ownerAtSecondCenter, active: state.active, key: state.key,
+        main: state.window, secondary, frame: state.frame, secondaryFrame: state.second?.frame,
+        ownerAtCenter: state.ownerAtSecondCenter, cover: state.cover,
+        active: state.active, key: state.key, secondaryKey: state.secondaryKey,
         beforeGesture: baseline, afterGesture: systemState(state),
         remoteState: text.filter(m => m.t === 'state').map(m => [m.session, m.mode, m.previewPointer]),
         notes: text.filter(m => m.t === 'note').map(m => [m.kind, m.why]),
@@ -104,30 +110,43 @@ test('an obscured standard window has independent pixels and only receives an ex
         fixtureEvents: after.filter(e => e.type !== 'mouseMoved').slice(-30).map(e => [e.type, e.window]),
       });
     };
-    let ownerAtCenter;
-    for (let tries = 0; tries < 40; tries++) {
-      ownerAtCenter = (await fixture.cmd('preview-status')).ownerAtSecondCenter;
-      if (ownerAtCenter === 'secondary') break;
-      await sleep(100);
-    }
-    if (ownerAtCenter !== 'secondary') assert.fail('secondary window never became topmost at the click point: ' + await diagnostic());
-    baseline = systemState(await fixture.cmd('preview-status'));
-    assert.ok(Number.isInteger(baseline.front) && baseline.cursor?.length === 2, 'fixture did not observe system input state');
-    assert.notEqual(baseline.front, fixture.pid, 'the fixture must be in the background for this comparison');
-    click();
-    const received = async type => {
+    const waitForTarget = async (frontPID, requireKey) => {
+      for (let tries = 0; tries < 50; tries++) {
+        const state = await fixture.cmd('preview-status');
+        if (state.ownerAtSecondCenter === 'secondary' && state.systemFrontPID === frontPID && (!requireKey || state.secondaryKey)) return state;
+        await sleep(100);
+      }
+      assert.fail('secondary did not reach required z-order and foreground state: ' + await diagnostic());
+    };
+    const received = async (type, offset) => {
       for (let tries = 0; tries < 40; tries++) {
-        if ((await fixtureEvents()).slice(beforeCovered).some(e => e.type === type && e.window === secondary)) return;
+        if ((await fixtureEvents()).slice(offset).some(e => e.type === type && e.window === secondary)) return;
         await sleep(100);
       }
       assert.fail('fixture secondary window did not receive ' + type + ': ' + await diagnostic());
     };
-    await received('leftMouseDown');
-    await received('leftMouseUp');
-    assert.deepEqual(systemState(await fixture.cmd('preview-status')), baseline, 'click changed physical cursor or system front PID');
-    child.send({ t: 'w', g: latestGeometry(), x: 0.5, y: 0.5, dx: 0, dy: 30, mods: 0 });
-    await received('scrollWheel');
-    assert.deepEqual(systemState(await fixture.cmd('preview-status')), baseline, 'scroll changed physical cursor or system front PID');
+    const exercise = async (frontPID, requireKey) => {
+      const target = await waitForTarget(frontPID, requireKey);
+      baseline = systemState(target);
+      assert.ok(Number.isInteger(baseline.front) && baseline.cursor?.length === 2, 'fixture did not observe system input state');
+      const offset = (await fixtureEvents()).length;
+      click();
+      await received('leftMouseDown', offset);
+      await received('leftMouseUp', offset);
+      assert.deepEqual(systemState(await fixture.cmd('preview-status')), baseline, 'click changed physical cursor or system front PID');
+      child.send({ t: 'w', g: latestGeometry(), x: 0.5, y: 0.5, dx: 0, dy: 30, mods: 0 });
+      await received('scrollWheel', offset);
+      assert.deepEqual(systemState(await fixture.cmd('preview-status')), baseline, 'scroll changed physical cursor or system front PID');
+      return target;
+    };
+    const target = await exercise(fixture.pid, true);
+    const [left, top, width, height] = target.visibleArea;
+    const helperX = sx + 120 < left + width / 2 ? left + width - 115 : left + 4;
+    const helperY = sy + 60 < top + height / 2 ? top + height - 95 : top + 4;
+    const helper = await startFixture({ frame: [helperX, helperY, 110, 90], lifetime: 30, regular: true });
+    cleanup.push(() => helper.stop());
+    await helper.cmd('activate');
+    await exercise(helper.pid, false);
     await fixture.cmd('second off');
     await child.next(m => m.close, 5000);
   } finally {

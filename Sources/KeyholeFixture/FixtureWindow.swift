@@ -540,22 +540,65 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         return ["window": w.windowNumber, "frame": list(cgRect(w.frame)), "level": w.level.rawValue] as [String: Any]
     }
 
-    private func secondPointOwner() -> String {
-        guard let second, second.isVisible else { return "missing" }
+    private struct VisibleWindow {
+        let id: Int, pid: pid_t, layer: Int
+        let rect: CGRect
+    }
+
+    private func visibleWindows() -> [VisibleWindow] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+        return rows.compactMap { row in
+            guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.width >= 2, rect.height >= 2,
+                  let id = row[kCGWindowNumber as String] as? Int, let pid = row[kCGWindowOwnerPID as String] as? Int32,
+                  let layer = row[kCGWindowLayer as String] as? Int, layer >= 0,
+                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
+            return VisibleWindow(id: id, pid: pid, layer: layer, rect: rect)
+        }
+    }
+
+    private func previewPlacement() -> CGRect? {
+        let foreign = visibleWindows().filter { $0.pid != getpid() }
+        var best: CGRect?, bestOverlap = CGFloat.infinity
+        for size in [CGSize(width: 640, height: 480), CGSize(width: 420, height: 300), CGSize(width: 320, height: 220)] {
+            for screen in NSScreen.screens {
+                let area = cgRect(screen.visibleFrame).insetBy(dx: 4, dy: 4)
+                guard area.width >= size.width, area.height >= size.height else { continue }
+                let blockers = foreign.map(\.rect).filter { $0.intersects(area) }
+                let xs = [area.minX, area.maxX - size.width] + blockers.flatMap { [$0.minX - size.width - 1, $0.maxX + 1] }
+                let ys = [area.minY, area.maxY - size.height] + blockers.flatMap { [$0.minY - size.height - 1, $0.maxY + 1] }
+                for x in xs where x >= area.minX && x + size.width <= area.maxX {
+                    for y in ys where y >= area.minY && y + size.height <= area.maxY {
+                        let box = CGRect(origin: CGPoint(x: x, y: y), size: size)
+                        var overlap: CGFloat = 0
+                        for blocker in blockers {
+                            let hit = blocker.intersection(box)
+                            if !hit.isNull { overlap += hit.width * hit.height }
+                        }
+                        if overlap == 0 { return box }
+                        let fraction = overlap / (size.width * size.height)
+                        if fraction < bestOverlap { best = box; bestOverlap = fraction }
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    private func secondPointStatus() -> (String, [String: Any]) {
+        guard let second, second.isVisible else { return ("missing", [:]) }
         let frame = cgRect(second.frame)
         let center = CGPoint(x: frame.midX, y: frame.midY)
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return "unknown" }
-        for row in rows {
-            guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.contains(center),
-                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0, (row[kCGWindowLayer as String] as? Int ?? 0) >= 0 else { continue }
-            let id = row[kCGWindowNumber as String] as? Int
-            if id == second.windowNumber { return "secondary" }
-            if id == window.windowNumber { return "main" }
-            return "other"
-        }
-        return "none"
+        guard let top = visibleWindows().first(where: { $0.rect.contains(center) }) else { return ("none", [:]) }
+        if top.id == second.windowNumber { return ("secondary", [:]) }
+        if top.id == window.windowNumber { return ("main", [:]) }
+        let bundle = NSRunningApplication(processIdentifier: top.pid)?.bundleIdentifier
+        let ownerClass: String
+        if let bundle, bundle.hasPrefix("com.apple.") { ownerClass = bundle }
+        else if bundle != nil { ownerClass = "third-party-app" }
+        else { ownerClass = "unbundled-or-system" }
+        return ("other", ["layer": top.layer, "bounds": list(top.rect), "ownerClass": ownerClass])
     }
 
     /// A control's frame in points from the top-left corner of the window frame.
@@ -646,6 +689,9 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         switch name {
         case "ping", "state", "preview-status":
             redraw = false
+        case "preview-place":
+            if let chosen = previewPlacement() { window.setFrame(appKitRect(chosen), display: true) }
+            else { error = "no usable display area for fixture" }
         case "move":
             if let x = number(parts, 1), let y = number(parts, 2) {
                 let size = window.frame.size
@@ -697,6 +743,9 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         case "second":
             if parts.count > 1, parts[1] == "front" {
                 second?.orderFrontRegardless()
+            } else if parts.count > 1, parts[1] == "activate" {
+                NSApp.activate(ignoringOtherApps: true)
+                second?.makeKeyAndOrderFront(nil)
             } else if parts.count > 1, parts[1] == "on" || parts[1] == "covered" {
                 let base = cgRect(window.frame)
                 let frame = CGRect(x: number(parts, 2) ?? base.maxX + 40, y: number(parts, 3) ?? base.minY + 40,
@@ -825,7 +874,11 @@ final class FixtureController: NSObject, NSApplicationDelegate, NSWindowDelegate
         log.write("command", ["cmd": parts.joined(separator: " "), "ok": error == nil])
         var reply = state()
         if name == "preview-status" {
-            reply["ownerAtSecondCenter"] = secondPointOwner()
+            let (owner, cover) = secondPointStatus()
+            reply["ownerAtSecondCenter"] = owner
+            reply["cover"] = cover
+            reply["secondaryKey"] = second?.isKeyWindow ?? false
+            if let screen = window.screen { reply["visibleArea"] = list(cgRect(screen.visibleFrame)) }
             if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { reply["systemFrontPID"] = Int(pid) }
             if let point = CGEvent(source: nil)?.location { reply["physicalCursor"] = [Double(point.x), Double(point.y)] }
         }
